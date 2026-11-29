@@ -26,7 +26,11 @@ enum FLAGS
         data is wrong, and silently dropping it corrupts the world quietly.
         Deliberately does NOT cover RESULT_BAD_DATA — a malformed value under a
         key we DO understand is corruption, not a version skew. **/
-    FLAG_WARN_UNKNOWN   = 4
+    FLAG_WARN_UNKNOWN   = 4,
+
+    /** Saved games (LoadGame): a number that cannot be read is an error of the file (the parse stops with
+        RESULT_BAD_DATA) and no message box is shown; the caller refuses the file. **/
+    FLAG_STRICT_NUMBERS = 8
 };
 
 enum RESULTS
@@ -114,6 +118,9 @@ private:
     Engine::StringList::const_iterator _strlistEnd;
     int _mode;
     std::string _lastLine;
+    bool _strictNumbers = false;    // FLAG_STRICT_NUMBERS
+    bool _numberError = false;      // a bad number was met (strict mode)
+    void NumberError(const std::string &msg);
 };
 
 /** Sort of sugar **/

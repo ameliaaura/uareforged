@@ -355,7 +355,32 @@ void waldev::deleteSample(CTsmpl *smpl)
 
 void waldev::master_volume(int vol)
 {
-    alCheck(alListenerf(AL_GAIN, AudioMuted() ? 0.0f : (float)vol / 127.0 ));
+    const float g = AudioMuted() ? 0.0f : (float)vol / 127.0;
+    if ( _bgMuted )
+    {
+        _gainBeforeMute = g;   // muted while in the background: this is what comes back
+        return;
+    }
+    alCheck(alListenerf(AL_GAIN, g));
+}
+
+float waldev::SetBackgroundMute(bool on)
+{
+    if ( !_inited )
+        return -1.0f;
+    if ( on == _bgMuted )
+        return _gainBeforeMute;
+    if ( on )
+    {
+        ALfloat g = 1.0f;
+        alCheck(alGetListenerf(AL_GAIN, &g));
+        _gainBeforeMute = g;
+        alCheck(alListenerf(AL_GAIN, 0.0f));
+    }
+    else
+        alCheck(alListenerf(AL_GAIN, _gainBeforeMute));
+    _bgMuted = on;
+    return _gainBeforeMute;
 }
 
 bool waldev::update()

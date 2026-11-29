@@ -18,6 +18,7 @@ public:
     static void SetLangDefault();
     static std::string Get(int32_t id, const std::string &def);
     
+    static const size_t kMaxRecordBytes = 65535;  // what one drawn text can hold (16-bit count): longer = the built-in text
     static bool LngFileLoad(const std::string &filename);
     
     
@@ -95,6 +96,27 @@ public:
     {
         return Get(LBL_ADVANCED + id, DefaultStrings::Advanced[ id ]);
     }
+
+    // The loaded .lng gives id a text of its own (not missing, "<>" or "<OBSOLETE>").
+    static bool Has(int32_t id);
+
+    // id has a text in the player's language: the .lng's own, or the port's built-in translation
+    // (builtin.h) of a text the 1998 files have no slot for.
+    static bool Translated(int32_t id);
+
+    // The game runs in English: an English catalogue (English.lng, or LANGUAGE.lng with Yes / No), or none.
+    // Unsupported languages are not English (they keep their own 1998 wordings in Reworded).
+    static bool English();
+
+    // A port rewording of a 1998 text that the shipped .lng files translate: the .lng's own
+    // text for the new id, else the built-in translation of the new wording, else the new English
+    // wording in an English game, else the 1998 translation (never English in another language).
+    static std::string Reworded(uint32_t advId, const std::string &old1998)
+    {
+        if ( Translated(LBL_ADVANCED + advId) || English() )
+            return Advanced(advId);
+        return old1998;
+    }
     
     static std::string VehicleName(uint32_t id, const std::string &dflt)
     {
@@ -152,9 +174,27 @@ public:
         return _localeStrings;
     }
 
+    // The built-in translations in use for the loaded language (empty strings where there is none;
+    // all empty in English, and empty while BuiltinsOn() is false), e.g. to check a font draws them too.
+    static const std::vector<std::string> &Builtins();
+
+    // Built-in translations are used: never on the Quest / Android build; on desktop unless the gate says
+    // no (a desktop VR session, set by the world at start-up).
+    static bool BuiltinsOn();
+    static void SetBuiltinGate(bool (*allowed)());
+
+    // The language of the built-in translations in use ("de", "fr", "ru", "ja"; "" = none).
+    static const char *BuiltinCode();
+
 protected:
     static std::string _localeName; // locale name
     static std::vector<std::string> _localeStrings;
+    static std::vector<std::string> _builtinStrings; // by id, from builtin.h for the loaded language
+    static int _builtinLang;                         // Builtin::Lang
+    static int _identity;                            // Builtin::Identity of the loaded catalogue
+    static bool (*_builtinGate)();                   // false = no built-ins now (desktop VR)
+
+    static void PickBuiltin();
 };
 
 }

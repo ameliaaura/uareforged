@@ -13,6 +13,8 @@ Path = /<mode>/<file name>. Every request is logged as one line: <mode> <name> r
   dead      download requests get the headers and no data, then the connection closes (the precheck still works)
   flaky<N>  the first N download requests are like dead, then like drop (so a later try carries on and finishes)
   slow      200 KB/s (for stopping a download half way)
+  redir     302 to the same file in "ok" mode at http://127.0.0.1 (a client must not follow it for pack updates)
+  huge      ignores Range: 200 without Content-Length, the file and then 20 MB more (a client must cap what it reads)
 A download request is one that is not the launcher's 1 KB link check (Range: bytes=0-1023)."""
 import http.server, os, sys, threading, time
 
@@ -55,6 +57,22 @@ class H(http.server.BaseHTTPRequestHandler):
             a, _, b = rng[6:].partition('-')
             start = int(a) if a else 0
             end = min(int(b), size - 1) if b else size - 1
+        if mode == 'redir':
+            self.send_response(302); self.send_header('Location', 'http://127.0.0.1:%d/ok/%s' % (PORT, name))
+            self.send_header('Content-Length', '0'); self.send_header('Connection', 'close'); self.end_headers()
+            log('%s %s range=%s -> 302 sent=0' % (mode, name, start if False else (rng[6:].split('-')[0] if rng else '-'))); return
+        if mode == 'huge':
+            self.protocol_version = 'HTTP/1.0'
+            self.send_response(200); self.send_header('Content-Type', 'application/zip'); self.end_headers()
+            sent = 0
+            try:
+                self.wfile.write(data); sent = len(data)
+                for i in range(20):
+                    self.wfile.write(b'\0' * 1048576); sent += 1048576
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            log('%s %s range=%s -> 200 sent=%d' % (mode, name, rng[6:].split('-')[0] if rng else '-', sent)); return
         if mode in ('bad', 'badonce') and not check and (mode == 'bad' or n == 1):
             data = bytearray(data); data[size // 2] ^= 0xFF; data = bytes(data)
         cut = None

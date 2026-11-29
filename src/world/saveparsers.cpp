@@ -17,12 +17,27 @@ namespace Parsers
 NC_STACK_yparobo *SaveBact::_lastRobo = NULL;
 NC_STACK_ypabact *SaveBact::_lastCommander = NULL;
 
+// a new saved game is read: no Host Station or squad of an earlier read is "the last one"
+void SaveBact::ResetLoadState()
+{
+    _lastRobo = NULL;
+    _lastCommander = NULL;
+}
+
+// a map of a saved game has the level's own size (a smaller one was read past its end, a larger one is foreign)
+static bool MapFits(const Common::PlaneBytes &m, const Common::Point &size)
+{
+    return m.IsOk() && (int)m.Width() == size.x && (int)m.Height() == size.y;
+}
+
 
 bool SaveRoboParser::RoboParser(ScriptParser::Parser &parser, const std::string &p1, const std::string &p2)
 {
     if ( !StriCmp(p1, "owner") )
     {
         _r->_owner = parser.stoi(p2);
+        if ( _r->_owner < 0 || _r->_owner >= (int)World::CVFractionsCount )
+            return false;   // no such owner: a damaged file
     }
     else if ( !StriCmp(p1, "is_user_robo") )
     {
@@ -227,6 +242,8 @@ bool SaveBact::SaveBactParser(ScriptParser::Parser &parser, NC_STACK_ypabact *b,
     else if ( !StriCmp(p1, "killerowner") )
     {
         b->_killer_owner = parser.stoi(p2);
+        if ( b->_killer_owner < 0 || b->_killer_owner >= (int)World::CVFractionsCount )
+            return false;
     }
     else if ( !StriCmp(p1, "ident") )
     {
@@ -348,6 +365,8 @@ bool SaveBact::SaveBactParser(ScriptParser::Parser &parser, NC_STACK_ypabact *b,
     else if ( !StriCmp(p1, "gunbasis") )
     {
         NC_STACK_ypagun *guno = dynamic_cast<NC_STACK_ypagun *>(b);
+        if ( !guno )
+            return false;   // a gun basis on a unit that is no gun: a damaged file
 
         Stok stok(p2, " \t_\n");
         std::string tmp;
@@ -369,6 +388,8 @@ bool SaveBact::SaveBactParser(ScriptParser::Parser &parser, NC_STACK_ypabact *b,
         if ( stok.GetNext(&tmp) )
         {
             int id = parser.stoi(tmp);
+            if ( id < 0 || id >= (int)(sizeof(b->_waypoints) / sizeof(b->_waypoints[0])) )
+                return false;   // a damaged file (the caller reports the line as unknown)
             if ( stok.GetNext(&tmp) )
             {
                 b->_waypoints[id].x = parser.stod(tmp, 0);
@@ -380,10 +401,14 @@ bool SaveBact::SaveBactParser(ScriptParser::Parser &parser, NC_STACK_ypabact *b,
     else if ( !StriCmp(p1, "num_wp") )
     {
         b->_waypoints_count = parser.stoi(p2);
+        if ( b->_waypoints_count < 0 || b->_waypoints_count > (int)(sizeof(b->_waypoints) / sizeof(b->_waypoints[0])) )
+            return false;
     }
     else if ( !StriCmp(p1, "count_wp") )
     {
         b->_current_waypoint = parser.stoi(p2);
+        if ( b->_current_waypoint < 0 || b->_current_waypoint > (int)(sizeof(b->_waypoints) / sizeof(b->_waypoints[0])) )
+            return false;
     }
     else
         return false;
@@ -447,6 +472,12 @@ bool SaveSquadParser::IsScope(ScriptParser::Parser &parser, const std::string &w
         if ( !_c )
             return false;
 
+        if ( !_lastRobo )
+        {
+            _c->Delete();   // a squad before any Host Station: a damaged file
+            _c = NULL;
+            return false;
+        }
         _lastCommander = _c;
         _lastRobo->AddSubject(_c);
     }
@@ -463,6 +494,12 @@ bool SaveSquadParser::IsScope(ScriptParser::Parser &parser, const std::string &w
         if ( !_c )
             return false;
 
+        if ( !_lastCommander )
+        {
+            _c->Delete();   // a unit before any squad leader: a damaged file
+            _c = NULL;
+            return false;
+        }
         _lastCommander->AddSubject(_c);
     }
     else
@@ -589,6 +626,14 @@ bool SaveOwnerMapParser::IsScope(ScriptParser::Parser &parser, const std::string
 
     _o._lvlOwnMap = ReadMapAsPlaneBytes(parser);
 
+    // the map must be this level's size and hold owners 0..7 (a damaged file otherwise: the scope is refused)
+    if ( !MapFits(_o._lvlOwnMap, _o._mapSize) )
+        return false;
+    for (int y = 0; y < _o._mapSize.y; y++)
+        for (int x = 0; x < _o._mapSize.x; x++)
+            if ( _o._lvlOwnMap(x, y) >= World::CVFractionsCount )
+                return false;
+
     if ( _o._lvlOwnMap.IsNotNull() )
     {
         for (int y = 0; y < _o._mapSize.y; y++)
@@ -618,6 +663,13 @@ bool SaveBuildingMapParser::IsScope(ScriptParser::Parser &parser, const std::str
         return false;
 
     _o._lvlBuildingsMap = ReadMapAsPlaneBytes(parser);
+
+    if ( !MapFits(_o._lvlBuildingsMap, _o._mapSize) )
+        return false;
+    for (int y = 0; y < _o._mapSize.y; y++)
+        for (int x = 0; x < _o._mapSize.x; x++)
+            if ( _o._lvlBuildingsMap(x, y) >= _o._buildProtos.size() )
+                return false;   // no such building
     
     if ( _o._lvlBuildingsMap.IsNotNull() )
     {
@@ -658,6 +710,10 @@ bool SaveEnergyMapParser::IsScope(ScriptParser::Parser &parser, const std::strin
         return false;
 
     Common::PlaneBytes nrgmap = ReadMapAsPlaneBytes(parser);
+
+    // nine values per sector of this level
+    if ( !nrgmap.IsOk() || (size_t)nrgmap.Width() * nrgmap.Height() < _o._cells.size() * 9 )
+        return false;
 
     if ( nrgmap.IsOk() )
     {
@@ -710,6 +766,10 @@ int SaveHistoryParser::Handle(ScriptParser::Parser &parser, const std::string &p
         stok.GetNext(&tmp);
         int h = parser.stol(tmp, NULL, 0);
 
+        // a damaged size: refused before anything is allocated (the game writes 64 x <rows>)
+        if ( w <= 0 || h <= 0 || w > 4096 || h > 65536 || (int64_t)w * h > 64 * 1024 * 1024 )
+            return ScriptParser::RESULT_BAD_DATA;
+
         std::vector<uint8_t> hh( w * h );
         size_t k = 0;
         for (int i = 0; i < h; i++)
@@ -732,6 +792,8 @@ int SaveHistoryParser::Handle(ScriptParser::Parser &parser, const std::string &p
         while(k < hh.size() && decoders[ hh.at(k) ] != NULL)
         {
             size_t sz = decoders[ hh.at(k) ]->dataSize + 1;
+            if ( k + sz > hh.size() )
+                break;      // a record cut off at the end: not read past the buffer
             _o._history.Write(&hh.at(k), sz);
             k += sz;            
         }
@@ -764,6 +826,8 @@ int SaveSuperBombParser::Handle(ScriptParser::Parser &parser, const std::string 
     if ( !StriCmp(p1, "end") )
         return ScriptParser::RESULT_SCOPE_END;
 
+    if ( StriCmp(p1, "num") && (_id < 0 || _id >= (int)_o._levelInfo.SuperItems.size()) )
+        return ScriptParser::RESULT_BAD_DATA;   // a line before "num", or a level without super items
     if ( !StriCmp(p1, "status") )
     {
         switch( parser.stoi(p2) )
@@ -784,6 +848,8 @@ int SaveSuperBombParser::Handle(ScriptParser::Parser &parser, const std::string 
     else if ( !StriCmp(p1, "num") )
     {
         _id = parser.stoi(p2);
+        if ( _id < 0 || _id >= (int)_o._levelInfo.SuperItems.size() )
+            return ScriptParser::RESULT_BAD_DATA;   // no such super item in this level
     }
     else if ( !StriCmp(p1, "activated_by") )
     {

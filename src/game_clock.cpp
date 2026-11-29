@@ -52,4 +52,19 @@ void Reset()
     g_state = State();
 }
 
+uint32_t DisplaySeconds(uint64_t ticks, uint32_t legacyDivisor, Mode mode)
+{
+    const uint64_t div = (mode == MODE_FIXED_RATE) ? kTicksPerSecond : (legacyDivisor ? legacyDivisor : kMeasuredPerSecond);
+    return (uint32_t)(ticks / div);
+}
+
+uint32_t DisplaySeconds(uint64_t ticks, uint32_t legacyDivisor)
+{
+#ifdef __ANDROID__
+    return DisplaySeconds(ticks, legacyDivisor, MODE_1998);   // Quest clock unchanged
+#else
+    return DisplaySeconds(ticks, legacyDivisor, CurrentMode());
+#endif
+}
+
 }

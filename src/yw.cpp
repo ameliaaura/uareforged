@@ -1,18 +1,31 @@
+#include "display_layout.h"
+#include "display_fit.h"
+#include "text_wrap.h"
 #ifdef UA_VR_ENABLED
 #include "vr/vr.h"
 #include "vr/vr_radio.h"
 #endif
+#include "import_page.h"
 #include <inttypes.h>
+#include <stdexcept>
 #include <string.h>
 #include <math.h>
 #include <string>
 #include "includes.h"
 #include "yw.h"
+#include "gfxsettings.h"
 #include "reforge_marks.h"
 
 #include "yw_internal.h"
 #include "pad_page.h"
+#include "look_switch.h"
+#include "newcomer.h"
+#include "cinema_page.h"
 #include "pad_script.h"
+#ifndef __ANDROID__
+#include "joy_script.h"
+#include "winp.h"
+#endif
 #include "reforge.h"
 #include "loaders.h"
 
@@ -33,6 +46,15 @@
 #include "system/perf.h"
 #include "reforge_sky.h"
 #include "bitmap.h"
+#include "title_picture.h"
+#include "options_layout.h"
+#include "screen_sync.h"
+#include "frame_limit.h"
+#include "background_mode.h"
+#include "monitor_choice.h"
+#include "save_safety.h"
+#include "report_box.h"
+#include "title_boxes.h"
 #include <functional>
 #include <map>
 
@@ -59,6 +81,35 @@ static std::string VRSettingsText(const std::string &flat, const char *vr)
 #endif
     (void)vr;
     return flat;
+}
+
+// Options page: the "Modernised Videos" box. On the flat desktop page the same setting is
+// ADVANCED > "Sharper cutscenes" (it follows the look), so the main page has no second box for it;
+// the Quest and the VR page keep the box.
+static bool OptionsVideosRow()
+{
+#ifdef __ANDROID__
+    return true;
+#else
+#ifdef UA_VR_ENABLED
+    if ( VR::Active() )
+        return true;
+#endif
+    return false;
+#endif
+}
+
+// Options page, the title and the three intro rows (flat desktop): the 1998 text names a Direct3D
+// device and a Help that never worked, and is clipped at 640x480; the new short lines say what the
+// page does (a language without them keeps its 1998 translation).
+static std::string OptionsIntro(uint32_t advId, const std::string &old1998)
+{
+#ifdef __ANDROID__
+    (void)advId;
+    return old1998;
+#else
+    return Locale::Text::Reworded(advId, old1998);
+#endif
 }
 
 #ifdef UA_VR_ENABLED
@@ -262,6 +313,10 @@ size_t NC_STACK_ypaworld::Init(IDVList &stak)
     yw_setInitScriptLoc(this);
 
     Locale::Text::SetLangDefault();
+#ifdef UA_VR_ENABLED
+    // a desktop VR session keeps the 0.8.5 texts (no built-in translations; Locale::Text::BuiltinsOn)
+    Locale::Text::SetBuiltinGate([]() { return !VR::Active(); });
+#endif
     ypaworld_func166("language"); // Load lang strings
 
 //		if ( !make_CD_CHECK(1, 1, v10, v9) )
@@ -289,7 +344,9 @@ size_t NC_STACK_ypaworld::Init(IDVList &stak)
 
     _fxLimit = 16;
     _renderSectors = stak.Get<int32_t>(YW_ATT_VISSECTORS, YW_RENDER_SECTORS_DEF);
+    _drawSectors = _renderSectors;
     _normalVizLimit = stak.Get<int32_t>(YW_ATT_NORMVISLIMIT, 1400);
+    _simVizLimit = _normalVizLimit;
     _normalFadeLength = stak.Get<int32_t>(YW_ATT_FADELENGTH, 600);
     _skyVizLimit = stak.Get<int32_t>(YW_ATT_SKYVISLIMIT, 4200);
     _skyFadeLength = stak.Get<int32_t>(YW_ATT_SKYFADELENGTH, 1100);
@@ -469,19 +526,33 @@ size_t NC_STACK_ypaworld::Process(base_64arg *arg)
 
         if ( _framesElapsed == 1 )
         {
-            yw_arg159 arg159;
-            arg159.unit = _userRobo;
-            arg159.Priority = 128;
-            arg159.MsgID = 41;
+            // a look switch reloads the mission from a snapshot (src/look_switch.h): not a new start
+            const bool lookReload = LookSwitch::TakeReloadStart();
+            if ( !lookReload )
+            {
+                yw_arg159 arg159;
+                arg159.unit = _userRobo;
+                arg159.Priority = 128;
+                arg159.MsgID = 41;
 
-            ypaworld_func159(&arg159);
+                ypaworld_func159(&arg159);
+            }
+            LookSwitch::MissionStarted(this, lookReload);
+            Newcomer::MissionStarted(this, lookReload); // beginner tip cards (training missions only)
 
             // the controller settings the mission plays with (logs and harnesses)
             fprintf(stderr, "input: level %d joystick %s, tank stick layout %s, invert aim tanks %s, aircraft %s\n", _levelInfo.LevelID,
                     (_preferences & World::PREF_JOYDISABLE) ? "off" : "on", (_preferences & World::PREF_ALTJOYSTICK) ? "AIM" : "DRIVE",
                     (_preferences & World::PREF_INVERTAIM_TANK) ? "on" : "off", (_preferences & World::PREF_INVERTAIM_AIR) ? "on" : "off");
             PadScript::MissionStarted(); // dev aid UA_PAD_SCRIPT (inert unless set)
+#ifndef __ANDROID__
+            NC_STACK_winp::StickMissionStarted(); // throttle levers wait until moved (src/joy_devices.h)
+            JoyScript::MissionStarted(); // dev aid UA_JOY_SCRIPT (inert unless set)
+#endif
         }
+#ifndef __ANDROID__
+        JoyScript::GameFrame(this);      // dev aid UA_JOY_SCRIPT / UA_JOY_TAKE (inert unless set)
+#endif
 
         ypaworld_func64__sub6(this);
         ypaworld_EmitAiStats(this, arg->TimeStamp);   // UA_AI_STATS (inert unless env set)
@@ -491,9 +562,20 @@ size_t NC_STACK_ypaworld::Process(base_64arg *arg)
         {
             // the CONTROLLER BUTTONS page (over the in-mission menu) takes all input
             if ( PadPage::IsOpen() )
-                PadPage::Handle(this, arg->field_8);
+            {
+                if ( !ReportBox::IsOpen() ) // the report box open over it: nothing may be taken as a binding
+                    PadPage::Handle(this, arg->field_8);
+                yw_DskRefreshUnderPadPage(this); // the controller settings rows under it follow its changes
+            }
+            else
+                LookSwitch::HandleInput(this, arg->field_8); // F10 / Shift+F10: look switch, compare screenshot
+            Newcomer::HandleInput(this, arg->field_8);       // a tip card on screen: a fresh key / click lets it go (input kept)
+            LookSwitch::BenchInput(this, arg->field_8);      // the first-start benchmark: Esc skips it
 
             ypaworld_func64__sub1(arg->field_8); //Precompute input (add mouse turn)
+#ifndef __ANDROID__
+            JoyScript::GameInput(arg->field_8); // dev aid UA_JOY_SCRIPT: what the vehicle gets (inert unless set)
+#endif
 
             // dev aid UA_PAD_SCRIPT: what the mission got from the controller (the
             // fire / machine gun / missile cam / brake buttons, throttle, keys, hotkeys)
@@ -756,6 +838,8 @@ size_t NC_STACK_ypaworld::Process(base_64arg *arg)
                 }
                 
                 debug_info_draw(arg->field_8);
+                yw_DrawSaveNotice(this);
+                ReportBox::Draw(this); // Send Feedback (src/report_box.h): last, over everything; nothing unless open
 
                 GFX::Engine.EndFrame();
 
@@ -1510,7 +1594,8 @@ size_t NC_STACK_ypaworld::ypaworld_func145(NC_STACK_ypabact *bact)
 
 NC_STACK_ypabact * NC_STACK_ypaworld::ypaworld_func146(ypaworld_arg146 *vhcl_id)
 {
-    if ( vhcl_id->vehicle_id > NUM_VHCL_PROTO )
+    // (a damaged saved game can name any number: only the 256 vehicle slots exist)
+    if ( (int)vhcl_id->vehicle_id < 0 || (int)vhcl_id->vehicle_id >= NUM_VHCL_PROTO )
         return NULL;
 
     World::TVhclProto &vhcl = _vhclProtos[vhcl_id->vehicle_id];
@@ -2123,19 +2208,25 @@ void NC_STACK_ypaworld::DeleteLevel()
     {
         if ( _GameShell )
         {
+            // a practice replay (save_safety.h) changes nothing on disk: no older-save
+            // marker, no profile write (its progress is undone when the mission ends)
+            if ( SaveSafety::EndRules(_practiceReplay, true, false, false).saveProfile )
+            {
             FSMgr::FileHandle *fil = uaOpenFileAlloc(fmt::sprintf("save:%s/sgisold.txt", _GameShell->UserName), "w");
 
             if ( fil )
                 delete fil;
+            else
+            {
+                // the "older mission save" marker could not be made: say so
+                ypa_log_out("Warning: sgisold.txt could not be created\n");
+                SaveSafety::NoteFailure("sgisold.txt", SDL_GetTicks());
+            }
 
             SaveSettings(_GameShell, fmt::sprintf("%s/user.txt", _GameShell->UserName), World::SDF_ALL);
 
-            fil = uaOpenFileAlloc("env:user.def", "w");
-
-            if ( fil )
-            {
-                fil->printf(_GameShell->UserName);
-                delete fil;
+            if ( !uaReplaceFile("env:user.def", _GameShell->UserName) )
+                SaveSafety::NoteFailure("env:user.def", SDL_GetTicks());
             }
         }
     }
@@ -2258,7 +2349,7 @@ void UserData::sub_46D2B4()
     for (int i = 0; i <= 48; i++)
         Input::Engine.SetHotKey(i, "nop");
 
-    for (int i = 1; i <= 45; i++)
+    for (int i = 1; i < World::INPUT_BIND_MAX; i++)
     {
         inpListActiveElement = i;
         p_YW->ReloadInput(i);
@@ -2366,6 +2457,7 @@ bool NC_STACK_ypaworld::InitGameShell(UserData *usr)
     usr->InputConfig[World::INPUT_BIND_LAST_SEAT]   = UserData::TInputConf(World::INPUT_BIND_TYPE_HOTKEY, 44, Input::KC_NONE);
     usr->InputConfig[World::INPUT_BIND_SET_COMM]    = UserData::TInputConf(World::INPUT_BIND_TYPE_HOTKEY, 45, Input::KC_NONE);
     usr->InputConfig[World::INPUT_BIND_ANALYZER]    = UserData::TInputConf(World::INPUT_BIND_TYPE_HOTKEY, 46, Input::KC_NONE);
+    usr->InputConfig[World::INPUT_BIND_REPORT]      = UserData::TInputConf(World::INPUT_BIND_TYPE_HOTKEY, ReportBox::kHotkeyId, Input::KC_F12);
 
     usr->sub_46D2B4();
 
@@ -2733,13 +2825,17 @@ bool NC_STACK_ypaworld::CreateTitleControls(){
 
     int v70 = 0;
     NC_STACK_button::button_64_arg btn_64arg;
+    // The Reforged title picture (HDTex::TitlePictureOn, src/title_picture.h) has a slot under each of the
+    // eight buttons, evenly spaced; else the 1998 places.
+    const bool evenTitle = HDTex::TitlePictureOn();
+    auto titleY = [&](int i, double orig) { return _screenSize.y * (evenTitle ? TitlePicture::ButtonY(i) : orig); };
 
     btn_64arg.tileset_down = 19;
     btn_64arg.tileset_up = 18;
     btn_64arg.button_type = NC_STACK_button::TYPE_BUTTON;
     btn_64arg.field_3A = 30;
     btn_64arg.xpos = _screenSize.x * 0.3328125;
-    btn_64arg.ypos = _screenSize.y * 0.2291666666666666;
+    btn_64arg.ypos = titleY(0, 0.2291666666666666);
     btn_64arg.width = _screenSize.x / 3;
     btn_64arg.caption = Locale::Text::Title(Locale::TITLE_GAME);
     btn_64arg.caption2.clear();
@@ -2748,13 +2844,13 @@ bool NC_STACK_ypaworld::CreateTitleControls(){
     btn_64arg.button_id = UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_SINGLE_PLAYER;
     btn_64arg.upCode = UIWidgets::MAIN_MENU_EVENT_IDS::BTN_SINGLE_PLAYER_UP;
     btn_64arg.flags = NC_STACK_button::FLAG_BORDER | NC_STACK_button::FLAG_CENTER | NC_STACK_button::FLAG_TEXT;
-    btn_64arg.txt_r = _iniColors[68].r;
-    btn_64arg.txt_g = _iniColors[68].g;
-    btn_64arg.txt_b = _iniColors[68].b;
+    btn_64arg.txt_r = evenTitle ? TitlePicture::kCaptionR : _iniColors[68].r;
+    btn_64arg.txt_g = evenTitle ? TitlePicture::kCaptionG : _iniColors[68].g;
+    btn_64arg.txt_b = evenTitle ? TitlePicture::kCaptionB : _iniColors[68].b;
 
     if ( _GameShell->titel_button->Add(&btn_64arg) )
     {
-        btn_64arg.ypos = _screenSize.y * 0.3083333333333334;
+        btn_64arg.ypos = titleY(1, 0.3083333333333334);
         btn_64arg.caption = Locale::Text::Title(Locale::TITLE_NETWORK);
         btn_64arg.caption2.clear();
         btn_64arg.upCode = UIWidgets::MAIN_MENU_EVENT_IDS::BTN_MULTIPLAYER_UP;
@@ -2765,7 +2861,7 @@ bool NC_STACK_ypaworld::CreateTitleControls(){
         if ( _GameShell->titel_button->Add(&btn_64arg) )
         {
             btn_64arg.xpos = _screenSize.x * 0.3328125;
-            btn_64arg.ypos = _screenSize.y * 0.4333333333333334;
+            btn_64arg.ypos = titleY(2, 0.4333333333333334);
             btn_64arg.width = _screenSize.x / 3;
             btn_64arg.caption = Locale::Text::Title(Locale::TITLE_INPUT);
             btn_64arg.caption2.clear();
@@ -2776,7 +2872,7 @@ bool NC_STACK_ypaworld::CreateTitleControls(){
 
             if ( _GameShell->titel_button->Add(&btn_64arg) )
             {
-                btn_64arg.ypos = _screenSize.y * 0.5125;
+                btn_64arg.ypos = titleY(3, 0.5125);
                 btn_64arg.caption = Locale::Text::Title(Locale::TITLE_SETTINGS);
                 btn_64arg.caption2.clear();
                 btn_64arg.upCode = UIWidgets::MAIN_MENU_EVENT_IDS::BTN_OPTIONS_UP;
@@ -2786,7 +2882,7 @@ bool NC_STACK_ypaworld::CreateTitleControls(){
 
                 if ( _GameShell->titel_button->Add(&btn_64arg) )
                 {
-                    btn_64arg.ypos = _screenSize.y * 0.5916666666666667;
+                    btn_64arg.ypos = titleY(4, 0.5916666666666667);
                     btn_64arg.caption = Locale::Text::Title(Locale::TITLE_PROFILE);
                     btn_64arg.caption2.clear();
                     btn_64arg.pressedCode = 0;
@@ -2796,8 +2892,8 @@ bool NC_STACK_ypaworld::CreateTitleControls(){
 
                     if ( _GameShell->titel_button->Add(&btn_64arg) )
                     {
-                        btn_64arg.xpos = _screenSize.x * 0.890625;
-                        btn_64arg.ypos = _screenSize.y * 0.9583333333333334;
+                        btn_64arg.xpos = _screenSize.x * (evenTitle ? TitlePicture::kLangX : 0.890625);
+                        btn_64arg.ypos = _screenSize.y * (evenTitle ? TitlePicture::kCornerY : 0.9583333333333334);
                         btn_64arg.width = _screenSize.x * 0.1;
                         btn_64arg.caption = Locale::Text::Title(Locale::TITLE_LOCALE);
                         btn_64arg.caption2.clear();
@@ -2808,8 +2904,25 @@ bool NC_STACK_ypaworld::CreateTitleControls(){
 
                         if ( _GameShell->titel_button->Add(&btn_64arg) )
                         {
+                            // Port addition: CINEMA (the game's videos again, src/cinema_page.h) in
+                            // the gap between PROFILE and HELP. Desktop only (videos are skipped on
+                            // the Quest); failing to add it must not kill the shell.
+#ifndef __ANDROID__
                             btn_64arg.xpos = _screenSize.x * 0.3328125;
-                            btn_64arg.ypos = _screenSize.y * 0.7166666666666667;
+                            btn_64arg.ypos = titleY(5, 0.6541666666666667);
+                            btn_64arg.width = _screenSize.x / 3;
+                            btn_64arg.caption = Locale::Text::Advanced(Locale::ADV_CINEMA);
+                            btn_64arg.caption2.clear();
+                            btn_64arg.pressedCode = 0;
+                            btn_64arg.downCode = UIWidgets::MAIN_MENU_EVENT_IDS::ALL_DOWN;
+                            btn_64arg.button_id = UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_CINEMA;
+                            btn_64arg.upCode = UIWidgets::MAIN_MENU_EVENT_IDS::BTN_CINEMA_UP;
+                            if ( !_GameShell->titel_button->Add(&btn_64arg) )
+                                ypa_log_out("Titel: CINEMA button not added\n");
+#endif
+
+                            btn_64arg.xpos = _screenSize.x * 0.3328125;
+                            btn_64arg.ypos = titleY(6, 0.7166666666666667);
                             btn_64arg.width = _screenSize.x / 3;
                             btn_64arg.caption = Locale::Text::Title(Locale::TITLE_HELP);
                             btn_64arg.caption2.clear();
@@ -2820,7 +2933,7 @@ bool NC_STACK_ypaworld::CreateTitleControls(){
 
                             if ( _GameShell->titel_button->Add(&btn_64arg) )
                             {
-                                btn_64arg.ypos = _screenSize.y * 0.7958333333333333;
+                                btn_64arg.ypos = titleY(7, 0.7958333333333333);
                                 btn_64arg.caption = Locale::Text::Title(Locale::TITLE_QUIT);
                                 btn_64arg.caption2.clear();
                                 btn_64arg.upCode = UIWidgets::MAIN_MENU_EVENT_IDS::BTN_QUIT_UP;
@@ -2853,10 +2966,10 @@ bool NC_STACK_ypaworld::CreateTitleControls(){
         ver.tileset_down = 16;
         ver.tileset_up = 16;
         ver.field_3A = 16;
-        ver.xpos = _screenSize.x * 0.45;
-        ver.ypos = _screenSize.y * 0.9583333333333334;
-        ver.width = _screenSize.x * 0.42;
-        ver.caption = Common::ShellLabel;
+        ver.xpos = _screenSize.x * (evenTitle ? TitlePicture::kVerX : 0.45);
+        ver.ypos = _screenSize.y * (evenTitle ? TitlePicture::kCornerY : 0.9583333333333334);
+        ver.width = _screenSize.x * (evenTitle ? TitlePicture::kVerW : 0.42);
+        ver.caption = Common::ShellLabel();
         ver.caption2.clear();
         ver.downCode = 0;
         ver.upCode = 0;
@@ -3091,17 +3204,118 @@ bool NC_STACK_ypaworld::CreateConfirmControls()
     _GameShell->confirm_button->HideScreen();
     return true;
 }
-// Input page: "Invert vertical aim (tanks)" and "(aircraft)", two checkboxes on one row
-// (left at the list's left edge, right in the joystick row's right column).
-static bool AddInputInvertRow(NC_STACK_ypaworld *yw, int ypos, int menuWidth)
+// "KEYS: 1998 / MODERN (WASD) / CUSTOM" (src/key_layout.h): a button in the free left part of the
+// Force Feedback row (id 1084); clicking it asks, then switches the keys the two layouts set
+// differently. Desktop only: the VR shell keeps its page as it is.
+static bool AddInputLayoutButton(NC_STACK_ypaworld *yw, int ypos)
+{
+#ifdef __ANDROID__
+    return true; // the Quest app keeps its page as it is (desktop keyboard and mouse only)
+#endif
+#ifdef UA_VR_ENABLED
+    if ( VR::Active() )
+        return true;
+#endif
+    NC_STACK_button::button_64_arg a;
+    a.tileset_down = 19;
+    a.tileset_up = 18;
+    a.field_3A = 30;
+    a.button_type = NC_STACK_button::TYPE_BUTTON;
+    a.xpos = 0;
+    a.ypos = ypos;
+    a.width = button1LineWidth - buttonsSpace;
+    a.caption = Locale::Text::Advanced(Locale::ADV_KEYS_1998);
+    a.caption2.clear();
+    a.flags = NC_STACK_button::FLAG_BORDER | NC_STACK_button::FLAG_CENTER | NC_STACK_button::FLAG_TEXT;
+    a.downCode = 1251;
+    a.upCode = 1084;
+    a.pressedCode = 0;
+    a.button_id = 1084;
+    a.txt_r = yw->_iniColors[68].r;
+    a.txt_g = yw->_iniColors[68].g;
+    a.txt_b = yw->_iniColors[68].b;
+    return yw->_GameShell->button_input_button->Add(&a) != 0;
+}
+
+// Input page invert rows, two checkboxes per row (left at the list's left edge, right in
+// the joystick row's right column): "Invert vertical aim (tanks)" / "(aircraft)", then
+// "Invert mouse up/down" / "left/right" and "Invert steering (controller)" in the two rows
+// under it; OK / Cancel / Help come last, under all three.
+// "Shift adds to route" (src/route_queue.h): a checkbox in the free left part of the Engine
+// Vibration row, under the KEYS button (id 1085, codes 1086 ticked / 1087 cleared). Desktop only.
+static bool AddInputRouteBox(NC_STACK_ypaworld *yw, int ypos, int menuWidth)
+{
+#ifdef __ANDROID__
+    return true; // the Quest app keeps its page as it is (desktop keyboard and mouse only)
+#endif
+#ifdef UA_VR_ENABLED
+    if ( VR::Active() )
+        return true;
+#endif
+    NC_STACK_button::button_64_arg a;
+    a.tileset_down = 19;
+    a.tileset_up = 18;
+    a.field_3A = 30;
+    a.button_type = NC_STACK_button::TYPE_CHECKBX;
+    a.xpos = 0;
+    a.ypos = ypos;
+    a.width = checkBoxWidth;
+    a.caption = "g";
+    a.caption2 = "g";
+    a.flags = 0;
+    a.downCode = 1086;
+    a.upCode = 1087;
+    a.pressedCode = 0;
+    a.button_id = 1085;
+    if ( !yw->_GameShell->button_input_button->Add(&a) )
+        return false;
+
+    a = NC_STACK_button::button_64_arg();
+    a.tileset_down = 16;
+    a.tileset_up = 16;
+    a.field_3A = 16;
+    a.button_type = NC_STACK_button::TYPE_CAPTION;
+    a.xpos = checkBoxWidth + buttonsSpace;
+    a.ypos = ypos;
+    a.width = menuWidth / 3 - checkBoxWidth - 2 * buttonsSpace; // up to the Engine Vibration checkbox
+    a.caption = Locale::Text::Advanced(Locale::ADV_ROUTE_APPEND);
+    a.caption2.clear();
+    a.button_id = 2;
+    a.flags = NC_STACK_button::FLAG_TEXT;
+    a.txt_r = yw->_iniColors[60].r;
+    a.txt_g = yw->_iniColors[60].g;
+    a.txt_b = yw->_iniColors[60].b;
+    return yw->_GameShell->button_input_button->Add(&a) != 0;
+}
+
+static bool AddInputInvertRow(NC_STACK_ypaworld *yw, int ypos, int menuWidth, int row = 0)
 {
     NC_STACK_button::button_64_arg a;
-    const struct { int x, w; int id, down, up; Locale::ADV cap; } boxes[2] = {
-        { 0, menuWidth / 2 - checkBoxWidth - 2 * buttonsSpace, 1067, 1070, 1071, Locale::ADV_INVERTAIM_TANK },
-        { buttonsSpace + menuWidth / 2, menuWidth / 2 - checkBoxWidth - 2 * buttonsSpace, 1068, 1072, 1073, Locale::ADV_INVERTAIM_AIR },
+    struct Box { int x, w; int id, down, up; Locale::ADV cap; };
+    const int w = menuWidth / 2 - checkBoxWidth - 2 * buttonsSpace;
+    const Box rows[3][2] = {
+        { { 0, w, 1067, 1070, 1071, Locale::ADV_INVERTAIM_TANK },
+          { buttonsSpace + menuWidth / 2, w, 1068, 1072, 1073, Locale::ADV_INVERTAIM_AIR } },
+        { { 0, w, 1076, 1080, 1081, Locale::ADV_INVERT_MOUSEY },
+          { buttonsSpace + menuWidth / 2, w, 1077, 1082, 1083, Locale::ADV_INVERT_MOUSEX } },
+        { { 0, w, 1075, 1078, 1079, Locale::ADV_INVERT_PADX },
+          { -1, 0, 0, 0, 0, Locale::ADV_INVERT_PADX } },
     };
-    for (const auto &b : boxes)
+#ifdef UA_VR_ENABLED
+    // The mouse and controller-steering inverts are desktop play only: VR never captures
+    // the mouse and keeps its own controller mapping, so the VR shell does not show them.
+    if ( row > 0 && VR::Active() )
     {
+        printf("input page: invert row %d not shown (VR)\n", row);
+        return true;
+    }
+#endif
+    if ( row > 0 )
+        printf("input page: invert row %d shown\n", row);
+    for (const auto &b : rows[row])
+    {
+        if ( b.x < 0 )
+            continue;
         a = NC_STACK_button::button_64_arg();
         a.tileset_down = 19;
         a.tileset_up = 18;
@@ -3146,10 +3360,24 @@ bool NC_STACK_ypaworld::CreateInputControls()
 {
     int menuWidth = _screenSize.x * 0.7;
     int posLeftPaddingX = (_screenSize.x - menuWidth) / 2;
+    // OK / Help / Cancel: the last row of the page, under the two desktop invert rows (as on the Options
+    // page); in VR those rows are not shown, so the buttons keep their place
+    // (the Quest / phone page keeps its 22868e5 places: buttons at bottomButtonsY, inverts under them)
+    int inputOkY = bottomButtonsY + 2 * (vertMenuSpace + _fontH);
+    int invertY1 = bottomButtonsY, invertY2 = bottomButtonsY + vertMenuSpace + _fontH;
+#ifdef UA_VR_ENABLED
+    if ( VR::Active() )
+        inputOkY = bottomButtonsY;
+#endif
+#ifdef __ANDROID__
+    inputOkY = bottomButtonsY;
+    invertY1 = bottomButtonsY + 2 * vertMenuSpace + _fontH;
+    invertY2 = bottomButtonsY + 3 * vertMenuSpace + 2 * _fontH;
+#endif
     
     GuiList::tInit args;
     args.resizeable = false;
-    args.numEntries = 45;
+    args.numEntries = World::INPUT_BIND_MAX - 1;
     args.shownEntries = 8;
     args.firstShownEntry = 0;
     args.selectedEntry = 0;
@@ -3181,6 +3409,39 @@ bool NC_STACK_ypaworld::CreateInputControls()
         ypa_log_out("Unable to create Input-Button\n");
         return false;
     }
+
+    // the three intro lines as the .lng has them, unless one is wider than its caption in this font (the 1998 look's
+    // bitmap font is wider: the 1998 Russian file's second line, the English one's first): then the same words,
+    // wrapped again over the three lines when that cuts off less (src/text_wrap.h). The room is the caption's own
+    // width (a TYPE_CAPTION text gets the button's whole width). Not on the Quest, not in a desktop VR session: their
+    // page keeps the lines as in 0.8.6.
+    std::vector<std::string> inputIntro = { Locale::Text::Dialogs(Locale::DLG_I_TXT2), Locale::Text::Dialogs(Locale::DLG_I_TXT3),
+                                            Locale::Text::Dialogs(Locale::DLG_I_TXT4) };
+    bool introFit = true;
+#ifdef UA_VR_ENABLED
+    if ( VR::Active() )
+        introFit = false;
+#endif
+#ifndef __ANDROID__
+    if ( introFit )
+    {
+        TileMap *capFont = GFX::Engine.GetTileset(16);
+        auto measure = [capFont](const std::string &t) {
+            const int w = GFX::Engine.TextWidth(t);
+            return (w >= 0 || !capFont) ? w : capFont->GetWidth(t);
+        };
+        const int room = menuWidth;
+        const std::vector<std::string> fitted = TextWrap::FitParagraph(inputIntro, measure, room);
+        if ( fitted != inputIntro )
+            printf("input page: intro re-wrapped to fit (%d px)\n", room);
+        inputIntro = fitted;
+    }
+#else
+    (void)introFit;
+#endif
+    for (std::string &l : inputIntro)
+        if ( l.empty() )
+            l = " "; // a caption button refuses an empty caption
     int v70 = 0;
     NC_STACK_button::button_64_arg btn_64arg;
 
@@ -3207,7 +3468,7 @@ bool NC_STACK_ypaworld::CreateInputControls()
     {
         btn_64arg.xpos = 0;
         btn_64arg.ypos = vertMenuSpace + _fontH;
-        btn_64arg.caption = Locale::Text::Dialogs(Locale::DLG_I_TXT2);
+        btn_64arg.caption = inputIntro[0];
         btn_64arg.caption2.clear();
         btn_64arg.pressedCode = 0;
         btn_64arg.button_id = 1058;
@@ -3219,7 +3480,7 @@ bool NC_STACK_ypaworld::CreateInputControls()
         {
             btn_64arg.xpos = 0;
             btn_64arg.ypos = 2 * (_fontH + vertMenuSpace);
-            btn_64arg.caption = Locale::Text::Dialogs(Locale::DLG_I_TXT3);
+            btn_64arg.caption = inputIntro[1];
             btn_64arg.caption2.clear();
             btn_64arg.pressedCode = 0;
             btn_64arg.button_id = 1059;
@@ -3228,7 +3489,7 @@ bool NC_STACK_ypaworld::CreateInputControls()
             {
                 btn_64arg.xpos = 0;
                 btn_64arg.ypos = 3 * (vertMenuSpace + _fontH);
-                btn_64arg.caption = Locale::Text::Dialogs(Locale::DLG_I_TXT4);
+                btn_64arg.caption = inputIntro[2];
                 btn_64arg.caption2.clear();
                 btn_64arg.pressedCode = 0;
                 btn_64arg.button_id = 1060;
@@ -3373,7 +3634,7 @@ bool NC_STACK_ypaworld::CreateInputControls()
                                                 if ( _GameShell->button_input_button->Add(&btn_64arg) )
                                                 {
                                                     btn_64arg.xpos = 0;
-                                                    btn_64arg.ypos = bottomButtonsY;
+                                                    btn_64arg.ypos = inputOkY;
                                                     btn_64arg.width = button1LineWidth;
                                                     btn_64arg.button_type = NC_STACK_button::TYPE_BUTTON;
                                                     btn_64arg.caption = Locale::Text::Common(Locale::CMN_OK);
@@ -3386,7 +3647,7 @@ bool NC_STACK_ypaworld::CreateInputControls()
                                                     if ( _GameShell->button_input_button->Add(&btn_64arg) )
                                                     {
                                                         btn_64arg.xpos = bottomThirdBtnPosX;
-                                                        btn_64arg.ypos = bottomButtonsY;
+                                                        btn_64arg.ypos = inputOkY;
                                                         btn_64arg.width = button1LineWidth;
                                                         btn_64arg.caption = Locale::Text::Common(Locale::CMN_HELP);
                                                         btn_64arg.upCode = 1250;
@@ -3397,7 +3658,7 @@ bool NC_STACK_ypaworld::CreateInputControls()
                                                         if ( _GameShell->button_input_button->Add(&btn_64arg) )
                                                         {
                                                             btn_64arg.xpos = bottomSecondBtnPosX;
-                                                            btn_64arg.ypos = bottomButtonsY;
+                                                            btn_64arg.ypos = inputOkY;
                                                             btn_64arg.width = button1LineWidth;
                                                             btn_64arg.caption = Locale::Text::Common(Locale::CMN_CANCEL);
                                                             btn_64arg.upCode = 1054;
@@ -3447,7 +3708,11 @@ bool NC_STACK_ypaworld::CreateInputControls()
                                                                     {
                                                                         // Port addition: the vertical aim inverts, one row
                                                                         // below, laid out like the joystick row.
-                                                                        v70 = AddInputInvertRow(this, 9 * vertMenuSpace + 17 * _fontH, menuWidth) ? 1 : 0;
+                                                                        v70 = AddInputLayoutButton(this, 7 * vertMenuSpace + 15 * _fontH) &&
+                                                                              AddInputRouteBox(this, 8 * vertMenuSpace + 16 * _fontH, menuWidth) &&
+                                                                              AddInputInvertRow(this, 9 * vertMenuSpace + 17 * _fontH, menuWidth) &&
+                                                                              AddInputInvertRow(this, invertY1, menuWidth, 1) &&
+                                                                              AddInputInvertRow(this, invertY2, menuWidth, 2) ? 1 : 0;
                                                                     }
                                                                 }
                                                             }
@@ -3487,6 +3752,23 @@ bool NC_STACK_ypaworld::CreateInputControls()
         a.txt_g = _iniColors[68].g;
         a.txt_b = _iniColors[68].b;
         v70 = _GameShell->button_input_button->Add(&a) ? 1 : 0;
+#ifndef __ANDROID__
+        // Port addition: the STICK AND THROTTLE page (src/stick_page.h), in the CONTROLLER
+        // BUTTONS / Help column on the "Invert steering (controller)" row (its right half is
+        // free); not in the VR shell (that row is not shown there)
+        bool stickBtn = v70 != 0;
+#ifdef UA_VR_ENABLED
+        stickBtn = stickBtn && !VR::Active();
+#endif
+        if ( stickBtn )
+        {
+            a.ypos = invertY2;
+            a.caption = Locale::Text::Advanced(Locale::ADV_STICK_TITLE);
+            a.upCode = 1090;
+            a.button_id = 1090;
+            v70 = _GameShell->button_input_button->Add(&a) ? 1 : 0;
+        }
+#endif
     }
     if ( !v70 )
     {
@@ -3501,6 +3783,12 @@ bool NC_STACK_ypaworld::CreateVideoControls()
 {
     int menuWidth = _screenSize.x * 0.7;
     int posLeftPaddingX = (_screenSize.x - menuWidth) / 2;
+    // OK / Help / Cancel: the last row of the page, under the screen-fit row (flat); VR keeps its layout
+    int okRowY = bottomButtonsY + vertMenuSpace + _fontH + vertMenuSpace;
+#ifdef UA_VR_ENABLED
+    if ( VR::Active() )
+        okRowY = bottomButtonsY;
+#endif
     
     int v261 = 0;
     int v3 = 0;
@@ -3603,7 +3891,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
     btn_64arg.xpos = 0;
     btn_64arg.ypos = 0;
     btn_64arg.width = menuWidth;
-    btn_64arg.caption = Locale::Text::Dialogs(Locale::DLG_S_TITLE);
+    btn_64arg.caption = OptionsIntro(Locale::ADV_OPT_TITLE, Locale::Text::Dialogs(Locale::DLG_S_TITLE));
     btn_64arg.caption2.clear();
     btn_64arg.downCode = 0;
     btn_64arg.upCode = 0;
@@ -3619,7 +3907,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
         btn_64arg.xpos = 0;
         btn_64arg.ypos = vertMenuSpace + _fontH;
         btn_64arg.width = menuWidth;
-        btn_64arg.caption = VRSettingsText(Locale::Text::Dialogs(Locale::DLG_S_TXT2), " "); // row 1 = RESTORE VR DEFAULTS + FPS COUNTER
+        btn_64arg.caption = VRSettingsText(OptionsIntro(Locale::ADV_OPT_TXT2, Locale::Text::Dialogs(Locale::DLG_S_TXT2)), " "); // row 1 = RESTORE VR DEFAULTS + FPS COUNTER
         btn_64arg.caption2.clear();
         btn_64arg.button_id = 1169;
         btn_64arg.txt_r = _iniColors[60].r;
@@ -3631,7 +3919,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
             btn_64arg.xpos = 0;
             btn_64arg.ypos = 2 * (_fontH + vertMenuSpace);
             btn_64arg.width = menuWidth;
-            btn_64arg.caption = VRSettingsText(Locale::Text::Dialogs(Locale::DLG_S_TXT3), " ");
+            btn_64arg.caption = VRSettingsText(OptionsIntro(Locale::ADV_OPT_TXT3, Locale::Text::Dialogs(Locale::DLG_S_TXT3)), " ");
             btn_64arg.button_id = 1170;
             btn_64arg.caption2.clear();
 
@@ -3640,7 +3928,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                 btn_64arg.xpos = 0;
                 btn_64arg.width = menuWidth;
                 btn_64arg.ypos = 3 * (_fontH + vertMenuSpace);
-                btn_64arg.caption = VRSettingsText(Locale::Text::Dialogs(Locale::DLG_S_TXT4), " ");
+                btn_64arg.caption = VRSettingsText(OptionsIntro(Locale::ADV_OPT_TXT4, Locale::Text::Dialogs(Locale::DLG_S_TXT4)), " ");
                 btn_64arg.caption2.clear();
                 btn_64arg.button_id = 1171;
 
@@ -3658,7 +3946,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                     btn_64arg.downCode = 0;
                     btn_64arg.upCode = 0;
                     btn_64arg.pressedCode = 0;
-                    btn_64arg.button_id = 2;
+                    btn_64arg.button_id = OptionsLayout::ID_CAP_RES;
                     btn_64arg.flags = NC_STACK_button::FLAG_BORDER | NC_STACK_button::FLAG_TEXT;
                     btn_64arg.txt_r = _iniColors[60].r;
                     btn_64arg.txt_g = _iniColors[60].g;
@@ -3693,13 +3981,13 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                             btn_64arg.ypos = 2 * (3 * (vertMenuSpace + _fontH));
                             btn_64arg.width = v294 * 0.4;
                             // in VR the Direct3D Device row (only OpenGL exists there) is the VR MODE row
-                            btn_64arg.caption = VRSettingsText(Locale::Text::Dialogs(Locale::DLG_S_SEL3D), "VR Mode:");
+                            btn_64arg.caption = VRSettingsText(OptionsIntro(Locale::ADV_OPT_DEVICE, Locale::Text::Dialogs(Locale::DLG_S_SEL3D)), "VR Mode:");
                             btn_64arg.caption2.clear();
                             btn_64arg.downCode = 0;
                             btn_64arg.upCode = 0;
                             btn_64arg.pressedCode = 0;
                             btn_64arg.flags = NC_STACK_button::FLAG_BORDER | NC_STACK_button::FLAG_TEXT;
-                            btn_64arg.button_id = 2;
+                            btn_64arg.button_id = OptionsLayout::ID_CAP_DEVICE;
                             btn_64arg.txt_r = _iniColors[60].r;
                             btn_64arg.txt_g = _iniColors[60].g;
                             btn_64arg.txt_b = _iniColors[60].b;
@@ -3767,7 +4055,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                         btn_64arg.upCode = 0;
                                         btn_64arg.pressedCode = 0;
                                         btn_64arg.flags = NC_STACK_button::FLAG_TEXT;
-                                        btn_64arg.button_id = 2;
+                                        btn_64arg.button_id = OptionsLayout::ID_CAP_FARVIEW;
                                         btn_64arg.txt_r = _iniColors[60].r;
                                         btn_64arg.txt_g = _iniColors[60].g;
                                         btn_64arg.txt_b = _iniColors[60].b;
@@ -3796,12 +4084,12 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                                 btn_64arg.width = v120;
                                                 btn_64arg.xpos = 4 * buttonsSpace + v120 + 2 * checkBoxWidth;
                                                 btn_64arg.button_type = NC_STACK_button::TYPE_CAPTION;
-                                                btn_64arg.caption = Locale::Text::Dialogs(Locale::DLG_S_SKY);
+                                                btn_64arg.caption = VRSettingsText(OptionsIntro(Locale::ADV_OPT_SKY, Locale::Text::Dialogs(Locale::DLG_S_SKY)), Locale::Text::Dialogs(Locale::DLG_S_SKY).c_str());
                                                 btn_64arg.caption2.clear();
                                                 btn_64arg.downCode = 0;
                                                 btn_64arg.upCode = 0;
                                                 btn_64arg.pressedCode = 0;
-                                                btn_64arg.button_id = 2;
+                                                btn_64arg.button_id = OptionsLayout::ID_CAP_SKY;
                                                 btn_64arg.flags = NC_STACK_button::FLAG_TEXT;
 
                                                 if ( _GameShell->video_button->Add(&btn_64arg) )
@@ -3834,7 +4122,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                                         btn_64arg.downCode = 0;
                                                         btn_64arg.upCode = 0;
                                                         btn_64arg.pressedCode = 0;
-                                                        btn_64arg.button_id = 2;
+                                                        btn_64arg.button_id = OptionsLayout::ID_CAP_SWMOUSE;
                                                         btn_64arg.flags = NC_STACK_button::FLAG_TEXT;
 
                                                         if ( _GameShell->video_button->Add(&btn_64arg) )
@@ -3867,7 +4155,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                                                 btn_64arg.downCode = 0;
                                                                 btn_64arg.upCode = 0;
                                                                 btn_64arg.pressedCode = 0;
-                                                                btn_64arg.button_id = 2;
+                                                                btn_64arg.button_id = OptionsLayout::ID_CAP_WINDOWED;
 
                                                                 if ( _GameShell->video_button->Add(&btn_64arg) )
                                                                 {
@@ -3881,7 +4169,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                                                     btn_64arg.downCode = 0;
                                                                     btn_64arg.upCode = 0;
                                                                     btn_64arg.pressedCode = 0;
-                                                                    btn_64arg.button_id = 0;
+                                                                    btn_64arg.button_id = OptionsLayout::ID_CAP_16BIT;
 
                                                                     if ( _GameShell->video_button->Add(&btn_64arg) )
                                                                     {
@@ -3912,7 +4200,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                                                             btn_64arg.downCode = 0;
                                                                             btn_64arg.upCode = 0;
                                                                             btn_64arg.pressedCode = 0;
-                                                                            btn_64arg.button_id = 0;
+                                                                            btn_64arg.button_id = OptionsLayout::ID_CAP_MUSIC;
                                                                             btn_64arg.flags = NC_STACK_button::FLAG_TEXT;
 
                                                                             if ( _GameShell->video_button->Add(&btn_64arg) )
@@ -3961,7 +4249,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                                                                         btn_64arg.downCode = 0;
                                                                                         btn_64arg.upCode = 0;
                                                                                         btn_64arg.pressedCode = 0;
-                                                                                        btn_64arg.button_id = 0;
+                                                                                        btn_64arg.button_id = OptionsLayout::ID_CAP_ENEMYIND;
                                                                                         btn_64arg.flags = NC_STACK_button::FLAG_TEXT;
 
                                                                                         if ( _GameShell->video_button->Add(&btn_64arg) )
@@ -3972,12 +4260,12 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                                                                             btn_64arg.button_type = NC_STACK_button::TYPE_CAPTION;
                                                                                             btn_64arg.xpos = v120 + 2 * checkBoxWidth + 4 * buttonsSpace;
                                                                                             btn_64arg.width = v120;
-                                                                                            btn_64arg.caption = Locale::Text::Dialogs(Locale::DLG_S_INVERT);
+                                                                                            btn_64arg.caption = VRSettingsText(OptionsIntro(Locale::ADV_OPT_STEREO, Locale::Text::Dialogs(Locale::DLG_S_INVERT)), Locale::Text::Dialogs(Locale::DLG_S_INVERT).c_str());
                                                                                             btn_64arg.caption2.clear();
                                                                                             btn_64arg.downCode = 0;
                                                                                             btn_64arg.upCode = 0;
                                                                                             btn_64arg.pressedCode = 0;
-                                                                                            btn_64arg.button_id = 0;
+                                                                                            btn_64arg.button_id = OptionsLayout::ID_CAP_STEREO;
                                                                                             btn_64arg.flags = NC_STACK_button::FLAG_TEXT;
 
                                                                                             if ( _GameShell->video_button->Add(&btn_64arg) )
@@ -4010,7 +4298,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                                                                                     btn_64arg.downCode = 0;
                                                                                                     btn_64arg.upCode = 0;
                                                                                                     btn_64arg.pressedCode = 0;
-                                                                                                    btn_64arg.button_id = 2;
+                                                                                                    btn_64arg.button_id = OptionsLayout::ID_CAP_FX;
                                                                                                     btn_64arg.flags = NC_STACK_button::FLAG_TEXT;
 
                                                                                                     if ( _GameShell->video_button->Add(&btn_64arg) )
@@ -4063,7 +4351,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                                                                                                 btn_64arg.downCode = 0;
                                                                                                                 btn_64arg.upCode = 0;
                                                                                                                 btn_64arg.pressedCode = 0;
-                                                                                                                btn_64arg.button_id = 2;
+                                                                                                                btn_64arg.button_id = OptionsLayout::ID_CAP_VOL;
                                                                                                                 btn_64arg.flags = NC_STACK_button::FLAG_TEXT;
 
                                                                                                                 if ( _GameShell->video_button->Add(&btn_64arg) )
@@ -4116,7 +4404,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                                                                                                             btn_64arg.upCode = 0;
                                                                                                                             btn_64arg.pressedCode = 0;
                                                                                                                             btn_64arg.flags = NC_STACK_button::FLAG_TEXT;
-                                                                                                                            btn_64arg.button_id = 2;
+                                                                                                                            btn_64arg.button_id = OptionsLayout::ID_CAP_MVOL;
 
                                                                                                                             if ( _GameShell->video_button->Add(&btn_64arg) )
                                                                                                                             {
@@ -4161,7 +4449,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                                                                                                                         btn_64arg.field_3A = 30;
                                                                                                                                         btn_64arg.button_type = NC_STACK_button::TYPE_BUTTON;
                                                                                                                                         btn_64arg.xpos = 0;
-                                                                                                                                        btn_64arg.ypos = bottomButtonsY;
+                                                                                                                                        btn_64arg.ypos = okRowY; // OK / Help / Cancel last on the page
                                                                                                                                         btn_64arg.width = button1LineWidth;
                                                                                                                                         btn_64arg.tileset_down = 19;
                                                                                                                                         btn_64arg.caption = Locale::Text::Common(Locale::CMN_OK);
@@ -4178,7 +4466,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                                                                                                                         if ( _GameShell->video_button->Add(&btn_64arg) )
                                                                                                                                         {
                                                                                                                                             btn_64arg.xpos = bottomThirdBtnPosX;
-                                                                                                                                            btn_64arg.ypos = bottomButtonsY;
+                                                                                                                                            btn_64arg.ypos = okRowY; // OK / Help / Cancel last on the page
                                                                                                                                             btn_64arg.width = button1LineWidth;
                                                                                                                                             btn_64arg.caption = Locale::Text::Common(Locale::CMN_HELP);
                                                                                                                                             btn_64arg.upCode = 1250;
@@ -4190,7 +4478,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                                                                                                                             if ( _GameShell->video_button->Add(&btn_64arg) )
                                                                                                                                             {
                                                                                                                                                 btn_64arg.xpos = bottomSecondBtnPosX;
-                                                                                                                                                btn_64arg.ypos = bottomButtonsY;
+                                                                                                                                                btn_64arg.ypos = okRowY; // OK / Help / Cancel last on the page
                                                                                                                                                 btn_64arg.width = button1LineWidth;
                                                                                                                                                 btn_64arg.caption = Locale::Text::Common(Locale::CMN_CANCEL);
                                                                                                                                                 btn_64arg.upCode = 1125;
@@ -4222,7 +4510,8 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                                                                                                                                     btn_64arg.pressedCode = 0;
                                                                                                                                                     btn_64arg.button_id = 1173;
 
-                                                                                                                                                    if ( _GameShell->video_button->Add(&btn_64arg) )
+                                                                                                                                                    const bool videosRow = OptionsVideosRow();
+    if ( !videosRow || _GameShell->video_button->Add(&btn_64arg) )
                                                                                                                                                     {
                                                                                                                                                         btn_64arg.tileset_down = 16;
                                                                                                                                                         btn_64arg.tileset_up = 16;
@@ -4232,7 +4521,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                                                                                                                                         btn_64arg.width = VRRowLabelWidth(v120, v120, checkBoxWidth, buttonsSpace); // flat: right half = Graphics rows; VR: narrowed for the vignette controls
                                                                                                                                                         btn_64arg.caption = Locale::Text::Advanced(Locale::ADV_MOVIEHD);
                                                                                                                                                         btn_64arg.caption2.clear();
-                                                                                                                                                        btn_64arg.button_id = 2;
+                                                                                                                                                        btn_64arg.button_id = OptionsLayout::ID_CAP_MOVIEHD;
                                                                                                                                                         btn_64arg.downCode = 0;
                                                                                                                                                         btn_64arg.upCode = 0;
                                                                                                                                                         btn_64arg.pressedCode = 0;
@@ -4241,7 +4530,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                                                                                                                                         btn_64arg.txt_g = _iniColors[60].g;
                                                                                                                                                         btn_64arg.txt_b = _iniColors[60].b;
 
-                                                                                                                                                        if ( _GameShell->video_button->Add(&btn_64arg) )
+                                                                                                                                                        if ( !videosRow || _GameShell->video_button->Add(&btn_64arg) )
                                                                                                                                                         {
                                                                                                                                                             // Port addition: "Fullscreen Movies" —
                                                                                                                                                             // crop the 4:3 films to cover the window
@@ -4252,7 +4541,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                                                                                                                                             btn_64arg.field_3A = 30;
                                                                                                                                                             btn_64arg.button_type = NC_STACK_button::TYPE_CHECKBX;
                                                                                                                                                             btn_64arg.xpos = 0;
-                                                                                                                                                            btn_64arg.ypos = 15 * (vertMenuSpace + _fontH);
+                                                                                                                                                            btn_64arg.ypos = (videosRow ? 15 : 14) * (vertMenuSpace + _fontH); // up a row where the videos box is not
                                                                                                                                                             btn_64arg.width = checkBoxWidth;
                                                                                                                                                             btn_64arg.caption = "g";
                                                                                                                                                             btn_64arg.caption2 = "g";
@@ -4272,7 +4561,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                                                                                                                                                 btn_64arg.width = VRRowLabelWidth(v120, v120, checkBoxWidth, buttonsSpace); // flat: right half = Graphics rows; VR: narrowed for the vignette controls
                                                                                                                                                                 btn_64arg.caption = Locale::Text::Advanced(Locale::ADV_MOVIEFILL);
                                                                                                                                                                 btn_64arg.caption2.clear();
-                                                                                                                                                                btn_64arg.button_id = 2;
+                                                                                                                                                                btn_64arg.button_id = OptionsLayout::ID_CAP_MOVIEFILL;
                                                                                                                                                                 btn_64arg.downCode = 0;
                                                                                                                                                                 btn_64arg.upCode = 0;
                                                                                                                                                                 btn_64arg.pressedCode = 0;
@@ -4297,7 +4586,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                                                                                                                                                     btn_64arg.field_3A = 30;
                                                                                                                                                                     btn_64arg.button_type = NC_STACK_button::TYPE_CHECKBX;
                                                                                                                                                                     btn_64arg.xpos = 0;
-                                                                                                                                                                    btn_64arg.ypos = 16 * (vertMenuSpace + _fontH);
+                                                                                                                                                                    btn_64arg.ypos = (videosRow ? 16 : 15) * (vertMenuSpace + _fontH);
                                                                                                                                                                     btn_64arg.width = checkBoxWidth;
                                                                                                                                                                     btn_64arg.caption = "g";
                                                                                                                                                                     btn_64arg.caption2 = "g";
@@ -4317,7 +4606,7 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                                                                                                                                                         btn_64arg.width = VRRowLabelWidth(v120, v120, checkBoxWidth, buttonsSpace); // flat: right half = Graphics rows; VR: narrowed for the vignette controls
                                                                                                                                                                         btn_64arg.caption = Locale::Text::Advanced(Locale::ADV_WALLSIG);
                                                                                                                                                                         btn_64arg.caption2.clear();
-                                                                                                                                                                        btn_64arg.button_id = 2;
+                                                                                                                                                                        btn_64arg.button_id = OptionsLayout::ID_CAP_WALLSIG;
                                                                                                                                                                         btn_64arg.downCode = 0;
                                                                                                                                                                         btn_64arg.upCode = 0;
                                                                                                                                                                         btn_64arg.pressedCode = 0;
@@ -4464,11 +4753,23 @@ bool NC_STACK_ypaworld::CreateVideoControls()
 
                                                                                                                                                                                 btn_64arg.xpos = gx;
                                                                                                                                                                                 btn_64arg.ypos = 14 * (vertMenuSpace + _fontH);
-                                                                                                                                                                                btn_64arg.width = gw;
-                                                                                                                                                                                btn_64arg.caption = "GRAPHICS: HIGH";
+                                                                                                                                                                                // Row 14: LOOK (1998 / REFORGED) | QUALITY (LOW..ULTRA), the two choices most players need (src/gfx_look.h);
+                                                                                                                                                                                // rows 15-16: ADVANCED opens the per-feature rows (GfxMenuRefresh lays them out).
+                                                                                                                                                                                _GameShell->gfxRowX = gx;
+                                                                                                                                                                                _GameShell->gfxRowW = gw;
+                                                                                                                                                                                btn_64arg.width = gw * 45 / 100 - buttonsSpace;   // Look 45 % | Quality 55 % (its value is the longer one)
+                                                                                                                                                                                btn_64arg.caption = "LOOK: REFORGED";
                                                                                                                                                                                 btn_64arg.upCode = 1142;
                                                                                                                                                                                 btn_64arg.button_id = 1176;
                                                                                                                                                                                 bool gfxOk = _GameShell->video_button->Add(&btn_64arg) != 0;
+
+                                                                                                                                                                                btn_64arg.xpos = gx + gw * 45 / 100;
+                                                                                                                                                                                btn_64arg.width = gw - gw * 45 / 100;
+                                                                                                                                                                                btn_64arg.caption = "QUALITY: HIGH";
+                                                                                                                                                                                btn_64arg.upCode = 1245;
+                                                                                                                                                                                btn_64arg.button_id = 1245;
+                                                                                                                                                                                gfxOk = gfxOk && _GameShell->video_button->Add(&btn_64arg);
+                                                                                                                                                                                btn_64arg.xpos = gx;
 
                                                                                                                                                                                 btn_64arg.ypos = 15 * (vertMenuSpace + _fontH);
                                                                                                                                                                                 btn_64arg.width = gw * 0.62 - buttonsSpace;
@@ -4484,12 +4785,12 @@ bool NC_STACK_ypaworld::CreateVideoControls()
                                                                                                                                                                                 btn_64arg.button_id = 1178;
                                                                                                                                                                                 gfxOk = gfxOk && _GameShell->video_button->Add(&btn_64arg);
 
-                                                                                                                                                                                // Row 16: ALL ORIGINAL (= back to Original, left) | Skies: Original / New (right; SKY
+                                                                                                                                                                                // Row 16 (ADVANCED open): BACK (left) | Skies: Original / New (right; SKY
                                                                                                                                                                                 // the player's own sky choice, kept across presets).
                                                                                                                                                                                 btn_64arg.xpos = gx;
                                                                                                                                                                                 btn_64arg.ypos = 16 * (vertMenuSpace + _fontH);
                                                                                                                                                                                 btn_64arg.width = gw * 0.45 - buttonsSpace;
-                                                                                                                                                                                btn_64arg.caption = "ALL ORIGINAL";
+                                                                                                                                                                                btn_64arg.caption = "BACK";
                                                                                                                                                                                 btn_64arg.upCode = 1145;
                                                                                                                                                                                 btn_64arg.button_id = 1179;
                                                                                                                                                                                 gfxOk = gfxOk && _GameShell->video_button->Add(&btn_64arg);
@@ -4516,10 +4817,234 @@ bool NC_STACK_ypaworld::CreateVideoControls()
 
     btn_64arg.xpos = (gx + gw) * 0.64;
     btn_64arg.width = (gx + gw) - (gx + gw) * 0.64;
-    btn_64arg.caption = "REPORT A BUG";
+    btn_64arg.caption = Locale::Text::Advanced(Locale::ADV_REPORT_BUG);
     btn_64arg.upCode = 1241;
     btn_64arg.button_id = 1241;
     gfxOk = gfxOk && _GameShell->video_button->Add(&btn_64arg);
+
+    // Port addition (screen fit, src/display_layout.h): ASPECT and INTERFACE,
+    // in the row above OK / Cancel / Help, which sit last on the page.
+    // Click = next value; applied with OK (menus at once, a mission at its next start).
+    // HIGH-DPI (macOS / Linux: the window's drawable on a Retina / scaled display; read
+    // before the window opens, so it applies at the next start) is a third button there.
+    {
+        const int cols = UA_HIGHDPI_ROW ? 3 : 2;
+        const int fw = gx + gw;
+        const int cw = fw / cols;
+        btn_64arg.ypos = bottomButtonsY; // above OK / Cancel (settings before the commit buttons)
+
+        btn_64arg.xpos = 0;
+        btn_64arg.width = cw - buttonsSpace;
+        btn_64arg.caption = "ASPECT: STRETCH";
+        btn_64arg.upCode = 1147;
+        btn_64arg.button_id = 1242;
+        gfxOk = gfxOk && _GameShell->video_button->Add(&btn_64arg);
+
+        btn_64arg.xpos = cw;
+        btn_64arg.width = (cols == 2 ? fw - cw : cw - buttonsSpace);
+        btn_64arg.caption = "INTERFACE: AUTO";
+        btn_64arg.upCode = 1148;
+        btn_64arg.button_id = 1243;
+        gfxOk = gfxOk && _GameShell->video_button->Add(&btn_64arg);
+
+        if ( cols == 3 )
+        {
+            btn_64arg.xpos = 2 * cw;
+            btn_64arg.width = fw - 2 * cw;
+            btn_64arg.caption = "HIGH-DPI: OFF";
+            btn_64arg.upCode = 1149;
+            btn_64arg.button_id = 1244;
+            gfxOk = gfxOk && _GameShell->video_button->Add(&btn_64arg);
+        }
+    }
+
+    // The reorganised page (src/options_layout.h): the group headings, the Display and compatibility
+    // page's title, its button to the ADVANCED page and its Back. Placed and shown by page after the
+    // page is built (the placement block below, UserData::OptionsApplyPage). Desktop only: the Quest /
+    // phone page keeps its 22868e5 controls.
+#ifndef __ANDROID__
+    {
+        btn_64arg.xpos = 0;
+        btn_64arg.ypos = 0;
+        btn_64arg.width = menuWidth;
+        btn_64arg.caption = Locale::Text::Advanced(Locale::ADV_GFX_BASIC);
+        btn_64arg.upCode = OptionsLayout::CODE_BACK;
+        btn_64arg.button_id = OptionsLayout::ID_BACK;
+        gfxOk = gfxOk && _GameShell->video_button->Add(&btn_64arg);
+
+        btn_64arg.caption = Locale::Text::Advanced(Locale::ADV_ADV_TITLE);
+        btn_64arg.upCode = OptionsLayout::CODE_TOGFX;
+        btn_64arg.button_id = OptionsLayout::ID_TOGFX;
+        gfxOk = gfxOk && _GameShell->video_button->Add(&btn_64arg);
+
+        // Reset tips (beginner tips, src/newcomer.h): right of the Game heading; not on the VR page
+#ifdef UA_VR_ENABLED
+        if ( !VR::Active() )
+#endif
+        {
+            btn_64arg.caption = Locale::Text::Advanced(Locale::ADV_TIPS_RESET);
+            btn_64arg.upCode = OptionsLayout::CODE_TIPSRESET;
+            btn_64arg.button_id = OptionsLayout::ID_TIPSRESET;
+            gfxOk = gfxOk && _GameShell->video_button->Add(&btn_64arg);
+        }
+
+        const struct { int id; Locale::ADV text; } heads[] = {
+            {OptionsLayout::ID_DISPTITLE, Locale::ADV_OPT_DISPLAY},
+            {OptionsLayout::ID_SOUNDHEAD, Locale::ADV_OPT_SOUND},
+            {OptionsLayout::ID_GAMEHEAD, Locale::ADV_OPT_GAME},
+        };
+        // TV MODE: ON / OFF (src/display_layout.h), a button on the Options page's display block (placed by
+        // options_layout.h under "Display Resolution:"); not on the VR page
+#ifdef UA_VR_ENABLED
+        if ( !VR::Active() )
+#endif
+        {
+            btn_64arg.caption = "TV MODE: OFF";
+            btn_64arg.upCode = 1290;
+            btn_64arg.button_id = OptionsLayout::ID_TVMODE;
+            gfxOk = gfxOk && _GameShell->video_button->Add(&btn_64arg);
+        }
+#if UA_SYNC_ROW
+        // SCREEN SYNC: ON / OFF (src/screen_sync.h), on the Display and compatibility page beside HIGH-DPI;
+        // applied on OK, no restart. Desktop flat builds only (the VR runtime paces VR builds' frames)
+        btn_64arg.caption = Locale::Text::Advanced(Locale::ADV_SCREEN_SYNC) + ": " + Locale::Text::Advanced(Locale::ADV_STATE_ON);
+        btn_64arg.upCode = OptionsLayout::CODE_SYNC;
+        btn_64arg.button_id = OptionsLayout::ID_SYNC;
+        gfxOk = gfxOk && _GameShell->video_button->Add(&btn_64arg);
+#endif
+#if UA_FPSLIMIT_ROW
+        // FRAME RATE LIMIT: SCREEN / 30 / 60 / 120 / UNLIMITED (src/frame_limit.h), the whole width under HIGH-DPI |
+        // SCREEN SYNC; applied on OK, no restart. Desktop flat builds only (the VR runtime paces VR builds' frames)
+        btn_64arg.caption = Locale::Text::Advanced(Locale::ADV_FPSLIMIT);
+        btn_64arg.upCode = OptionsLayout::CODE_FPSLIMIT;
+        btn_64arg.button_id = OptionsLayout::ID_FPSLIMIT;
+        gfxOk = gfxOk && _GameShell->video_button->Add(&btn_64arg);
+#endif
+#if UA_BACKGROUND_ROW
+        // IN BACKGROUND: KEEP RUNNING / MUTE / PAUSE AND MUTE (src/background_mode.h), the whole width under FRAME RATE
+        // LIMIT; applied on OK. Desktop flat builds only (the VR runtime owns focus in VR builds)
+        btn_64arg.caption = Locale::Text::Advanced(Locale::ADV_BACKGROUND);
+        btn_64arg.upCode = OptionsLayout::CODE_BACKGROUND;
+        btn_64arg.button_id = OptionsLayout::ID_BACKGROUND;
+        gfxOk = gfxOk && _GameShell->video_button->Add(&btn_64arg);
+#endif
+#if UA_MONITOR_ROW
+        // MONITOR: "2: Screen B" (src/monitor_choice.h), under IN BACKGROUND, shown with two displays or more;
+        // applied at the next start (Options offers the restart). Desktop flat builds only
+        btn_64arg.caption = Locale::Text::Advanced(Locale::ADV_MONITOR);
+        btn_64arg.upCode = OptionsLayout::CODE_MONITOR;
+        btn_64arg.button_id = OptionsLayout::ID_MONITOR;
+        gfxOk = gfxOk && _GameShell->video_button->Add(&btn_64arg);
+#endif
+        // Show frame rate (Game group): a tick box and its caption, like Wall Signatures
+        btn_64arg.tileset_down = 19;
+        btn_64arg.tileset_up = 18;
+        btn_64arg.field_3A = 30;
+        btn_64arg.button_type = NC_STACK_button::TYPE_CHECKBX;
+        btn_64arg.width = checkBoxWidth;
+        btn_64arg.caption = "g";
+        btn_64arg.caption2 = "g";
+        btn_64arg.flags = 0;
+        btn_64arg.downCode = OptionsLayout::CODE_SHOWFPS_ON;
+        btn_64arg.upCode = OptionsLayout::CODE_SHOWFPS_OFF;
+        btn_64arg.pressedCode = 0;
+        btn_64arg.button_id = OptionsLayout::ID_SHOWFPS;
+        gfxOk = gfxOk && _GameShell->video_button->Add(&btn_64arg);
+        btn_64arg.tileset_down = 16;
+        btn_64arg.tileset_up = 16;
+        btn_64arg.field_3A = 16;
+        btn_64arg.button_type = NC_STACK_button::TYPE_CAPTION;
+        btn_64arg.caption = Locale::Text::Advanced(Locale::ADV_OPT_SHOWFPS);
+        btn_64arg.caption2.clear();
+        btn_64arg.downCode = 0;
+        btn_64arg.upCode = 0;
+        btn_64arg.flags = NC_STACK_button::FLAG_TEXT;
+        btn_64arg.button_id = OptionsLayout::ID_CAP_SHOWFPS;
+        btn_64arg.txt_r = _iniColors[60].r;
+        btn_64arg.txt_g = _iniColors[60].g;
+        btn_64arg.txt_b = _iniColors[60].b;
+        gfxOk = gfxOk && _GameShell->video_button->Add(&btn_64arg);
+
+        // Beginner tips (src/newcomer.h): a tick box and its caption beside Show frame rate; not on the VR page
+#ifdef UA_VR_ENABLED
+        if ( !VR::Active() )
+#endif
+        {
+            btn_64arg.tileset_down = 19;
+            btn_64arg.tileset_up = 18;
+            btn_64arg.field_3A = 30;
+            btn_64arg.button_type = NC_STACK_button::TYPE_CHECKBX;
+            btn_64arg.width = checkBoxWidth;
+            btn_64arg.caption = "g";
+            btn_64arg.caption2 = "g";
+            btn_64arg.flags = 0;
+            btn_64arg.downCode = OptionsLayout::CODE_TIPS_ON;
+            btn_64arg.upCode = OptionsLayout::CODE_TIPS_OFF;
+            btn_64arg.pressedCode = 0;
+            btn_64arg.button_id = OptionsLayout::ID_TIPS;
+            gfxOk = gfxOk && _GameShell->video_button->Add(&btn_64arg);
+            btn_64arg.tileset_down = 16;
+            btn_64arg.tileset_up = 16;
+            btn_64arg.field_3A = 16;
+            btn_64arg.button_type = NC_STACK_button::TYPE_CAPTION;
+            btn_64arg.caption = Locale::Text::Advanced(Locale::ADV_TIPS_ROW);
+            btn_64arg.caption2.clear();
+            btn_64arg.downCode = 0;
+            btn_64arg.upCode = 0;
+            btn_64arg.flags = NC_STACK_button::FLAG_TEXT;
+            btn_64arg.button_id = OptionsLayout::ID_CAP_TIPS;
+            gfxOk = gfxOk && _GameShell->video_button->Add(&btn_64arg);
+        }
+        // Enemy commanders (Game group; src/aituning.h): "Enemy commanders:" | its value (a click steps it), the
+        // help line under it; on the Display and compatibility page the tuning file's line and Edit tuning file.
+        // Captions are set when the page opens (UserData::CommanderRefresh).
+        btn_64arg.caption = Locale::Text::Advanced(Locale::ADV_CMDR);
+        btn_64arg.button_id = OptionsLayout::ID_CAP_CMDR;
+        gfxOk = gfxOk && _GameShell->video_button->Add(&btn_64arg);
+        btn_64arg.caption = Locale::Text::Advanced(Locale::ADV_CMDR_HELP);
+        btn_64arg.button_id = OptionsLayout::ID_CMDR_HELP;
+        gfxOk = gfxOk && _GameShell->video_button->Add(&btn_64arg);
+        btn_64arg.caption = Locale::Text::Advanced(Locale::ADV_TUNING_LINE);
+        btn_64arg.button_id = OptionsLayout::ID_TUNING_LINE;
+        gfxOk = gfxOk && _GameShell->video_button->Add(&btn_64arg);
+        btn_64arg.tileset_down = 19;
+        btn_64arg.tileset_up = 18;
+        btn_64arg.field_3A = 30;
+        btn_64arg.button_type = NC_STACK_button::TYPE_BUTTON;
+        btn_64arg.flags = NC_STACK_button::FLAG_BORDER | NC_STACK_button::FLAG_CENTER | NC_STACK_button::FLAG_TEXT;
+        btn_64arg.txt_r = _iniColors[68].r;
+        btn_64arg.txt_g = _iniColors[68].g;
+        btn_64arg.txt_b = _iniColors[68].b;
+        btn_64arg.caption = Locale::Text::Advanced(Locale::ADV_VAL_1998);
+        btn_64arg.upCode = OptionsLayout::ID_CMDR;
+        btn_64arg.button_id = OptionsLayout::ID_CMDR;
+        gfxOk = gfxOk && _GameShell->video_button->Add(&btn_64arg);
+        btn_64arg.caption = Locale::Text::Advanced(Locale::ADV_TUNING_EDIT);
+        btn_64arg.upCode = OptionsLayout::ID_TUNING_EDIT;
+        btn_64arg.button_id = OptionsLayout::ID_TUNING_EDIT;
+        gfxOk = gfxOk && _GameShell->video_button->Add(&btn_64arg);
+        btn_64arg.upCode = 0;
+
+        for (const auto &h : heads)
+        {
+            btn_64arg.tileset_down = 16;
+            btn_64arg.tileset_up = 16;
+            btn_64arg.field_3A = 16;
+            btn_64arg.button_type = NC_STACK_button::TYPE_CAPTION;
+            btn_64arg.caption = Locale::Text::Advanced(h.text);
+            btn_64arg.caption2.clear();
+            btn_64arg.downCode = 0;
+            btn_64arg.upCode = 0;
+            btn_64arg.pressedCode = 0;
+            btn_64arg.flags = NC_STACK_button::FLAG_TEXT;
+            btn_64arg.button_id = h.id;
+            btn_64arg.txt_r = _iniColors[68].r;
+            btn_64arg.txt_g = _iniColors[68].g;
+            btn_64arg.txt_b = _iniColors[68].b;
+            gfxOk = gfxOk && _GameShell->video_button->Add(&btn_64arg);
+        }
+    }
+#endif
 
                                                                                                                                                                                 if ( gfxOk )
                                                                                                                                                                                     v70 = 1;
@@ -4578,8 +5103,147 @@ bool NC_STACK_ypaworld::CreateVideoControls()
 
     _GameShell->video_button->SetState(&v229);
 
+#ifndef __ANDROID__   // the Quest / phone page keeps its 22868e5 places
+#ifdef UA_VR_ENABLED
+    if ( !VR::Active() )
+#endif
+    {
+        // the flat page: every control to its place on the Options or the Display and compatibility page
+        // (src/options_layout.h); the VR page keeps the places it was built with
+        OptionsLayout::Metrics m;
+        m.width = menuWidth;
+        m.rowStep = _fontH + vertMenuSpace;
+        m.rowH = _fontH;
+        m.bottomY = bottomButtonsY;
+        m.okY = okRowY;
+        m.gap = buttonsSpace;
+        m.box = checkBoxWidth;
+        m.listX = buttonsSpace + v294 * 0.4;   // where the two drop-down lists were built to open
+        m.listW = v294 * 0.6;
+        for (size_t i = 0; i < OptionsLayout::kItemCount; i++)
+        {
+            const OptionsLayout::Item &it = OptionsLayout::kItems[i];
+            if ( it.kind == OptionsLayout::K_HIDDEN || OptionsLayout::KeepsOwnPlace(it) )
+                continue;
+            const OptionsLayout::Rect r = OptionsLayout::Place(it, m);
+            NC_STACK_button::button_arg76 xy;
+            xy.butID = it.id;
+            xy.xpos = r.x;
+            xy.ypos = r.y;
+            xy.width = r.w;
+            _GameShell->video_button->setXYWidth(&xy);
+            if ( it.id == OptionsLayout::ID_TVMODE )
+                _GameShell->tvBtnW = r.w;
+            else if ( it.id == OptionsLayout::ID_UISIZE )
+                _GameShell->uiBtnW = r.w;
+            else if ( it.id == OptionsLayout::ID_SYNC )
+                _GameShell->syncBtnW = r.w;
+        }
+        const OptionsLayout::Rect res = OptionsLayout::Place(*OptionsLayout::Find(OptionsLayout::ID_RES), m);
+        const OptionsLayout::Rect dev = OptionsLayout::Place(*OptionsLayout::Find(OptionsLayout::ID_DEVICE), m);
+        _GameShell->video_listvw.x = posLeftPaddingX + res.x;
+        _GameShell->video_listvw.y = scaledFontHeight + res.y + m.rowStep;
+        _GameShell->d3d_listvw.x = posLeftPaddingX + dev.x;
+        _GameShell->d3d_listvw.y = scaledFontHeight + dev.y + m.rowStep;
+        // LOOK | QUALITY and ADVANCED span the page (GfxMenuRefresh sizes their captions from these)
+        _GameShell->gfxRowX = 0;
+        _GameShell->gfxRowW = menuWidth;
+        _GameShell->optionsPage = OptionsLayout::PAGE_MAIN;
+        // the one help line: in a language whose .lng has no text for it the 1998 translation of that row is the
+        // middle of a three-row sentence, so the row shows the whole new line there (built-in translation, else English)
+        if ( !Locale::Text::English() && !Locale::Text::Has(Locale::LBL_ADVANCED + Locale::ADV_OPT_TXT3) )
+            _GameShell->video_button->SetText(OptionsLayout::ID_TXT3, Locale::Text::Advanced(Locale::ADV_OPT_TXT3));
+    }
+#endif
 
     _GameShell->video_button->HideScreen();
+
+    // Options > Graphics > ADVANCED: its own page over the same area (the Options page hides while it is open).
+    // Row 0 the title; rows 1-17 "label | value" (value = button, a click steps it; one column, so translated
+    // labels have room); then the restart note | RESTART NOW (shown only while a change here needs a restart);
+    // last row RESET | BACK.
+    // Ids: values / codes 1401.., labels 1421.., 1450 title, 1451 note, 1452 RESTART NOW, 1453 RESET, 1454 BACK,
+    // 1455 the Display and compatibility page.
+#ifdef UA_VR_ENABLED
+    if ( !VR::Active() )
+#endif
+    {
+        _GameShell->gfxadv_button = Nucleus::CInit<NC_STACK_button>({
+            {NC_STACK_button::BTN_ATT_X, (int32_t)posLeftPaddingX},
+            {NC_STACK_button::BTN_ATT_Y, (int32_t)scaledFontHeight},
+            {NC_STACK_button::BTN_ATT_W, (int32_t)(_screenSize.x - posLeftPaddingX)},
+            {NC_STACK_button::BTN_ATT_H, (int32_t)(_screenSize.y - scaledFontHeight)}});
+        NC_STACK_button *ab = _GameShell->gfxadv_button;
+        bool ok = ab != NULL;
+        const int rowH = _fontH + 1;   // 17 rows + title + the restart row above the last row
+        const int half = (menuWidth - buttonsSpace) / 2;
+        const int lw = menuWidth * 0.6;
+        NC_STACK_button::button_64_arg a;
+        auto caption = [&](int id, int x, int y, int w, bool center) {
+            a = NC_STACK_button::button_64_arg();
+            a.tileset_down = 16;
+            a.tileset_up = 16;
+            a.field_3A = 16;
+            a.button_type = NC_STACK_button::TYPE_CAPTION;
+            a.xpos = x;
+            a.ypos = y;
+            a.width = w;
+            a.caption = " ";
+            a.flags = NC_STACK_button::FLAG_TEXT | (center ? NC_STACK_button::FLAG_CENTER : 0);
+            a.button_id = id;
+            a.txt_r = _iniColors[60].r;
+            a.txt_g = _iniColors[60].g;
+            a.txt_b = _iniColors[60].b;
+            ok = ok && ab->Add(&a);
+        };
+        auto button = [&](int id, int x, int y, int w) {
+            a = NC_STACK_button::button_64_arg();
+            a.tileset_down = 19;
+            a.tileset_up = 18;
+            a.field_3A = 30;
+            a.button_type = NC_STACK_button::TYPE_BUTTON;
+            a.xpos = x;
+            a.ypos = y;
+            a.width = w;
+            a.caption = " ";
+            a.upCode = id;
+            a.flags = NC_STACK_button::FLAG_BORDER | NC_STACK_button::FLAG_CENTER | NC_STACK_button::FLAG_TEXT;
+            a.button_id = id;
+            a.txt_r = _iniColors[68].r;
+            a.txt_g = _iniColors[68].g;
+            a.txt_b = _iniColors[68].b;
+            ok = ok && ab->Add(&a);
+        };
+        if ( ok )
+        {
+            // row 0: the title | the button to the Display and compatibility page (the other page has the same
+            // pair the other way round, in the same place)
+#ifdef __ANDROID__
+            caption(1450, 0, 0, menuWidth, false);   // the Quest / phone page: as in 22868e5 (no Display page there)
+#else
+            caption(1450, 0, 0, menuWidth * 60 / 100 - buttonsSpace, false);
+            button(OptionsLayout::ID_ADV_TODISPLAY, menuWidth * 60 / 100, 0, menuWidth - menuWidth * 60 / 100);
+#endif
+            for (int i = 0; i < 18; i++)
+            {
+                const int row = 1 + i;
+                caption(1421 + i, 0, row * rowH, lw - buttonsSpace, false);
+                button(1401 + i, lw, row * rowH, menuWidth - lw);
+            }
+            // the restart row sits just above RESET | BACK (row 18 is the spare slot, never shown)
+            const int restartY = okRowY - rowH - vertMenuSpace;
+            caption(1451, 0, restartY, lw - buttonsSpace, false);
+            button(1452, lw, restartY, menuWidth - lw);
+            button(1453, 0, okRowY, half);
+            button(1454, half + buttonsSpace, okRowY, half);
+        }
+        if ( !ok )
+        {
+            ypa_log_out("Unable to add the advanced graphics page\n");
+            return false;
+        }
+        ab->HideScreen();
+    }
     return true;
 }
 bool NC_STACK_ypaworld::CreateDiskControls()
@@ -4777,6 +5441,25 @@ bool NC_STACK_ypaworld::CreateDiskControls()
                                                 if ( _GameShell->disk_button->Add(&btn_64arg) )
                                                 {
                                                     v70 = 1;
+                                                    // IMPORT SAVES (import_page.h): its own row under LOAD / NEW /
+                                                    // SAVE / DELETE, as wide as two of them; nothing else moves.
+                                                    // Desktop only (not on the Quest, not in a VR session).
+                                                    if ( ImportPage::Offered() )
+                                                    {
+                                                        const int quarter = (menuWidth - 3 * buttonsSpace) * 0.25;
+                                                        btn_64arg.xpos = 0;
+                                                        btn_64arg.ypos = 8 * buttonsSpace + 16 * _fontH;
+                                                        btn_64arg.width = 2 * quarter + buttonsSpace;
+                                                        btn_64arg.caption = Locale::Text::Advanced(Locale::ADV_IMPORT_SAVES);
+                                                        btn_64arg.caption2.clear();
+                                                        btn_64arg.button_id = ImportPage::kButtonId;
+                                                        btn_64arg.upCode = ImportPage::kButtonCode;
+                                                        if ( !_GameShell->disk_button->Add(&btn_64arg) )
+                                                            v70 = 0;
+                                                        printf("import: IMPORT SAVES at %d,%d %dx%d (bottom row at %d)\n",
+                                                               btn_64arg.xpos + posLeftPaddingX, btn_64arg.ypos + scaledFontHeight,
+                                                               btn_64arg.width, _fontH, bottomButtonsY + scaledFontHeight);
+                                                    }
                                                 }
                                             }
                                         }
@@ -5087,7 +5770,12 @@ bool NC_STACK_ypaworld::CreateAboutControls(){
 
                                                                         if ( _GameShell->about_button->Add(&btn_64arg) )
                                                                         {
-                                                                            v70 = 1;
+                                                                            // Port addition: the engine credit (the title screen's corner shows only the version)
+    btn_64arg.ypos = 19 * (_fontH + vertMenuSpace);
+    btn_64arg.caption = Locale::Text::Advanced(Locale::ADV_ABOUT_OPENUA);
+    if ( !_GameShell->about_button->Add(&btn_64arg) )
+        ypa_log_out("About: engine credit row not added\n");
+    v70 = 1;
                                                                         }
                                                                     }
                                                                 }
@@ -5699,6 +6387,7 @@ bool NC_STACK_ypaworld::OpenGameShell()
     _GameShell->InputConfigTitle[World::INPUT_BIND_TO_ALL]      = Locale::Text::Inputs(Locale::INPUTS_MSGTOALL);
     _GameShell->InputConfigTitle[World::INPUT_BIND_HELP]        = Locale::Text::Inputs(Locale::INPUTS_HELP);
     _GameShell->InputConfigTitle[World::INPUT_BIND_ANALYZER]    = Locale::Text::Inputs(Locale::INPUTS_ANALYZER);
+    _GameShell->InputConfigTitle[World::INPUT_BIND_REPORT]      = Locale::Text::Advanced(Locale::ADV_FB_INPUT);
 
  
 
@@ -5882,6 +6571,12 @@ void NC_STACK_ypaworld::CloseGameShell()
             _GameShell->video_button->Delete();
             _GameShell->video_button = NULL;
         }
+        if ( _GameShell->gfxadv_button )
+        {
+            _GameShell->gfxadv_button->HideScreen();
+            _GameShell->gfxadv_button->Delete();
+            _GameShell->gfxadv_button = NULL;
+        }
 
         if ( _GameShell->disk_button )
         {
@@ -5968,6 +6663,106 @@ void NC_STACK_ypaworld::GameShellBkgProcess()
     }
 }
 
+// After a save that could not be written: two lines near the top of the screen for
+// SaveSafety::kNoticeMs (menu and mission), so the player knows before quitting.
+// A saved mission that could not be loaded after the mission was taken down: the menu comes back and says so
+// for SaveSafety::kNoticeMs (drawn by yw_DrawSaveNotice when no failed-save notice is up).
+static uint32_t s_loadFailedMs = 0;
+void yw_NoteLoadFailed()
+{
+    s_loadFailedMs = SDL_GetTicks() ? SDL_GetTicks() : 1;
+}
+
+// The saving-failed notice's rectangle this frame (empty when none is up): the one place its rows are worked out, used
+// by the notice itself and by the F10 card that keeps clear of it (look_switch.cpp), sampled once per frame so the
+// two can never disagree at the moment the notice ends.
+// (the frame counter does not advance on every screen the notice is drawn on: the answer is also renewed after 50 ms)
+static int s_noticeRows = 0;
+DisplayLayout::Box yw_SaveNoticeBox(NC_STACK_ypaworld *yw)
+{
+    static uint32_t frame = 0xffffffffu, at = 0;
+    static DisplayLayout::Box box;
+#ifdef __ANDROID__
+    (void)yw;
+    return box;   // Quest: no notice for this desktop release
+#else
+    const uint32_t now = SDL_GetTicks();
+    if ( frame != yw->_framesElapsed || (uint32_t)(now - at) > 50 )
+    {
+        frame = yw->_framesElapsed;
+        at = now;
+        s_noticeRows = !SaveSafety::NoticeActive(now) ? 0 : (SaveSafety::QuitRetryPending(now) ? 3 : 2);
+        box = DisplayFit::NoticeBox(yw->_upScreenBorder, yw->_fontH, yw->_guiTiles[15]->h, s_noticeRows, yw->_screenSize.x);
+    }
+    return box;
+#endif
+}
+
+// The one-line damaged-save notice's rectangle (empty when it is not drawn): a card keeps clear of it.
+DisplayLayout::Box yw_LoadFailedBox(NC_STACK_ypaworld *yw)
+{
+#ifdef __ANDROID__
+    (void)yw;
+    return DisplayLayout::Box();
+#else
+    if ( !s_loadFailedMs || (uint32_t)(SDL_GetTicks() - s_loadFailedMs) >= SaveSafety::kNoticeMs || yw_SaveNoticeBox(yw).h > 0 )
+        return DisplayLayout::Box();
+    const std::string t = Locale::Text::Advanced(Locale::ADV_SAVE_DAMAGED);
+    const int tw = GFX::Engine.TextWidth(t);
+    const int w = std::min((int)yw->_screenSize.x, tw >= 0 ? tw : (int)yw->_guiTiles[15]->GetWidth(t));
+    return DisplayLayout::Box((yw->_screenSize.x - w) / 2, yw->_upScreenBorder + yw->_fontH * 2, w, yw->_guiTiles[15]->h);
+#endif
+}
+
+void yw_DrawSaveNotice(NC_STACK_ypaworld *yw)
+{
+#ifdef __ANDROID__
+    return;   // Quest: unchanged for this desktop release
+#endif
+    const DisplayLayout::Box notice = yw_SaveNoticeBox(yw);
+    if ( notice.h <= 0 )
+    {
+        if ( s_loadFailedMs && (uint32_t)(SDL_GetTicks() - s_loadFailedMs) < SaveSafety::kNoticeMs )
+        {
+            CmdStream lb;
+            lb.reserve(512);
+            FontUA::select_tileset(&lb, 15);
+            FontUA::set_xpos(&lb, 0);
+            FontUA::set_ypos(&lb, yw->_upScreenBorder + yw->_fontH * 2);
+            FontUA::set_txtColor(&lb, 255, 96, 64);
+            FontUA::FormateCenteredSkipableItem(yw->_guiTiles[15], &lb, Locale::Text::Advanced(Locale::ADV_SAVE_DAMAGED), yw->_screenSize.x);
+            FontUA::set_end(&lb);
+            GFX::Engine.ProcessDrawSeq(lb);
+        }
+        return;
+    }
+
+    CmdStream buf;
+    buf.reserve(1024);
+
+    FontUA::select_tileset(&buf, 15);
+    FontUA::set_xpos(&buf, 0);
+    FontUA::set_ypos(&buf, notice.y);
+    FontUA::set_txtColor(&buf, 255, 96, 64);
+    // the first line says why (save_safety.h: the step the last write stopped at)
+    const SaveSafety::NoticeReason why = SaveSafety::ReasonFor(SaveSafety::LastFailStage(), 0);
+    const int line1 = why == SaveSafety::REASON_DISK_FULL ? Locale::ADV_SAVEFULL :
+                      (why == SaveSafety::REASON_IN_USE ? Locale::ADV_SAVEBUSY : Locale::ADV_SAVEFAILED);
+    FontUA::FormateCenteredSkipableItem(yw->_guiTiles[15], &buf, Locale::Text::Advanced(line1), yw->_screenSize.x);
+    FontUA::next_line(&buf);
+    FontUA::FormateCenteredSkipableItem(yw->_guiTiles[15], &buf, Locale::Text::Advanced(Locale::ADV_SAVEFAILED2), yw->_screenSize.x);
+    if ( s_noticeRows >= 3 )   // the third row: the quit-again line (yw_SaveNoticeBox)
+    {
+        FontUA::next_line(&buf);
+        FontUA::FormateCenteredSkipableItem(yw->_guiTiles[15], &buf, Locale::Text::Advanced(Locale::ADV_QUITAGAIN), yw->_screenSize.x);
+    }
+    FontUA::set_end(&buf);
+
+    GFX::Engine.ProcessDrawSeq(buf);
+}
+
+void yw_NoteTooltipBox(const DisplayLayout::Box &b); // yw_game_ui.cpp
+
 void draw_tooltip(NC_STACK_ypaworld *yw)
 {
     if ( yw->_mouseGrabbed || (yw->_toolTipId && !yw->_mouseCursorHidden) )
@@ -6010,6 +6805,18 @@ void draw_tooltip(NC_STACK_ypaworld *yw)
         FontUA::FormateCenteredSkipableItem(yw->_guiTiles[15], &buf,  yw->GetTooltipString() , yw->_screenSize.x);
 
         FontUA::set_end(&buf);
+
+        if ( Newcomer::Active() || LookSwitch::HintVisible() )
+        {
+            // where the line(s) went (the cards keep clear of them): centred, from v15 up from the bottom
+            auto width = [yw](const std::string &t) {
+                const int tw = GFX::Engine.TextWidth(t);
+                return tw >= 0 ? tw : (int)yw->_guiTiles[15]->GetWidth(t);
+            };
+            const int w = std::min((int)yw->_screenSize.x, std::max(width(yw->GetTooltipString()), v2.empty() ? 0 : width(v2)));
+            const int rows = v2.empty() ? 1 : 2;
+            yw_NoteTooltipBox(DisplayLayout::Box((yw->_screenSize.x - w) / 2, yw->_screenSize.y + v15, w, rows * yw->_fontH));
+        }
 
         GFX::Engine.ProcessDrawSeq(buf);
     }
@@ -6061,6 +6868,7 @@ void NC_STACK_ypaworld::ProcessGameShell()
     GameShellBkgProcess();
 
     draw_tooltip(this);
+    yw_DrawSaveNotice(this);
 
     ypaworld_func158__sub3(this, _GameShell);
 
@@ -6079,6 +6887,7 @@ void NC_STACK_ypaworld::ProcessGameShell()
 
     SFXEngine::SFXe.sb_0x424c74();
     
+    ReportBox::Draw(this); // Send Feedback (src/report_box.h): over the menu screen's buttons; nothing unless open
 
     GFX::Engine.EndFrame();
 
@@ -6091,7 +6900,9 @@ void NC_STACK_ypaworld::ProcessGameShell()
         yw_CheckCRCs(this);
     }
 
-    if ( IsAnyInput(_GameShell->Input) )
+    // the report box open or a question on screen: the player is busy, no demo (it rebuilds the shell, and a question
+    // left behind would be gone from the screen while it still takes the title's input; src/title_boxes.h)
+    if ( IsAnyInput(_GameShell->Input) || TitleBoxes::DemoHeld(_GameShell->confirmMode, ReportBox::IsOpen()) )
         _GameShell->lastInputEvent = _GameShell->GlobalTime;
 
     if ( (_GameShell->GlobalTime - _GameShell->lastInputEvent) > World::CVDemoWait && _GameShell->EnvMode == ENVMODE_TITLE )
@@ -6115,6 +6926,7 @@ void NC_STACK_ypaworld::ypaworld_func159(yw_arg159 *arg)
     // noteworthy happened", so one hook here covers every event the game
     // already considers radio-worthy. No-op when the variable is unset.
     Radio::NotifyEvent(this, arg);
+    Newcomer::NoteEvent(this, arg->MsgID, arg->unit); // beginner tip cards: read only, inert unless they run
 #ifdef UA_VR_ENABLED
     VRRadio::NoteEvent(this, arg); // directional radio (place + type of the event)
 #endif
@@ -6480,6 +7292,8 @@ void NC_STACK_ypaworld::ypaworld_func163(base_64arg *arg)
     RenderGame(arg, 0);
 
     debug_info_draw(arg->field_8);
+    yw_DrawSaveNotice(this);
+    ReportBox::Draw(this);
 
     GFX::Engine.EndFrame();
 
@@ -6564,11 +7378,16 @@ size_t NC_STACK_ypaworld::ypaworld_func166(const std::string &langname)
     
     Locale::Text::SetLocaleName(langname);
 
-    if ( !Locale::Text::LngFileLoad( fmt::sprintf("locale:%s.lng", langname) ) )
+    // a missing, empty or unusable catalogue: the defaults, texts AND font (a failed language switch used to
+    // keep the previous language's font with the English texts)
+    const bool loaded = Locale::Text::LngFileLoad( fmt::sprintf("locale:%s.lng", langname) );
+    if ( !loaded )
     {
         Locale::Text::SetLangDefault();
-        return 0;
+        fmt::printf("locale: %s not usable - the built-in English texts and font\n", langname);
     }
+    if ( Locale::Text::BuiltinCode()[0] )
+        fmt::printf("locale: %s, built-in translations: %s\n", langname, Locale::Text::BuiltinCode());
     
     std::string fontStr;
 
@@ -6591,8 +7410,10 @@ size_t NC_STACK_ypaworld::ypaworld_func166(const std::string &langname)
         if ( TTF_Font *t = System::LoadFont("Rajdhani SemiBold", h) )
         {
             uint32_t missing = 0;
-            const bool covers = UiFontCover::Covers(Locale::Text::All(),
-                [t](uint32_t cp) { return TTF_GlyphIsProvided32(t, cp) != 0; }, &missing);
+            // the .lng and the port's built-in translations of the same language (builtin.h)
+            auto has = [t](uint32_t cp) { return TTF_GlyphIsProvided32(t, cp) != 0; };
+            const bool covers = UiFontCover::Covers(Locale::Text::All(), has, &missing) &&
+                                UiFontCover::Covers(Locale::Text::Builtins(), has, &missing);
             TTF_CloseFont(t);
             if ( covers )
             {
@@ -6608,7 +7429,7 @@ size_t NC_STACK_ypaworld::ypaworld_func166(const std::string &langname)
     GFX::Engine.LoadFontByDescr(fontStr);
     Gui::UA::LoadFont(fontStr);
 
-    return 1;
+    return loaded ? 1 : 0;
 }
 
 
@@ -6682,7 +7503,7 @@ void NC_STACK_ypaworld::UpdateGameShell()
     _GameShell->video_button->SetState(&v16);
 
     v16.butID = 1173;
-    v16.field_4 = ((_GameShell->p_YW->_preferences & World::PREF_MOVIEHD) == 0) + 1;
+    v16.field_4 = (!GfxSettings::VideosHd((_GameShell->p_YW->_preferences & World::PREF_MOVIEHD) != 0)) + 1; // what plays (the look rules)
     _GameShell->video_button->SetState(&v16);
 
     v16.butID = 1174;
@@ -6803,7 +7624,10 @@ int NC_STACK_ypaworld::LoadingParseSaveFile(const std::string &filename)
     if (World::IsModsAllow(false))
         parsers.push_back( new World::Parsers::SaveLuaScriptParser(this) );
 
-    return ScriptParser::ParseFile(filename, parsers, ScriptParser::FLAG_NO_SCOPE_SKIP);
+    // a saved game: no included files, a number that cannot be read is an error (no message box)
+    World::Parsers::SaveBact::ResetLoadState();
+    return ScriptParser::ParseFile(filename, parsers, ScriptParser::FLAG_NO_SCOPE_SKIP | ScriptParser::FLAG_NO_INCLUDE |
+                                   ScriptParser::FLAG_STRICT_NUMBERS);
 }
 
 void NC_STACK_ypaworld::LoadingUnitsRefresh()
@@ -6821,9 +7645,13 @@ void NC_STACK_ypaworld::LoadingUnitsRefresh()
         }
     }
 
+    NC_STACK_yparobo *userRobo = dynamic_cast<NC_STACK_yparobo *>(_userRobo);
+    if ( _extraViewEnable && (!userRobo || _extraViewNumber < 0 || _extraViewNumber >= (int)userRobo->_roboGuns.size()) )
+        _extraViewEnable = false;   // a damaged saved game: no such gun on the Host Station
+
     if ( _extraViewEnable )
     {
-        NC_STACK_yparobo *robo = dynamic_cast<NC_STACK_yparobo *>(_userRobo);
+        NC_STACK_yparobo *robo = userRobo;
 
         if ( robo->_roboGuns.at(_extraViewNumber).gun_obj )
         {
@@ -6838,7 +7666,7 @@ size_t NC_STACK_ypaworld::LoadGame(const std::string &saveFile)
     bool loadOK = false;
 
     if ( !uaFileExist(saveFile) )
-        return 1;
+        return _loadLookSnapshot ? 0 : 1; // the look snapshot must be there; the 1998 slots keep their old meaning
 
     if ( saveFile.find(".sgm") != std::string::npos || saveFile.find(".SGM") != std::string::npos )
     {
@@ -6846,14 +7674,22 @@ size_t NC_STACK_ypaworld::LoadGame(const std::string &saveFile)
         _maxRoboEnergy = 0;
     }
 
-    int lvlnum;
+    int lvlnum = 0;
     
     ScriptParser::HandlersList parsers
     {
         new World::Parsers::SaveLevelNumParser(this, &lvlnum),
     };
 
-    ScriptParser::ParseFile(saveFile, parsers, 0);
+    ScriptParser::ParseFile(saveFile, parsers, ScriptParser::FLAG_NO_INCLUDE | ScriptParser::FLAG_STRICT_NUMBERS);
+
+    // a file without a level number (damaged, cut off, a 4-byte file) is not a save: building a level from
+    // an unset number crashed the game
+    if ( lvlnum < 1 || lvlnum > 255 )
+    {
+        ypa_log_out("LoadGame: %s has no valid level number (%d); not loaded\n", saveFile.c_str(), lvlnum);
+        return 0;
+    }
 
     _extraViewNumber = -1;
     _extraViewEnable = false;
@@ -6880,6 +7716,8 @@ size_t NC_STACK_ypaworld::LoadGame(const std::string &saveFile)
     if ( !loadOK )
     {
         DeleteLevel();
+        _userRobo = NULL;
+        _userUnit = NULL;
         return 0;
     }
 
@@ -6894,8 +7732,31 @@ size_t NC_STACK_ypaworld::LoadGame(const std::string &saveFile)
     _lvlPrimevalTypeMap = _lvlTypeMap;
     _lvlPrimevalOwnMap = _lvlOwnMap;
 
-    if ( !LoadingParseSaveFile(saveFile) )
+    // A damaged saved game is refused here, whatever is wrong with it: the half-built level is taken down and
+    // the caller handles the failure (the mission goes on, starts fresh or the menu comes back).
+    bool parsed = false;
+    try
+    {
+        parsed = LoadingParseSaveFile(saveFile);
+    }
+    catch ( const std::exception &e )
+    {
+        ypa_log_out("LoadGame: %s could not be read (%s)\n", saveFile.c_str(), e.what());
+        parsed = false;
+    }
+    if ( parsed && !dynamic_cast<NC_STACK_yparobo *>(_userRobo) )
+    {
+        ypa_log_out("LoadGame: %s has no Host Station for the player\n", saveFile.c_str());
+        parsed = false;
+    }
+    if ( !parsed )
+    {
+        ypa_log_out("LoadGame: %s is damaged; not loaded\n", saveFile.c_str());
+        DeleteLevel();
+        _userRobo = NULL;
+        _userUnit = NULL;
         return 0;
+    }
 
     dword_5A7A80++;
     bact_id++;
@@ -6922,8 +7783,14 @@ size_t NC_STACK_ypaworld::LoadGame(const std::string &saveFile)
     PrepareAllFillers();
 
     if ( !sb_0x451034(this) )
+    {
+        DeleteLevel();
+        _userRobo = NULL;
+        _userUnit = NULL;
         return 0;
+    }
 
+    printf("LoadGame: level %d loaded from %s at game time %d ms\n", lvlnum, saveFile.c_str(), _timeStamp);
     return 1;
 }
 
@@ -6932,8 +7799,9 @@ size_t NC_STACK_ypaworld::SaveGame(const std::string &saveFile)
 {
     bool write_ok = true;
 
-    if ( saveFile.find(".sgm") != std::string::npos || saveFile.find(".SGM") != std::string::npos )
-        uaDeleteFile( fmt::sprintf("save:%s/sgisold.txt", _GameShell->UserName) );
+    // the look switch's snapshot (SaveLookSnapshot) is not the player's save: it never
+    // touches the profile's "older save" marker or any other profile file
+    const bool issgm_save = !_saveLookSnapshot && (saveFile.find(".sgm") != std::string::npos || saveFile.find(".SGM") != std::string::npos);
 
     int write_modifers;
     int write_user;
@@ -6960,13 +7828,10 @@ size_t NC_STACK_ypaworld::SaveGame(const std::string &saveFile)
     if (_historyLastIsTimeStamp)
         _history.Write( _historyLastFrame.MakeByteArray() );
 
-    FSMgr::FileHandle *fil = uaOpenFileAlloc( saveFile, "w");
-
-    if ( !fil )
-    {
-        ypa_log_out("Unable to open savegame file\n");
-        return 0;
-    }
+    // Built in memory, written to disk in one step once complete (save_safety.h):
+    // a save that fails half way never cuts the old file short.
+    FSMgr::MemFileHandle memFile;
+    FSMgr::MemFileHandle *fil = &memFile;
 
     if ( write_modifers )
     {
@@ -6980,30 +7845,19 @@ size_t NC_STACK_ypaworld::SaveGame(const std::string &saveFile)
             write_ok = false;
     }
 
+    // every section must succeed: a save with a section missing or cut is never committed
+    write_ok = write_ok && yw_write_levelnum(this, fil);
     if ( write_ok )
     {
-        if ( yw_write_levelnum(this, fil) )
-        {
-            yw_write_ownermap(this, fil);
-            yw_write_buildmap(this, fil);
-            yw_write_energymap(this, fil);
-
-            if ( yw_write_units(fil) )
-            {
-                if ( yw_write_wunderinfo(this, fil) )
-                {
-                    if ( yw_write_kwfactor(this, fil) )
-                    {
-                        if ( yw_write_globals(this, fil) )
-                        {
-                            if ( yw_write_superbomb(this, fil) )
-                                write_ok = true;
-                        }
-                    }
-                }
-            }
-        }
+        yw_write_ownermap(this, fil);
+        yw_write_buildmap(this, fil);
+        yw_write_energymap(this, fil);
     }
+    write_ok = write_ok && yw_write_units(fil);
+    write_ok = write_ok && yw_write_wunderinfo(this, fil);
+    write_ok = write_ok && yw_write_kwfactor(this, fil);
+    write_ok = write_ok && yw_write_globals(this, fil);
+    write_ok = write_ok && yw_write_superbomb(this, fil);
 
     if ( write_ok && write_level_statuses )
     {
@@ -7020,13 +7874,10 @@ size_t NC_STACK_ypaworld::SaveGame(const std::string &saveFile)
         }
     }
 
-    if ( write_ok )
+    if ( write_ok && !isfin_save )
     {
-        if ( !isfin_save )
-        {
-            yw_write_history(this, fil);
-            yw_write_masks(this, fil);
-        }
+        write_ok = yw_write_history(this, fil) && write_ok;
+        write_ok = yw_write_masks(this, fil) && write_ok;
     }
     
     if (_script)
@@ -7042,12 +7893,60 @@ size_t NC_STACK_ypaworld::SaveGame(const std::string &saveFile)
         }
     }
 
-    delete fil;
-    return write_ok;
+    if ( memFile.Failed() )
+        write_ok = false;   // a formatting error anywhere in the text
+
+    if ( _saveLookSnapshot )
+    {
+        // The look switch's snapshot (ENV/look_<pid>.sgm) is not a player save: its own
+        // validated writer as before (complete-file marker, every write, the flush and the
+        // close checked; LookSnapshotValid), no save notice, no profile marker.
+        if ( !write_ok )
+            return 0;
+        memFile.printf("\n; look-snapshot-end %d\n", _levelInfo.LevelID);
+        FSMgr::FileHandle *lf = uaOpenFileAlloc(saveFile, "w");
+        if ( !lf )
+            return 0;
+        lf->write(memFile.Data().data(), memFile.Data().size());
+        const bool ok = lf->CloseChecked() && !memFile.Failed();
+        delete lf;
+        return ok ? 1 : 0;
+    }
+
+    if ( !write_ok )
+    {
+        ypa_log_out("Savegame %s not written: building it failed, the old file is kept\n", saveFile.c_str());
+        SaveSafety::NoteFailure(saveFile, SDL_GetTicks());
+        return 0;
+    }
+
+    if ( !uaReplaceFile(saveFile, memFile.Data()) )
+    {
+        SaveSafety::NoteFailure(saveFile, SDL_GetTicks());
+        return 0;
+    }
+
+    // the older-save marker goes only once the new mission save is on disk
+    if ( issgm_save && uaFileExist(fmt::sprintf("save:%s/sgisold.txt", _GameShell->UserName))
+         && !uaDeleteFile( fmt::sprintf("save:%s/sgisold.txt", _GameShell->UserName) ) )
+        ypa_log_out("Note: sgisold.txt could not be removed; the older-save warning stays\n");
+
+    return 1;
+}
+
+bool NC_STACK_ypaworld::SaveLookSnapshot(const std::string &saveFile)
+{
+    _saveLookSnapshot = true;
+    const bool ok = SaveGame(saveFile) != 0;
+    _saveLookSnapshot = false;
+    return ok;
 }
 
 
 // Saving game
+// The name of the pre-mission snapshot (UserData::SaveBuildProtoState).
+static const char *const kBuildProtoSnapshotName = "settings.tmp";
+
 bool NC_STACK_ypaworld::SaveSettings(UserData *usr, const std::string &fileName, uint32_t sdfMask)
 {
     if ( fileName.empty() )
@@ -7056,76 +7955,106 @@ bool NC_STACK_ypaworld::SaveSettings(UserData *usr, const std::string &fileName,
         return false;
     }
 
-    FSMgr::FileHandle *sfil = uaOpenFileAlloc(fmt::sprintf("save:%s", fileName), "w");
-
-    if ( !sfil )
-        return false;
+    // Built in memory and written to disk in one step once every part is complete
+    // (save_safety.h). Before, the file was opened (emptied) first, so a save that
+    // failed part way, or a folder that refused the write, could leave the profile
+    // empty or cut short: play time 00:00:00 and the technology lost.
+    FSMgr::MemFileHandle memFile;
+    FSMgr::MemFileHandle *sfil = &memFile;
 
     if ( (sdfMask & World::SDF_USER) && !yw_write_user(sfil, usr) )
     {
         ypa_log_out("Unable to write user data to file\n");
-        delete sfil;
+        SaveSafety::NoteFailure(fileName, SDL_GetTicks());
         return false;
     }
 
     if ( (sdfMask & World::SDF_INPUT) && !yw_write_input(sfil, usr) )
     {
         ypa_log_out("Unable to write input data to file\n");
-        delete sfil;
+        SaveSafety::NoteFailure(fileName, SDL_GetTicks());
         return false;
     }
 
     if ( (sdfMask & World::SDF_SOUND) && !yw_write_sound(sfil, usr) )
     {
         ypa_log_out("Unable to write sound data to file\n");
-        delete sfil;
+        SaveSafety::NoteFailure(fileName, SDL_GetTicks());
         return false;
     }
 
     if ( (sdfMask & World::SDF_VIDEO) && !yw_write_video(sfil, usr) )
     {
         ypa_log_out("Unable to write video data to file\n");
-        delete sfil;
+        SaveSafety::NoteFailure(fileName, SDL_GetTicks());
         return false;
     }
 
     if ( (sdfMask & World::SDF_SCORE) && !yw_write_levels_statuses(sfil, usr->p_YW) )
     {
         ypa_log_out("Unable to write score data to file\n");
-        delete sfil;
+        SaveSafety::NoteFailure(fileName, SDL_GetTicks());
         return false;
     }
 
     if ( (sdfMask & World::SDF_BUDDY) && !yw_write_buddies(sfil, usr->p_YW) )
     {
         ypa_log_out("Unable to write buddies to file\n");
-        delete sfil;
+        SaveSafety::NoteFailure(fileName, SDL_GetTicks());
         return false;
     }
 
     if ( (sdfMask & World::SDF_SHELL) && !yw_write_shell(sfil, usr) )
     {
         ypa_log_out("Unable to write shell data to file\n");
-        delete sfil;
+        SaveSafety::NoteFailure(fileName, SDL_GetTicks());
         return false;
     }
 
     if ( (sdfMask & World::SDF_PROTO) && !yw_write_item_modifers(usr->p_YW, sfil) )
     {
         ypa_log_out("Unable to write build info to file\n");
-        delete sfil;
+        SaveSafety::NoteFailure(fileName, SDL_GetTicks());
         return false;
     }
 
-    delete sfil;
+    if ( memFile.Failed() )
+    {
+        ypa_log_out("Unable to format %s, the old file is kept\n", fileName.c_str());
+        SaveSafety::NoteFailure(fileName, SDL_GetTicks());
+        return false;
+    }
+
+#ifdef __ANDROID__
+    // Quest: unchanged for this desktop release (the snapshot is the settings.tmp file)
+    if ( fileName == kBuildProtoSnapshotName )
+        return uaReplaceFile(fmt::sprintf("save:%s", fileName), memFile.Data());
+#endif
+
+    // The state an aborted mission goes back to: kept in memory, so it never depends
+    // on the save folder. settings.tmp is still written when it can be (as before).
+    if ( fileName == kBuildProtoSnapshotName )
+    {
+        if ( usr )
+            usr->BuildProtoSnapshot = memFile.Data();
+        if ( !uaReplaceFile(fmt::sprintf("save:%s", fileName), memFile.Data()) )
+            ypa_log_out("Note: %s not written (save folder not writable?); the copy in memory is used\n", fileName.c_str());
+        return true;
+    }
+
+    if ( !uaReplaceFile(fmt::sprintf("save:%s", fileName), memFile.Data()) )
+    {
+        SaveSafety::NoteFailure(fileName, SDL_GetTicks());
+        return false;
+    }
+
     return true;
 }
 
 
 
-int NC_STACK_ypaworld::ParseSettingsFile(const std::string &fname, uint32_t sdfMask)
+void NC_STACK_ypaworld::AddSettingsParsers(ScriptParser::HandlersList &parsers, uint32_t sdfMask)
 {
-    ScriptParser::HandlersList parsers;
     if ( sdfMask & World::SDF_USER )
         parsers += new World::Parsers::UserParser(this);
 
@@ -7153,6 +8082,12 @@ int NC_STACK_ypaworld::ParseSettingsFile(const std::string &fname, uint32_t sdfM
         parsers += new World::Parsers::WeaponProtoParser(this);
         parsers += new World::Parsers::BuildProtoParser(this);
     }
+}
+
+int NC_STACK_ypaworld::ParseSettingsFile(const std::string &fname, uint32_t sdfMask)
+{
+    ScriptParser::HandlersList parsers;
+    AddSettingsParsers(parsers, sdfMask);
 
     // FLAG_WARN_UNKNOWN: this is the ONLY path that reads a user-owned profile
     // (SAVE/<name>/user.txt, settings.tmp), and it is the only ParseFile call
@@ -7183,10 +8118,33 @@ size_t NC_STACK_ypaworld::LoadSettings(const std::string &fileName, const std::s
     }
 
     _GameShell->savedDataFlags = 0;
+    if ( (sdfMask & World::SDF_VIDEO) && fileName != kBuildProtoSnapshotName )
+    {
+        if ( StriCmp(userName, _GameShell->UserName) )
+            System::NativeProfileChanged();   // a native choice pending for the last profile is not this one's
+        GFX::GFXEngine::Instance.ClearKeptModes();   // the incoming profile's saved sizes only
+        _GameShell->ResetProfileVideo(); // the incoming profile's own size and window flag, nothing from the last one
+        _GameShell->_profileProgress = false;
+    }
 
     if ( sdfMask & World::SDF_BUDDY )
         _levelInfo.Buddies.clear();
-    if ( !ParseSettingsFile(fmt::sprintf("save:%s", fileName), sdfMask) )
+    bool parsed;
+#ifdef __ANDROID__
+    if ( false )
+#else
+    if ( fileName == kBuildProtoSnapshotName && !_GameShell->BuildProtoSnapshot.empty() )
+#endif
+    {
+        // the copy taken before the mission (SaveSettings), never a stale file on disk
+        ScriptParser::HandlersList parsers;
+        AddSettingsParsers(parsers, sdfMask);
+        parsed = ScriptParser::ParseStringList(SaveSafety::SplitLines(_GameShell->BuildProtoSnapshot), parsers, ScriptParser::FLAG_WARN_UNKNOWN);
+    }
+    else
+        parsed = ParseSettingsFile(fmt::sprintf("save:%s", fileName), sdfMask);
+
+    if ( !parsed )
     {
         ypa_log_out("Error while loading information from %s\n", fileName.c_str());
         return 0;
@@ -7197,6 +8155,8 @@ size_t NC_STACK_ypaworld::LoadSettings(const std::string &fileName, const std::s
     if ( (sdfMask & World::SDF_INPUT) && (sdfMask & World::SDF_VIDEO) )
         yw_VRProfileMigrate(this, fileName);
 #endif
+    if ( (sdfMask & World::SDF_VIDEO) && fileName != kBuildProtoSnapshotName ) // a profile, not the mission copy
+        _GameShell->FitResolutionAfterLoad(userName);
     
     if (playIntro && !_GameShell->remoteMode)
     {
@@ -7290,7 +8250,9 @@ size_t NC_STACK_ypaworld::SetGameShellVideoMode(bool windowed)
     if (System::IniConf::MenuWindowed.Get<bool>())
         windowed = true;
 
-    if ( _shellGfxMode == GFX::Engine.GetGfxMode() && windowed == GFX::Engine.GetGfxMode().windowed )
+    GFX::Engine.SetLayoutPhase(false); // menus: shell phase whether or not the mode changes
+    if ( _shellGfxMode == GFX::Engine.GetGfxMode() && windowed == GFX::Engine.GetGfxMode().windowed
+         && !GFX::Engine.LayoutStale(false) )
         return 1;
 
     int v6;
@@ -7525,15 +8487,69 @@ size_t NC_STACK_ypaworld::ypaworld_func183(yw_arg161 *arg)
 {
     int v6;
 
-    if ( _globalMapRegions.MapRegions[ arg->lvlID ].Status == TMapRegionInfo::STATUS_COMPLETED && ypaworld_func183__sub0(arg->lvlID, _GameShell->UserName.c_str()) )
+    // A won mission played again (save_safety.h): by default the player lands in the
+    // finished map exactly as in 1998 and is asked right away whether to stay or replay it
+    // from the start (built fresh as the first time; idea from DroidUA, GPL-2, commit
+    // 86f02fd). Such a replay is practice: campaign progress is unchanged when it ends.
+    // UA_REPLAY_WON=fresh / 1998 for tests. The Quest and desktop VR sessions: 1998, as before.
+    const bool completed = _globalMapRegions.MapRegions[ arg->lvlID ].Status == TMapRegionInfo::STATUS_COMPLETED;
+    SaveSafety::ReplayMode replayMode = SaveSafety::CurrentReplayMode();
+    if ( _forceFreshStart )
+        replayMode = SaveSafety::REPLAY_FRESH;
+    _forceFreshStart = false;
+#if defined(__ANDROID__)
+    replayMode = SaveSafety::REPLAY_1998;
+#elif defined(UA_VR_ENABLED)
+    if ( VR::Active() )
+        replayMode = SaveSafety::REPLAY_1998;
+#endif
+    if ( _isNetGame )
+        replayMode = SaveSafety::REPLAY_1998;
+
+    const bool wonState = SaveSafety::LoadWonState(completed, completed && ypaworld_func183__sub0(arg->lvlID, _GameShell->UserName.c_str()), replayMode);
+
+    ClearWonReplay();
+    _practiceReplay = SaveSafety::IsPracticeReplay(completed, !wonState && replayMode == SaveSafety::REPLAY_FRESH);
+    if ( completed )
+        ypa_log_out("Level %d was won before: %s\n", arg->lvlID,
+                    _practiceReplay ? "practice replay from the start (campaign progress unchanged)" :
+                    !wonState ? "starting it fresh" :
+                    (replayMode == SaveSafety::REPLAY_ASK ? "loading its won end state, asking replay / stay" : "loading its won end state (1998)"));
+
+    if ( wonState )
     {
         std::string savename = fmt::sprintf("save:%s/%d.fin", _GameShell->UserName, arg->lvlID);
         v6 = LoadGame(savename);
 
         if ( !v6 )
-            ypa_log_out("Warning: in YWM_ADVANCEDCREATELEVEL: YWM_LOADGAME of %s failed!\n", savename.c_str());
+        {
+            // the won end state is damaged: the mission is built fresh instead, as a replay from the start
+            // (practice: campaign progress is unchanged when it ends), and the player is told
+            ypa_log_out("Warning: in YWM_ADVANCEDCREATELEVEL: YWM_LOADGAME of %s failed; level %d built fresh instead\n",
+                        savename.c_str(), arg->lvlID);
+            _practiceReplay = true;
+            v6 = ypaworld_func161(arg);
+            if ( v6 )
+            {
+                yw_arg159 m;
+                m.txt = Locale::Text::Advanced(Locale::ADV_SAVE_DAMAGED);
+                m.unit = NULL;
+                m.Priority = 100;
+                m.MsgID = 0;
+                ypaworld_func159(&m);
+            }
+            else
+                ypa_log_out("Warning: in YWM_ADVANCEDCREATELEVEL: YWM_CREATELEVEL %d failed!\n", arg->lvlID);
+        }
+        else
+        {
+            _wonStateLoaded = true;
+            _offerReplayChoice = SaveSafety::OfferReplayChoice(true, replayMode);
+            _askReplayNow = _offerReplayChoice;
+        }
 
-        _userRobo->_energy = _userRobo->_energy_max;
+        if ( _wonStateLoaded && _userRobo )
+            _userRobo->_energy = _userRobo->_energy_max;
     }
     else
     {
@@ -7590,9 +8606,15 @@ void NC_STACK_ypaworld::HistoryEventAdd(const World::History::Record &arg)
 }
 
 
+// Help (title button, the Options page's Help, F1 in the shell, the in-mission "?" after its
+// question): the 1998 game opened local HTML pages that were never shipped (the help folder). The
+// port opens the site's How to play page in the system browser instead, through the same opener as
+// Report a Bug (yw_OpenHowToPlay, main.cpp); the engine itself makes no network call. The Quest app
+// keeps the 1998 behaviour (nothing opens there).
 void NC_STACK_ypaworld::ypaworld_func185(const void *arg)
 {
-    dprintf("MAKE ME %s\n","ypaworld_func185");
+    (void)arg; // the 1998 page name: every Help now leads to the same page
+    yw_OpenHowToPlay();
 }
 
 

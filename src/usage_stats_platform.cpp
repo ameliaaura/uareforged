@@ -5,6 +5,7 @@
 // Only system libraries: WinHTTP + BCrypt on Windows, Foundation on macOS, libc on Android and Linux.
 #include "usage_stats.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,6 +18,10 @@
 #include <windows.h>
 #include <bcrypt.h>
 #include <winhttp.h>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #else
 #include <sys/stat.h>
 #include <unistd.h>
@@ -29,7 +34,11 @@
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
 #endif
-#if defined(__linux__) && !defined(__ANDROID__)
+// the curl child sender: Linux's sender, and on macOS the status lookups (GET) of "Your reports"
+#if (defined(__linux__) && !defined(__ANDROID__)) || defined(__APPLE__) || defined(UA_CURL_SENDER_TEST)
+#define UA_CURL_CHILD 1
+#endif
+#if defined(UA_CURL_CHILD)
 #include <cerrno>
 #include <fcntl.h>
 #include <poll.h>
@@ -275,9 +284,42 @@ std::string DefaultSettingsDir()
 #endif
 }
 
-#if defined(_WIN32)
+#if !defined(__APPLE__)
 int DefaultSend(const std::string &url, const std::string &body, int timeoutMs)
 {
+    return DefaultSendEx(url, body, timeoutMs, nullptr, nullptr);
+}
+#endif
+
+static const size_t kReplyCap = 16384; // a board answer is a few hundred bytes; anything larger is not one
+static const size_t kHeadCap = 8192;   // its headers (curl -i), likewise
+
+long RetryAfterSeconds(const std::string &value)
+{
+    size_t a = 0, b = value.size();
+    while ( a < b && (value[a] == ' ' || value[a] == '\t') ) a++;
+    while ( b > a && (value[b - 1] == ' ' || value[b - 1] == '\t' || value[b - 1] == '\r' || value[b - 1] == '\n') ) b--;
+    if ( a == b )
+        return -1;
+    for (size_t i = a; i < b; i++)
+        if ( value[i] < '0' || value[i] > '9' )
+            return -1;
+    return b - a > 9 ? 999999999L : atol(value.substr(a, b - a).c_str());
+}
+
+#if defined(_WIN32)
+// WinHTTP, synchronous, on the caller's (worker) thread. The session never follows a redirect (policy NEVER, checked;
+// the request also disables redirects, cookies and authentication, checked), so a 3xx is returned as its status. The
+// whole body goes with WinHttpSendRequest and its length: a Content-Length is sent. Normal TLS checks (no security
+// flags changed). A watchdog thread closes the request handle at timeoutMs + 1 s or on *cancel: a blocking WinHTTP
+// call on that handle then fails at once, so a server that trickles its answer cannot hold the request open.
+static int WinRequest(bool post, const std::string &url, const std::string &body, int timeoutMs, std::string *resp,
+                      const std::atomic<bool> *cancel, long *retryAfter)
+{
+    if ( resp )
+        resp->clear();
+    if ( retryAfter )
+        *retryAfter = -1;
     std::wstring wurl = Wide(url);
     URL_COMPONENTS uc;
     memset(&uc, 0, sizeof(uc));
@@ -290,50 +332,171 @@ int DefaultSend(const std::string &url, const std::string &body, int timeoutMs)
     if ( !WinHttpCrackUrl(wurl.c_str(), 0, 0, &uc) )
         return -1;
     const bool https = uc.nScheme == INTERNET_SCHEME_HTTPS;
+    const ULONGLONG t0 = GetTickCount64(), limit = (ULONGLONG)timeoutMs + 1000;
     int status = -1;
     HINTERNET s = WinHttpOpen(L"UA-Reforged", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    HINTERNET c = NULL, r = NULL;
-    if ( s )
+    if ( !s )
+        return -1;
+    DWORD never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    if ( !WinHttpSetOption(s, WINHTTP_OPTION_REDIRECT_POLICY, &never, sizeof(never)) )
     {
-        WinHttpSetTimeouts(s, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
-        c = WinHttpConnect(s, host, uc.nPort, 0);
+        WinHttpCloseHandle(s);
+        return -1; // a session that cannot be told not to follow redirects sends nothing
     }
-    if ( c )
-        r = WinHttpOpenRequest(c, L"POST", path, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, https ? WINHTTP_FLAG_SECURE : 0);
+    WinHttpSetTimeouts(s, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
+    HINTERNET c = WinHttpConnect(s, host, uc.nPort, 0);
+    HINTERNET r = c ? WinHttpOpenRequest(c, post ? L"POST" : L"GET", path, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                         https ? WINHTTP_FLAG_SECURE : 0) : NULL;
+    DWORD off = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION;
+    if ( r && !WinHttpSetOption(r, WINHTTP_OPTION_DISABLE_FEATURE, &off, sizeof(off)) )
+    {
+        WinHttpCloseHandle(r);
+        r = NULL;
+    }
     if ( r )
     {
-        DWORD off = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION;
-        WinHttpSetOption(r, WINHTTP_OPTION_DISABLE_FEATURE, &off, sizeof(off));
+        std::mutex m;
+        std::condition_variable cv;
+        bool finished = false, fired = false;
+        std::thread dog([&]() {
+            std::unique_lock<std::mutex> lk(m);
+            while ( !finished )
+            {
+                if ( (cancel && cancel->load()) || GetTickCount64() - t0 >= limit )
+                {
+                    fired = true;
+                    WinHttpCloseHandle(r); // the blocking call on r returns with an error
+                    return;
+                }
+                cv.wait_for(lk, std::chrono::milliseconds(50));
+            }
+        });
         DWORD n = (DWORD)body.size();
-        if ( WinHttpSendRequest(r, L"Content-Type: application/json\r\n", (DWORD)-1L, (LPVOID)body.data(), n, n, 0) &&
+        bool ok = false;
+        const BOOL sent = post ? WinHttpSendRequest(r, L"Content-Type: application/json\r\n", (DWORD)-1L, (LPVOID)body.data(), n, n, 0)
+                               : WinHttpSendRequest(r, L"Accept-Language: en\r\n", (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+        if ( sent &&
              WinHttpReceiveResponse(r, NULL) )
         {
             DWORD code = 0, sz = sizeof(code);
             if ( WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
                                      &code, &sz, WINHTTP_NO_HEADER_INDEX) )
+            {
                 status = (int)code;
+                ok = true;
+            }
+            wchar_t ra[64];
+            DWORD raSize = sizeof(ra);
+            if ( retryAfter && WinHttpQueryHeaders(r, WINHTTP_QUERY_RETRY_AFTER, WINHTTP_HEADER_NAME_BY_INDEX, ra, &raSize,
+                                                   WINHTTP_NO_HEADER_INDEX) )
+            {
+                std::string v;
+                for (DWORD i = 0; i < raSize / sizeof(wchar_t) && ra[i]; i++)
+                    v += ra[i] < 128 ? (char)ra[i] : '?';
+                *retryAfter = RetryAfterSeconds(v);
+            }
+            // the answer's body, all of it or a failure (never a cut-short "success")
+            while ( ok && resp )
+            {
+                DWORD avail = 0;
+                if ( !WinHttpQueryDataAvailable(r, &avail) ) { ok = false; break; }
+                if ( avail == 0 ) break; // the end of the answer
+                char buf[4096];
+                DWORD got = 0;
+                if ( !WinHttpReadData(r, buf, avail < sizeof(buf) ? avail : (DWORD)sizeof(buf), &got) || got == 0 ) { ok = false; break; }
+                if ( resp->size() + got > kReplyCap ) { ok = false; break; }
+                resp->append(buf, got);
+            }
         }
-        WinHttpCloseHandle(r);
+        {
+            std::lock_guard<std::mutex> g(m);
+            finished = true;
+        }
+        cv.notify_all();
+        dog.join();
+        if ( fired )
+            status = (cancel && cancel->load()) ? -3 : -2;
+        else
+        {
+            WinHttpCloseHandle(r);
+            if ( !ok )
+                status = -1;
+        }
+        if ( status < 0 && resp )
+            resp->clear();
     }
     if ( c ) WinHttpCloseHandle(c);
-    if ( s ) WinHttpCloseHandle(s);
+    WinHttpCloseHandle(s);
     return status;
 }
-#elif defined(__linux__) && !defined(__ANDROID__)
-// curl in a child process: the body goes in on stdin, the HTTP status comes back on stdout. No cookies, no
-// config files (-q), fixed User-Agent, no redirects, http(s) only. Returns the status, -1 (no curl / failed) or
-// -2 (timed out: the child is killed).
-int DefaultSend(const std::string &url, const std::string &body, int timeoutMs)
+
+int DefaultSendEx(const std::string &url, const std::string &body, int timeoutMs, std::string *resp,
+                  const std::atomic<bool> *cancel, long *retryAfter)
 {
+    return WinRequest(true, url, body, timeoutMs, resp, cancel, retryAfter);
+}
+
+int DefaultGetEx(const std::string &url, int timeoutMs, std::string *resp, const std::atomic<bool> *cancel, long *retryAfter)
+{
+    return WinRequest(false, url, std::string(), timeoutMs, resp, cancel, retryAfter);
+}
+#endif
+
+#if defined(UA_CURL_CHILD)
+// curl in a child process (Linux): the body goes in on stdin, the answer (status, and for the report box its body)
+// comes back on stdout. No cookies, no config files (-q), fixed User-Agent, no redirects (no -L: a 3xx is the answer),
+// http(s) only, curl's own TLS checks (no -k). --data-binary @- reads all of stdin before sending, so a Content-Length is
+// sent (never chunked). stdin is written without blocking, inside the same deadline as the answer, so a child that never
+// reads cannot hold the game's worker: at timeoutMs + 1 s (or *cancel) the child is killed. Returns the status, -1 (no
+// curl, curl failed, or an answer cut short / over the cap), -2 (timed out) or -3 (cancelled).
+// GET (the report list's status lookups, Linux and macOS): curl reads its options from stdin (-K -), where the one line
+// names the address, so the address (it holds a report's reference) is never on curl's command line. curl never repeats
+// a request by itself (macOS's NSURLSession sends a GET again, at once, when a connection closes without an answer).
+static int CurlRun(bool post, const std::string &url, const std::string &bodyIn, int timeoutMs, std::string *resp,
+                   const std::atomic<bool> *cancel, long *retryAfter)
+{
+    if ( retryAfter )
+        *retryAfter = -1;
+#if defined(__APPLE__) && !defined(UA_TEST_HOOKS) && !defined(UA_CURL_SENDER_TEST)
+    const std::string curl = "/usr/bin/curl"; // part of every macOS; release builds take no other
+#elif defined(__APPLE__)
+    std::string curl = EnvVar("UA_CURL"); // test builds: a stand-in
+    if ( curl.empty() ) curl = "/usr/bin/curl";
+#else
     std::string curl = EnvVar("UA_CURL");
     if ( curl.empty() ) curl = "curl";
+#endif
     const std::string secs = std::to_string(timeoutMs / 1000 > 0 ? timeoutMs / 1000 : 1);
-    const char *argv[] = {curl.c_str(), "-q", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", secs.c_str(),
-                          "--proto", "=https,http", "-X", "POST", "-H", "Content-Type: application/json",
-                          "-H", "Accept-Language: en", "-A", "UA-Reforged", "--data-binary", "@-", url.c_str(), NULL};
+    std::string body = bodyIn;
+    if ( !post )
+    {
+        body = "url = \"";
+        for (char ch : url)
+        {
+            if ( ch == '"' || ch == '\\' ) body += '\\';
+            if ( ch == '\n' || ch == '\r' ) return -1;
+            body += ch;
+        }
+        body += "\"\n";
+    }
+    // -i: the answer's headers come first (for Retry-After); the status trailer last
+    const char *argvGet[] = {curl.c_str(), "-q", "-s", "-i", "-o", "-", "-w", "\n%{http_code}", "--max-time", secs.c_str(),
+                             "--proto", "=https,http", "-H", "Accept-Language: en", "-A", "UA-Reforged", "-K", "-", NULL};
+    const char *argvStats[] = {curl.c_str(), "-q", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", secs.c_str(),
+                               "--proto", "=https,http", "-X", "POST", "-H", "Content-Type: application/json",
+                               "-H", "Accept-Language: en", "-A", "UA-Reforged", "--data-binary", "@-", url.c_str(), NULL};
+    const char *argvBody[] = {curl.c_str(), "-q", "-s", "-i", "-o", "-", "-w", "\n%{http_code}", "--max-time", secs.c_str(),
+                              "--proto", "=https,http", "-X", "POST", "-H", "Content-Type: application/json",
+                              "-H", "Accept-Language: en", "-A", "UA-Reforged", "--data-binary", "@-", url.c_str(), NULL};
+    const char *const *argv = !post ? argvGet : resp ? argvBody : argvStats;
+    if ( resp )
+        resp->clear();
     int in[2], out[2];
-    if ( pipe2(in, O_CLOEXEC) != 0 ) return -1;
-    if ( pipe2(out, O_CLOEXEC) != 0 ) { close(in[0]); close(in[1]); return -1; }
+    if ( pipe(in) != 0 ) return -1;
+    if ( pipe(out) != 0 ) { close(in[0]); close(in[1]); return -1; }
+    for (int fd : {in[0], in[1], out[0], out[1]})
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+    fcntl(in[1], F_SETFL, fcntl(in[1], F_GETFL) | O_NONBLOCK);
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_adddup2(&fa, in[0], 0);
@@ -350,52 +513,146 @@ int DefaultSend(const std::string &url, const std::string &body, int timeoutMs)
     sigemptyset(&pipeSet);
     sigaddset(&pipeSet, SIGPIPE);
     pthread_sigmask(SIG_BLOCK, &pipeSet, &oldSet);
-    size_t off = 0;
-    while ( off < body.size() )
-    {
-        ssize_t n = write(in[1], body.data() + off, body.size() - off);
-        if ( n < 0 && errno == EINTR ) continue;
-        if ( n <= 0 ) break;
-        off += (size_t)n;
-    }
-    close(in[1]);
-    struct timespec pending = {0, 0};
-    sigtimedwait(&pipeSet, NULL, &pending); // drop a SIGPIPE raised by the write above
-    pthread_sigmask(SIG_SETMASK, &oldSet, NULL);
     std::string got;
+    size_t off = 0;
+    int inFd = in[1];
+    if ( body.empty() ) { close(inFd); inFd = -1; }
     struct timespec t0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    const long limitMs = timeoutMs + 2000;
-    bool timedOut = false;
+    const long limitMs = timeoutMs + 1000;
+    int stop = 0; // 0 running, -2 timed out, -3 cancelled
+    bool overCap = false;
     for (;;)
     {
+        if ( cancel && cancel->load() ) { stop = -3; break; }
         struct timespec t1;
         clock_gettime(CLOCK_MONOTONIC, &t1);
-        long left = limitMs - ((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
-        if ( left <= 0 ) { timedOut = true; break; }
-        struct pollfd pf = {out[0], POLLIN, 0};
-        int pr = poll(&pf, 1, (int)left);
+        const long left = limitMs - ((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
+        if ( left <= 0 ) { stop = -2; break; }
+        struct pollfd pf[2];
+        int n = 0, outAt = -1, inAt = -1;
+        pf[n] = {out[0], POLLIN, 0}; outAt = n++;
+        if ( inFd >= 0 ) { pf[n] = {inFd, POLLOUT, 0}; inAt = n++; }
+        const int pr = poll(pf, (nfds_t)n, (int)std::min(left, 50L));
         if ( pr < 0 && errno == EINTR ) continue;
-        if ( pr <= 0 ) { timedOut = pr == 0; break; }
-        char buf[64];
-        ssize_t n = read(out[0], buf, sizeof(buf));
-        if ( n < 0 && errno == EINTR ) continue;
-        if ( n <= 0 ) break;
-        if ( got.size() < 64 ) got.append(buf, (size_t)n);
+        if ( pr < 0 ) break;
+        if ( inAt >= 0 && (pf[inAt].revents & (POLLOUT | POLLERR | POLLHUP)) )
+        {
+            const ssize_t w = write(inFd, body.data() + off, std::min<size_t>(body.size() - off, 65536));
+            if ( w > 0 ) off += (size_t)w;
+            if ( (w < 0 && errno != EAGAIN && errno != EINTR) || off >= body.size() || (pf[inAt].revents & (POLLERR | POLLHUP)) )
+            {
+                close(inFd); // all of it (curl then sends), or the child closed its end
+                inFd = -1;
+            }
+        }
+        if ( pf[outAt].revents & (POLLIN | POLLHUP | POLLERR) )
+        {
+            char buf[4096];
+            const ssize_t r = read(out[0], buf, sizeof(buf));
+            if ( r < 0 && errno == EINTR ) continue;
+            if ( r <= 0 ) break; // the child closed stdout: done
+            got.append(buf, (size_t)r);
+            // the answer, its headers (with -i, at most kHeadCap) and the 4-byte status trailer, no more
+            if ( got.size() > kReplyCap + (resp ? kHeadCap : 0) + 4 ) { overCap = true; break; }
+        }
     }
+    if ( inFd >= 0 ) close(inFd);
     close(out[0]);
-    if ( timedOut ) kill(pid, SIGKILL);
+    {
+        sigset_t pend;
+        sigemptyset(&pend);
+        int sig = 0;
+        if ( sigpending(&pend) == 0 && sigismember(&pend, SIGPIPE) )
+            sigwait(&pipeSet, &sig); // drop a SIGPIPE raised by a write above
+    }
+    pthread_sigmask(SIG_SETMASK, &oldSet, NULL);
+    if ( stop || overCap ) kill(pid, SIGKILL);
     int st = 0;
     while ( waitpid(pid, &st, 0) < 0 && errno == EINTR ) {}
-    if ( timedOut ) return -2;
-    if ( !WIFEXITED(st) || got.size() != 3 ) return -1;
-    int code = atoi(got.c_str());
-    return code >= 100 && code <= 599 ? code : -1;
+    if ( stop ) return stop;
+    if ( overCap ) return -1;
+    if ( !WIFEXITED(st) ) return -1;
+    if ( WEXITSTATUS(st) == 28 ) return -2;  // curl: operation timed out
+    if ( WEXITSTATUS(st) != 0 ) return -1;   // curl failed (no connection, cut short, ...): never a partial answer
+    if ( resp )
+    {
+        const size_t nl = got.rfind('\n');
+        if ( nl == std::string::npos ) return -1;
+        std::string all = got.substr(0, nl);
+        got.erase(0, nl + 1);
+        // -i: one header block per answer received (100 Continue, a proxy's CONNECT answer, then the board's): the
+        // last block is the board's; the body follows it
+        size_t at = 0;
+        std::string head;
+        while ( all.compare(at, 5, "HTTP/") == 0 )
+        {
+            size_t end = all.find("\r\n\r\n", at), skip = 4;
+            const size_t lf = all.find("\n\n", at);
+            if ( lf != std::string::npos && (end == std::string::npos || lf < end) ) { end = lf; skip = 2; }
+            if ( end == std::string::npos ) return -1; // headers cut short
+            head = all.substr(at, end - at);
+            at = end + skip;
+        }
+        if ( head.size() > kHeadCap || all.size() - at > kReplyCap ) return -1;
+        *resp = all.substr(at);
+        if ( retryAfter )
+        {
+            std::string low = head;
+            for (char &ch : low) ch = (char)tolower((unsigned char)ch);
+            const size_t h = low.find("\nretry-after:");
+            if ( h != std::string::npos )
+            {
+                const size_t e = low.find('\n', h + 1);
+                *retryAfter = RetryAfterSeconds(head.substr(h + 13, e == std::string::npos ? std::string::npos : e - h - 13));
+            }
+        }
+    }
+    if ( got.size() != 3 ) { if ( resp ) resp->clear(); return -1; }
+    const int code = atoi(got.c_str());
+    if ( code < 100 || code > 599 ) { if ( resp ) resp->clear(); return -1; }
+    return code;
 }
-#elif !defined(__APPLE__)
-int DefaultSend(const std::string &, const std::string &, int)
+
+int CurlSend(const std::string &url, const std::string &body, int timeoutMs, std::string *resp,
+             const std::atomic<bool> *cancel, long *retryAfter)
 {
+    return CurlRun(true, url, body, timeoutMs, resp, cancel, resp ? retryAfter : nullptr);
+}
+
+int CurlGet(const std::string &url, int timeoutMs, std::string *resp, const std::atomic<bool> *cancel, long *retryAfter)
+{
+    std::string r;
+    return CurlRun(false, url, std::string(), timeoutMs, resp ? resp : &r, cancel, retryAfter); // GET always reads the answer
+}
+#endif
+
+#if defined(__linux__) && !defined(__ANDROID__)
+int DefaultSendEx(const std::string &url, const std::string &body, int timeoutMs, std::string *resp,
+                  const std::atomic<bool> *cancel, long *retryAfter)
+{
+    return CurlSend(url, body, timeoutMs, resp, cancel, retryAfter);
+}
+int DefaultGetEx(const std::string &url, int timeoutMs, std::string *resp, const std::atomic<bool> *cancel, long *retryAfter)
+{
+    return CurlGet(url, timeoutMs, resp, cancel, retryAfter);
+}
+#elif !defined(__APPLE__) && !defined(_WIN32)
+int DefaultSendEx(const std::string &, const std::string &, int, std::string *resp, const std::atomic<bool> *, long *retryAfter)
+{
+    if ( retryAfter )
+        *retryAfter = -1;
+    if ( resp )
+        resp->clear();
     return -1; // Quest: registered by the app (SetSender); other platforms: never sends
+}
+int DefaultGetEx(const std::string &, int, std::string *resp, const std::atomic<bool> *, long *retryAfter)
+{
+    if ( retryAfter )
+        *retryAfter = -1;
+    if ( resp )
+        resp->clear();
+    return -1; // the Quest has no report box
 }
 #endif
 

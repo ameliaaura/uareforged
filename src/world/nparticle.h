@@ -1,7 +1,7 @@
 #ifndef WORLD_NPARTICLE_H_INCLUDED
 #define WORLD_NPARTICLE_H_INCLUDED
 
-#include <deque>
+#include <vector>
 #include "../system/tform.h"
 #include "../system/gfx.h"
 #include "../vectors.h"
@@ -57,7 +57,9 @@ protected:
     
     
 protected:
-    std::deque<Frak> _particles;
+    // Contiguous storage, compacted once per update. Nothing adds particles
+    // while it is iterated (_disableAdd), so no pointer outlives a growth.
+    std::vector<Frak> _particles;
     
     bool _disableAdd = false;
     uint32_t _seedCounter = 0;

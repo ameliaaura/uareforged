@@ -118,6 +118,30 @@ int main()
         Check(t == 2117, "a 2000/1024 s frame = 2117 ticks (1084 per s)", t, 2117);
     }
 
+    // 8. The shown mission / play time (DisplaySeconds) follows a stopwatch with the fixed-rate clock,
+    //    and keeps the 1998 divisors with the 1998 clock.
+    Check(DisplaySeconds(kTicksPerSecond, 1024, MODE_FIXED_RATE) == 1, "time: one real second of ticks shows 1 s");
+    Check(DisplaySeconds(3600ull * kTicksPerSecond, 1024, MODE_FIXED_RATE) == 3600, "time: one real hour shows 1:00:00");
+    Check(DisplaySeconds(3600ull * kTicksPerSecond, 1000, MODE_FIXED_RATE) == 3600, "time: save list agrees with the debriefing");
+    Check(DisplaySeconds(1024, 1024, MODE_1998) == 1, "time: 1998 debriefing divisor kept");
+    Check(DisplaySeconds(9468815, 1000, MODE_1998) == 9468, "time: 1998 save-list divisor kept (real profile value)");
+    Check(DisplaySeconds(0xFFFFFFFFull * 2, 1024, MODE_FIXED_RATE) == (uint32_t)((0xFFFFFFFFull * 2) / kTicksPerSecond),
+          "time: mission + overall time beyond 32 bits do not wrap");
+    {
+        const double fpsList[] = { 20, 30, 60, 144, 240, 1000 };
+        for (double fps : fpsList)
+        {
+            State st;
+            uint64_t ticks = 0;
+            for (uint32_t m : Frames(fps, 600.0))
+                ticks += FrameTicks(st, m, MODE_FIXED_RATE);
+            const uint32_t shown = DisplaySeconds(ticks, 1024, MODE_FIXED_RATE);
+            char what[96];
+            snprintf(what, sizeof(what), "time: 10 real minutes at %.0f fps show 00:10:00", fps);
+            Check(shown == 600 || shown == 599, what, shown, 600);
+        }
+    }
+
     printf("game_clock_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

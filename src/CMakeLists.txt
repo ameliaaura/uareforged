@@ -49,6 +49,11 @@ set(SOURCES
 	loaders.cpp
 	locale/default.cpp
 	locale/locale.cpp
+	locale/builtin.cpp
+	locale/lang_de.cpp
+	locale/lang_fr.cpp
+	locale/lang_ru.cpp
+	locale/lang_ja.cpp
 	lstvw.cpp
 	main.cpp
 	IFFile.cpp
@@ -64,10 +69,31 @@ set(SOURCES
 	nucleas.cpp
 	obj3d.cpp
 	particle.cpp
+	cinema_page.cpp
+	look_logic.cpp
+	look_snapshot.cpp
+	look_switch.cpp
+	newcomer.cpp
+	newcomer_logic.cpp
 	pad_page.cpp
 	pad_remap.cpp
+	key_layout.cpp
+	dev_input.cpp
 	pad_script.cpp
+	joy_bind.cpp
+	joy_devices.cpp
+	joy_script.cpp
+	stick_page.cpp
+	shell_panel.cpp
+	pause_menu.cpp
+	report_box.cpp
+	report_logic.cpp
+	report_list.cpp
 	profile_patch.cpp
+	import_page.cpp
+	save_import.cpp
+	save_safety.cpp
+	folder_pick.cpp
 	tex_cleanup.cpp
 	usage_stats.cpp
 	usage_stats_crash.cpp
@@ -94,6 +120,7 @@ set(SOURCES
 	system/stdshdr.cpp
 	system/shadows.cpp
 	system/system.cpp
+	system/display_native.cpp
 	system/tform.cpp
 	utils.cpp
 	wav.cpp
@@ -117,6 +144,8 @@ set(SOURCES
 	reforge_trails.cpp
 	reforge_marks.cpp
 	gfxsettings.cpp
+	gfx_look.cpp
+	app_restart.cpp
 	game_clock.cpp
 	test_probes.cpp
 	yw_func2.cpp
@@ -164,6 +193,8 @@ if(ANDROID)
 	set(QUEST_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../platform/quest)
 
 	list(REMOVE_ITEM SOURCES system/movie.cpp)
+	# the Quest keeps the 1998 single-device joystick path (src/winp.cpp): no stick / throttle manager
+	list(REMOVE_ITEM SOURCES joy_bind.cpp joy_devices.cpp joy_script.cpp stick_page.cpp)
 	list(APPEND SOURCES system/movie_stub.cpp vr/vr_openxr.cpp
 		${QUEST_DIR}/src/platform/android/egl_context.cpp
 		${QUEST_DIR}/src/platform/android/ua_main_android.cpp
@@ -231,7 +262,22 @@ find_package(Lua REQUIRED)
 
 if (${CMAKE_SYSTEM_NAME} MATCHES "Windows")
     enable_language("RC")
-    set (WIN32_RESOURCES "${CMAKE_CURRENT_SOURCE_DIR}/../svg/icon/icon.rc")
+    # icon + version information + application manifest; the version is the desktop PortVersion (the last one in version.h)
+    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/version.h" _ua_ver_lines REGEX "PortVersion *= *\"[0-9.]+\"")
+    list(GET _ua_ver_lines -1 _ua_ver_line)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/version.h")
+    string(REGEX REPLACE ".*PortVersion *= *\"([0-9.]+)\".*" "\\1" UA_RC_VERSION "${_ua_ver_line}")
+    string(REPLACE "." ";" _ua_ver_parts "${UA_RC_VERSION}")
+    list(APPEND _ua_ver_parts 0 0 0 0)
+    list(SUBLIST _ua_ver_parts 0 4 _ua_ver_parts)
+    string(REPLACE ";" "," UA_RC_VERSION_COMMA "${_ua_ver_parts}")
+    string(REPLACE ";" "." UA_RC_VERSION_DOT4 "${_ua_ver_parts}")
+    set(UA_RC_ICON "${CMAKE_CURRENT_SOURCE_DIR}/../svg/icon/icon.ico")
+    set(UA_RC_MANIFEST "${CMAKE_CURRENT_BINARY_DIR}/ua-engine.manifest")
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/win32/engine.manifest.in" "${UA_RC_MANIFEST}" @ONLY)
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/win32/engine.rc.in" "${CMAKE_CURRENT_BINARY_DIR}/ua-engine.rc" @ONLY)
+    set (WIN32_RESOURCES "${CMAKE_CURRENT_BINARY_DIR}/ua-engine.rc")
+    set_source_files_properties("${WIN32_RESOURCES}" PROPERTIES OBJECT_DEPENDS "${UA_RC_MANIFEST};${UA_RC_ICON}")
 endif()
 
 
@@ -342,8 +388,16 @@ set_source_files_properties(system/atmos_winmask.cpp PROPERTIES COMPILE_OPTIONS 
 if(APPLE)
 	target_sources(${UA_TARGET} PRIVATE usage_stats_net_apple.mm)
 	target_link_libraries(${UA_TARGET} "-framework Foundation")
+	# Import saves: the folder window (NSOpenPanel)
+	target_sources(${UA_TARGET} PRIVATE folder_pick_apple.mm)
+	target_link_libraries(${UA_TARGET} "-framework AppKit")
+	# the resolution list's native entry: the panel's own mode (system/display_native.cpp); the screens' names
+	# (system/display_apple.mm)
+	target_link_libraries(${UA_TARGET} "-framework CoreGraphics")
+	target_sources(${UA_TARGET} PRIVATE system/display_apple.mm)
 elseif(WIN32)
-	target_link_libraries(${UA_TARGET} winhttp bcrypt)
+	target_link_libraries(${UA_TARGET} winhttp bcrypt shell32 ole32) # shell32/ole32: the Pictures folder (look switch compare shots)
+	target_link_libraries(${UA_TARGET} uuid) # Import saves: the folder dialog (IFileOpenDialog)
 endif()
 target_compile_definitions(${UA_TARGET} PRIVATE UA_BUILD_ID="${UA_BUILD_ID}")
 if(UA_TEST_HOOKS)

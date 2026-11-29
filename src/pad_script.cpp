@@ -19,8 +19,16 @@ struct Step
     int button = -1;        // PadRemap button
     bool down = false;
     SDL_Scancode key = SDL_SCANCODE_UNKNOWN;
+#ifdef UA_TEST_HOOKS
+    int axis = -1;          // SDL_CONTROLLER_AXIS_LEFTX .. RIGHTY (test builds)
+    int value = 0;
+    int plug = 0;           // -1 unplug, +1 plug back in (test builds)
+#endif
     std::string text;
 };
+#if SDL_VERSION_ATLEAST(2, 0, 14) && defined(UA_TEST_HOOKS)
+static SDL_VirtualJoystickDesc s_desc; // test builds: the virtual pad, attached again after an unplug step
+#endif
 
 static bool s_active = false;
 static std::vector<Step> s_steps;
@@ -69,6 +77,20 @@ static void Parse(const char *src)
         }
         st.base = tm;
         st.ms = (uint32_t)(sec * 1000.0f);
+#ifdef UA_TEST_HOOKS
+        // test builds only: stick axes, unplug / replug
+        if ( !strcmp(w1, "unplug") || !strcmp(w1, "replug") )
+            st.plug = !strcmp(w1, "unplug") ? -1 : 1;
+        else if ( !strcmp(w1, "leftx") || !strcmp(w1, "lefty") || !strcmp(w1, "rightx") || !strcmp(w1, "righty") )
+        {
+            st.axis = !strcmp(w1, "leftx") ? SDL_CONTROLLER_AXIS_LEFTX : !strcmp(w1, "lefty") ? SDL_CONTROLLER_AXIS_LEFTY
+                    : !strcmp(w1, "rightx") ? SDL_CONTROLLER_AXIS_RIGHTX : SDL_CONTROLLER_AXIS_RIGHTY;
+            st.value = atoi(w2);
+            if ( st.value < -32768 ) st.value = -32768;
+            if ( st.value > 32767 ) st.value = 32767;
+        }
+        else
+#endif
         if ( !strcmp(w1, "key") )
         {
             if ( !strcmp(w2, "esc") ) st.key = SDL_SCANCODE_ESCAPE;
@@ -96,6 +118,10 @@ static void Parse(const char *src)
     }
 }
 
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+static bool Attach(const SDL_VirtualJoystickDesc &d);
+#endif
+
 void Init()
 {
     const char *src = getenv("UA_PAD_SCRIPT");
@@ -116,6 +142,10 @@ void Init()
     d.button_mask = (1u << SDL_CONTROLLER_BUTTON_MAX) - 1;
     d.axis_mask = (1u << SDL_CONTROLLER_AXIS_MAX) - 1;
     d.name = "UA virtual pad (UA_PAD_SCRIPT)";
+#ifdef UA_TEST_HOOKS
+    if ( getenv("UA_PAD_NAME") && getenv("UA_PAD_NAME")[0] ) // test builds only: the name it reports
+        d.name = getenv("UA_PAD_NAME");
+#endif
     const char *type = getenv("UA_PAD_TYPE");
     if ( type && !strcmp(type, "ps5") )
     {
@@ -127,11 +157,30 @@ void Init()
         d.vendor_id = 0x045e;
         d.product_id = 0x0b12;
     }
+#ifdef UA_TEST_HOOKS
+    s_desc = d;
+#endif
+    if ( !Attach(d) )
+        return;
+    Parse(src);
+    s_active = true;
+    s_t0 = SDL_GetTicks();
+    fprintf(stderr, "pad script: virtual game controller attached (device %d, game controller %s, type %s), %d steps\n",
+            s_devIndex, SDL_IsGameController(s_devIndex) ? "yes" : "no", type ? type : "generic", (int)s_steps.size());
+#else
+    fprintf(stderr, "pad script: needs SDL 2.0.14 or newer\n");
+#endif
+}
+
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+// attach the virtual pad (again, after an unplug step) and open it with sticks centred
+static bool Attach(const SDL_VirtualJoystickDesc &d)
+{
     s_devIndex = SDL_JoystickAttachVirtualEx(&d);
     if ( s_devIndex < 0 )
     {
         fprintf(stderr, "pad script: SDL_JoystickAttachVirtualEx failed: %s\n", SDL_GetError());
-        return;
+        return false;
     }
     {
         // SDL's own mapping for a virtual pad leaves the touchpad out: give it the full one
@@ -148,20 +197,14 @@ void Init()
     if ( !s_joy )
     {
         fprintf(stderr, "pad script: SDL_JoystickOpen(%d) failed: %s\n", s_devIndex, SDL_GetError());
-        return;
+        return false;
     }
     // triggers rest at the bottom of the raw range (mapped to 0), sticks centred
     for (int a = 0; a < SDL_CONTROLLER_AXIS_MAX; a++)
         SDL_JoystickSetVirtualAxis(s_joy, a, (a == SDL_CONTROLLER_AXIS_TRIGGERLEFT || a == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) ? -32768 : 0);
-    Parse(src);
-    s_active = true;
-    s_t0 = SDL_GetTicks();
-    fprintf(stderr, "pad script: virtual game controller attached (device %d, game controller %s, type %s), %d steps\n",
-            s_devIndex, SDL_IsGameController(s_devIndex) ? "yes" : "no", type ? type : "generic", (int)s_steps.size());
-#else
-    fprintf(stderr, "pad script: needs SDL 2.0.14 or newer\n");
-#endif
+    return true;
 }
+#endif
 
 void MissionStarted()
 {
@@ -184,8 +227,13 @@ void PageOpened()
 void Tick()
 {
 #if SDL_VERSION_ATLEAST(2, 0, 14)
+#ifdef UA_TEST_HOOKS
+    if ( !s_active )        // test builds: steps run while unplugged too (replug)
+        return;
+#else
     if ( !s_active || !s_joy )
         return;
+#endif
     const uint32_t now = SDL_GetTicks();
     while ( s_next < s_steps.size() )
     {
@@ -195,6 +243,27 @@ void Tick()
         const uint32_t base = st.base == 'm' ? s_m0 : (st.base == 'p' ? s_p0 : s_t0);
         if ( now - base < st.ms )
             return;
+#ifdef UA_TEST_HOOKS
+        // test builds only: unplug / replug, stick axes
+        if ( st.plug )
+        {
+            if ( st.plug < 0 && s_joy )
+            {
+                SDL_JoystickClose(s_joy);
+                s_joy = NULL;
+                SDL_JoystickDetachVirtual(s_devIndex);
+            }
+            else if ( st.plug > 0 && !s_joy )
+                Attach(s_desc);
+        }
+        else if ( !s_joy )
+        {
+            // unplugged: the step does nothing
+        }
+        else if ( st.axis >= 0 )
+            SDL_JoystickSetVirtualAxis(s_joy, st.axis, (Sint16)st.value);
+        else
+#endif
         if ( st.key != SDL_SCANCODE_UNKNOWN )
         {
             SDL_Event ev;

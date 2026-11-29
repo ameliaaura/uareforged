@@ -1,19 +1,34 @@
-# ai-tuning.txt — Urban Assault: Reforged commander tuning
+# ai-tuning.txt - UA Reforged enemy commander tuning
 # =================================================================
 #
 # HOW TO USE
-#   Copy this file as "ai-tuning.txt" into the directory the engine runs from
-#   (the game-data dir, e.g. gamedata/fullgame/ — the same place the SAVE/ and
-#   DATA/ folders live). It is read once at startup.
+#   Most players never need this file: Options > Game > Enemy commanders switches
+#   between 1998 (the original commander, the default) and SMARTER (the newer
+#   "influence" commander with the values below).
 #
-#   No file present  -> the engine uses the compiled-in 1998 values and the
-#                       CLASSIC commander: behavior is bit-identical to the
-#                       0.5 build. Saves are never touched by any of this.
-#   File present     -> keys below override the defaults. Every key is
-#                       optional; anything omitted keeps its default.
+#   To change the values: Options > Advanced graphics and display > Display
+#   and compatibility > "Edit tuning file" makes this file as "ai-tuning.txt" in the game's own folder and opens it in
+#   your text editor. Save it, then start or load a mission: the file is read
+#   again at every mission start. While the file exists it wins over the
+#   switch (Options shows "Custom (tuning file)"); clicking the switch then
+#   offers to rename it to ai-tuning.off.txt (never deleted; "Edit tuning file"
+#   brings it back).
 #
-#   Format: "key = value", one per line. "#" starts a comment. Unknown keys
-#   are ignored with a warning on stderr.
+#   By hand (0.8.5 and older): copy this file as "ai-tuning.txt" into the
+#   folder the game runs from (the one with SAVE/ and the links to DATA/):
+#     macOS    ~/Library/Application Support/UA Reforged/game/
+#     Windows  %LOCALAPPDATA%\UA Reforged\game\
+#     Linux    ~/.local/share/UA Reforged/game/  (or $XDG_DATA_HOME/UA Reforged/game/)
+#   0.8.5 reads it once when the game starts.
+#
+#   Multiplayer always uses the 1998 commander and the built-in values, so
+#   every player sees the same game (since 0.8.6; 0.8.5 also used this file in
+#   multiplayer). Saved games are never touched.
+#
+#   Format: "key = value", one per line. "#" starts a comment. Every key is
+#   optional; anything omitted keeps its default. Unknown keys and values that
+#   are not numbers are ignored with a warning in the log; values the game
+#   cannot use (a divisor of 0, not-a-number) are put back in range.
 #
 #   Debugging: run with UA_AI_DEBUG=1 to dump every effective value and log
 #   commander decisions ("[UA_AI] ..." on stderr). UA_AI_TUNING=<path> loads
@@ -33,8 +48,8 @@
 #               are untouched — this only changes WHERE force goes, not HOW
 #               MUCH force exists.
 #   classic   — the verbatim 1998 target selection.
-# When this file exists the default is influence; delete the file (not just
-# this line) to get the byte-for-byte 1998 experience.
+# When this file exists the default is influence; "commander = classic" with
+# every other value at its default plays exactly as 1998.
 commander = influence
 
 # Influence-map internals (only used when commander = influence).

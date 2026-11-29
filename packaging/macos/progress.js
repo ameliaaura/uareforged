@@ -1,7 +1,7 @@
 // UA Reforged - progress window for the app's downloads (JavaScript for Automation, macOS built-in).
 //   osascript -l JavaScript progress.js <download dir> <title>
 // Reads <dir>/status ("<percent>\t<text>[\t<stage>]", written by downloads.sh) four times a second and shows it with
-// a progress bar. <stage> (optional) is shown above the text, e.g. "Step 1 of 2: the game"; during "Set up everything"
+// a progress bar. <stage> (optional) is shown above the text, e.g. "Step 1 of 2: the game"; during "Download and play"
 // the bar shows the progress of the whole setup. Cancel writes <dir>/cancel (the launcher stops the download and keeps
 // the part for a later resume). The window closes itself when the status says "done" or the status file goes away.
 ObjC.import('Cocoa');

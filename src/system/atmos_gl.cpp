@@ -179,6 +179,7 @@ uniform vec3 Vel;          // world velocity (units/s; y DOWN)
 uniform float Time;
 uniform float Streak;      // rain: tail length in seconds of motion
 uniform float PtSize;      // dust/snow: point size in px at 100 units
+uniform float RScale;      // render scale: target pixels per output pixel (1 = the frame itself)
 in vec4 vSeed;             // xyz unit-cube position, w: 0 head / 1 tail (rain), else per-particle phase
 out float vAlpha;
 void main()
@@ -196,7 +197,15 @@ void main()
     // fade in from the eye (no huge drops on the lens) and out at the box edge
     vAlpha = smoothstep(12.0, 40.0, v.z) * (1.0 - smoothstep(0.30, 0.5, max(abs(rel.x) / Box.x, abs(rel.z) / Box.z)));
     vAlpha *= (1.0 - tail * 0.85);
-    gl_PointSize = clamp(PtSize * 100.0 / max(v.z, 1.0), 1.5, 14.0);
+    // sizes and clamps are output pixels: in the render scale's smaller target they shrink by RScale, so a mote or a
+    // drop covers the same part of the screen after the upscale. Below one raster pixel (the smallest a point or a
+    // line covers) the alpha drops instead, keeping the same coverage. At RScale 1 every value is as before.
+    float ps = clamp(PtSize * 100.0 / max(v.z, 1.0), 1.5, 14.0) * RScale;
+    gl_PointSize = max(ps, 1.0);
+    if (Streak > 0.0)
+        vAlpha *= RScale;                                // rain: a 1-pixel line, RScale of an output pixel wide
+    else
+        vAlpha *= min(1.0, (ps * ps) / (gl_PointSize * gl_PointSize));
 }
 )GLSL";
 
@@ -830,6 +839,7 @@ void GFXEngine::AtmosRefresh()
                     _wxLoc.Color = Glext::GLGetUniformLocation(id, "Color");
                     _wxLoc.Streak = Glext::GLGetUniformLocation(id, "Streak");
                     _wxLoc.PtSize = Glext::GLGetUniformLocation(id, "PtSize");
+                    _wxLoc.RScale = Glext::GLGetUniformLocation(id, "RScale");
                 }
             }
             if (_wxProg.ID)
@@ -1030,6 +1040,9 @@ void GFXEngine::AtmosDrawWeather(float dtSec)
     Glext::GLUniform4f(_wxLoc.Color, col[0], col[1], col[2], col[3]);
     Glext::GLUniform1f(_wxLoc.Streak, streak);
     Glext::GLUniform1f(_wxLoc.PtSize, pt);
+    // render scale: the world target's pixels per output pixel (1 at 100 %, 0.5 at 50 %)
+    const Common::Point fts = FrameTargetSize(), out = System::GetResolution();
+    Glext::GLUniform1f(_wxLoc.RScale, out.y > 0 ? (float)fts.y / (float)out.y : 1.0f);
 
     GLint prevVao = 0;
     glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);

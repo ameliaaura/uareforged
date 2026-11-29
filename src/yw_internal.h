@@ -79,6 +79,7 @@ int yw_write_callSign(NC_STACK_ypaworld *yw, const char *filename, const char *c
 // these into user.txt (never the live mission state a full save would write)
 std::vector<std::string> yw_InputProfileLines(NC_STACK_ypaworld *yw);
 bool yw_PatchInputProfile(const std::string &userName, NC_STACK_ypaworld *yw);
+void yw_DskRefreshUnderPadPage(NC_STACK_ypaworld *yw); // yw_game_ui.cpp: the in-mission controller rows under CONTROLLER BUTTONS
 bool yw_PatchInputProfileFile(const std::string &path, NC_STACK_ypaworld *yw);
 // single player, desktop: the in-mission menu (or its confirm box) is open, so the
 // mission is held (NC_STACK_ypaworld::Process)
@@ -88,6 +89,15 @@ std::string yw_UsageStatsCaption();
 void yw_UsageStatsToggle();
 // Options (desktop) / pause menu (VR): "REPORT A BUG" opens the site's feedback form with a new reference (main.cpp)
 std::string StatsReportBug();
+const char *yw_StatsPreset(); // the Graphics preset as the usage stats name it (main.cpp)
+// Help: the site's How to play page in the system browser (desktop; the Quest keeps the 1998 no-op).
+// UA_OPEN_URL_LOG=<file> notes the address instead (test runs). True = handed to the browser.
+bool yw_OpenHowToPlay();
+// The system could not open a web address (Help, Report a Bug): tell the player, with the address to type
+// (shell: a box with OK; in a mission: a message line). yw_func2.cpp
+void yw_UrlOpenFailed(NC_STACK_ypaworld *yw, const std::string &url);
+// a two-line notice under the in-mission menu, shown while it is open (yw_game_ui.cpp)
+void yw_MenuNotice(NC_STACK_ypaworld *yw, const std::string &l1, const std::string &l2);
 #ifdef UA_VR_ENABLED
 std::vector<std::string> yw_VRProfileLines();
 // rewrite only the;#!vr_* lines (ywRes != NULL also the resolution lines)
@@ -103,6 +113,7 @@ void yw_VRResetResolution(NC_STACK_ypaworld *yw);
 #endif
 // Options page "Display Resolution" caption (VR sessions show the fixed VR mode).
 std::string yw_ShellResCaption(const GFX::GfxMode &m);
+std::string yw_ModeRowText(const GFX::GfxMode &m);
 int yw_write_user(FSMgr::FileHandle *fil, UserData *usr);
 int yw_write_input(FSMgr::FileHandle *fil, UserData *usr);
 int yw_write_sound(FSMgr::FileHandle *fil, UserData *usr);
@@ -136,6 +147,7 @@ void create_squad_man(NC_STACK_ypaworld *yw);
 void sb_0x4d7c08__sub0(NC_STACK_ypaworld *yw);
 
 void draw_tooltip(NC_STACK_ypaworld *yw);
+void yw_DrawSaveNotice(NC_STACK_ypaworld *yw);
 
 void sub_4C40AC(NC_STACK_ypaworld *yw);
 

@@ -4,6 +4,7 @@
 #include <string.h>
 #include <array>
 #include <string>
+#include "save_safety.h"
 
 #include "types.h"
 #include "memstream.h"
@@ -72,6 +73,8 @@ namespace UIWidgets {
         BTN_MULTIPLAYER = 1016,
         BTN_HELP = 1017,
         BTN_SINGLE_PLAYER = 1018,
+        // Port addition: CINEMA (src/cinema_page.h), between PROFILE and HELP.
+        BTN_CINEMA = 1098,
         // Port addition: passive caption carrying the port identity/version.
         // No up/down codes, TYPE_CAPTION -> zero-height click box, so it is
         // inert as far as the shell's event handling is concerned.
@@ -87,7 +90,8 @@ namespace UIWidgets {
         BTN_SAVE_LOAD_UP = 1001,
         BTN_LANGUAGE_UP = 1011,
         BTN_HELP_UP = 1025,
-        BTN_QUIT_UP = 1013
+        BTN_QUIT_UP = 1013,
+        BTN_CINEMA_UP = 1098
     };
     enum NETWORK_MENU_WIDGET_IDS{
         TXT_MENU_TITLE = 1204,
@@ -245,6 +249,15 @@ enum PREFERENCES_FLAGS
     // station's view. Profile keys invertaim_tank / invertaim_air, off when absent.
     PREF_INVERTAIM_TANK =  (1 << 10),
     PREF_INVERTAIM_AIR  =  (1 << 11),
+    // Port addition: invert the mouse (steering with the mouse captured) up/down
+    // and left/right, and the joystick / pad's left-right steering. Off = as
+    // before. Profile keys invert_mouse_y / invert_mouse_x / invert_pad_x.
+    PREF_INVERT_MOUSE_Y =  (1 << 12),
+    PREF_INVERT_MOUSE_X =  (1 << 13),
+    PREF_INVERT_PAD_X   =  (1 << 14),
+    // Port addition: "Shift adds to route" (Input Settings, src/route_queue.h). Off unless the
+    // profile says otherwise (";#!routequeue = yes" in its input section).
+    PREF_ROUTE_APPEND   =  (1 << 16),
 };
 
 enum INPUT_BIND
@@ -298,8 +311,9 @@ enum INPUT_BIND
     INPUT_BIND_TO_ALL     = 43,
     INPUT_BIND_HELP       = 44,
     INPUT_BIND_ANALYZER   = 45,
+    INPUT_BIND_REPORT     = 46, // port addition: Send Feedback (src/report_box.h), input.hotkey[47]
 
-    INPUT_BIND_MAX        = 46,
+    INPUT_BIND_MAX        = 47,
 };
 
 enum SOUND_ID
@@ -402,7 +416,9 @@ enum DOACTION
     DOACTION_WP_BEGIN,
     DOACTION_WP_ADD,
     DOACTION_WP_CYCLE,
-    DOACTION_19
+    DOACTION_19,
+    DOACTION_WP_AFTER,  // port addition: route = the squad's map target, then the click (src/route_queue.h)
+    DOACTION_WP_APPEND  // port addition: the click added at the end, refused when it does not fit
 };
 
 
@@ -512,7 +528,9 @@ public:
         ICHG_ALTJOYSTICK    = (1 << 2),
         ICHG_ENGINERUMBLE   = (1 << 3),
         ICHG_INVERTAIMTANK  = (1 << 4),
-        ICHG_INVERTAIMAIR   = (1 << 5)
+        ICHG_INVERTAIMAIR   = (1 << 5),
+        ICHG_INVERTMORE     = (1 << 6), // pad x / mouse y / mouse x
+        ICHG_ROUTEAPPEND    = (1 << 7)  // Shift adds to route
     };
 
 public:
@@ -543,6 +561,10 @@ public:
 public:
     bool HasInited = false;
     bool IgnoreScoreSaving = false;
+    // The player state taken before a mission starts (SaveBuildProtoState), kept in
+    // memory: it is what an aborted mission returns to, so it must never depend on
+    // the save folder being writable (the old settings.tmp could be stale or missing).
+    std::string BuildProtoSnapshot;
     bool GameIsOver = false; // If it's opened after complete game
     bool ResetInputPeriod = false;
     std::string UserName;
@@ -576,10 +598,16 @@ public:
     bool confEngineRumbleEnabled; // Apply to PREF_ENGINERUMBLE on press "OK"
     bool confInvertAimTank = false; // Apply to PREF_INVERTAIM_TANK on press "OK"
     bool confInvertAimAir = false;  // Apply to PREF_INVERTAIM_AIR on press "OK"
+    bool confInvertPadX = false;    // Apply to PREF_INVERT_PAD_X / _MOUSE_Y / _MOUSE_X on press "OK"
+    bool confInvertMouseY = false;
+    bool confInvertMouseX = false;
+    bool confRouteAppend = false;  // PREF_ROUTE_APPEND on OK
     bool keyCatchMode; // mode for catch input to configure key
-    uint8_t inputChangedParts;
+    uint16_t inputChangedParts;
     
     NC_STACK_button *video_button;
+    // Options > Graphics > ADVANCED: every per-feature row at once (yw.cpp CreateVideoControls, yw_func2.cpp GfxAdv*)
+    NC_STACK_button *gfxadv_button = NULL;
     GuiList video_listvw;
     int game_default_res;
 
@@ -622,15 +650,64 @@ public:
     // Port addition, video page: apply to PREF_WALLSIG on press "OK", gated by
     // _settingsChangeOptions bit 0x8000.
     bool confWallSigEnabled;
+    // Options "Enemy commanders" (src/aituning.h): AITune::CHOICE_*, applied on OK (the next mission start)
+    int confCommander = 0;
+    bool confCommanderChanged = false; // clicked since the page opened (only then does OK touch it)
     // Port addition (graphics settings), video page "Graphics" rows: preset and
     // per-feature overrides being edited; applied to GfxSettings on "OK".
     int confGfxPreset = -1;
     int confGfxOverride[32];
     int confGfxRow = 0;
     int confGfxSkies = -1; // Skies: Original / New (GfxSettings::SKIES_*), own choice
+    int confDrawOwn = -1;  // own Draw distance level (GfxSettings::GetDrawOwn), -1 = follow the preset
+    int confViewShape = 0; // View shape: GfxSettings::VIEWSHAPE_ROUND / _WIDE, own choice (the row after the features)
+    int confAspect = 0;    // screen fit (src/display_layout.h), applied on OK
+    int confUiSize = 0;
+    bool confHighDpi = false; // stored for the next start (System::SetHighDpiSetting)
+    bool confTvMode = false;  // TV mode (src/display_layout.h), applied on OK
+    bool confScreenSync = true; // SCREEN SYNC (src/screen_sync.h), applied on OK, no restart
+    int confFpsLimit = -1;      // FRAME RATE LIMIT (src/frame_limit.h: -1 the screen, 0 unlimited, n), applied on OK
+    int confBackground = 0;     // IN BACKGROUND (src/background_mode.h), applied on OK
+    int confMonitor = -1;       // MONITOR (src/monitor_choice.h): the display row's choice, from the next start
+    // LOOK + QUALITY (src/gfx_look.h): the page's top row; ADVANCED shows the per-feature rows
+    int confLook = 1;         // GfxLook::LOOK_1998 / LOOK_REFORGED
+    int confQuality = -1;     // GfxLook::P_LOW..P_ULTRA, -1 = AUTO (measured at the next start)
+    bool confGfxAdvanced = false; // the ADVANCED page is open
+    int confVideos = -1;      // cutscenes: GfxSettings::VIDEOS_LOOK / _1998 / _HD
+    int gfxRowX = 0, gfxRowW = 0; // the Graphics rows' column (set when the page is built)
+    bool confShowFps = false; // Options > Show frame rate (desktop), applied with OK (0x80000)
+    bool confTips = false;    // Options > Beginner tips (desktop, this profile), applied with OK (0x100000)
+    int optionsPage = 0; // flat Options: 0 the Options page, 1 Display and compatibility (src/options_layout.h)
+    int tvBtnW = 0, uiBtnW = 0, syncBtnW = 0; // TV MODE's, Interface size's, SCREEN SYNC's button widths (flat page; 0 = no fitting)
+    bool _restartPromptDue = false; // OK applied a change only a restart shows: ask (GameShellUiHandleInput)
+    bool _gfxSaveFailed = false;    // the last OK could not write the graphics settings: no restart offered
     void GfxMenuLoad();
     void GfxMenuRefresh();
+    void OptionsApplyPage();
     void GfxMenuCode(int code);
+    void CommanderRefresh();        // the Enemy commanders value button's caption (Options, flat desktop)
+    void CommanderCode(int code);   // its click (1294) and Display and compatibility > Edit tuning file (1456)
+    void CommanderTurnOffFile();    // "Use the switch instead": confirmed in the box (mode 10)
+    // "TAKES EFFECT AFTER A RESTART" [RESTART NOW] [LATER] (confirm box mode 7)
+    void ShowRestartPrompt();
+    // first-start "CHOOSE YOUR LOOK" [1998] [REFORGED] (confirm box mode 8)
+    void ShowLookChoice();
+    // Start-up resolution (src/display_fit.h): what the loaded profile says, read by VideoParser
+    Common::Point _savedMode;       // the size the loaded profile says (exact line > legacy line > videomode)
+    bool _resFitAsked = false;      // ";#!resfit" / SAVE/<profile>/resfit.txt: asked once, or a size chosen in Options
+    bool _resFitPromptDue = false;  // ask on the title screen (confirm box mode 9)
+    Common::Point _resFitDesk;      // the size offered (USE applies exactly this one)
+    std::string _resFitProfile;     // the profile it was offered for
+    Common::Point _gfxModeLastGood; // the game resolution before the latest untried change (mission fallback)
+    bool _resChosenThisSession = false; // the game resolution was picked (Options / start-up question) since this profile loaded
+    bool _resRowPicked = false;     // a row of the resolution list was chosen since Options opened (DisplayModes::RowChosen)
+    int _resListOpenSel = -1;       // the list's highlight when it was (re)built for opening
+    void FitResolutionAfterLoad(const std::string &profile); // after a profile's video section was read
+    void ResetProfileVideo();       // before a profile's video section is read (nothing inherited)
+    void NoteResFitAnswered(const std::string &profile);     // asked = true + the per-profile side file
+    bool _profileProgress = false;  // the loaded profile's own progress (read while parsing it, nothing left over)
+    // "YOUR PICTURE IS SET TO 640 x 480 ..." [USE WxH] [KEEP 640 x 480] (confirm box mode 9)
+    void ShowResFitPrompt();
 
     int _settingsChangeOptions;
     
@@ -855,26 +932,38 @@ public:
     void sub_46DC1C();
     void sub_46D960();
     void ShowOptionsMenu();
+    void SyncModeList();     // build the resolution list for the current display (Options / dropdown open)
     void GameShellUiOpenNetwork();
     int ypaworld_func158__sub0__sub7();
     void ShowConfirmDialog(int a2, const std::string &txt1, const std::string &txt2, int a5);
     void ShowMenuMsgBox(int code, const std::string &txt1, const std::string &txt2, bool OkOnly);
     void sub_46D2B4();
     void InputConfCopyToBackup();
-    void InputConfigRestoreDefault();
+    // the keys page's keyboard layouts (yw_func2.cpp, src/key_layout.h)
+    void RefreshKeyLayoutButton();
+    void KeysButton();
+    void KeysResetButton();
+    void KeysAskWhich(int mode);
+    void KeysSwitch(int target);
+    void KeysNextConflict();
+    void KeysReset(int layout);
+    void KeysAnswer(int mode, int answer);
     void sub_46C5F0();
     void  UpdateSelected3DDevFromList();
     void sub_46A7F8();
     void ShowAbout();
     
     bool SaveBuildProtoState();
-    void SaveSettings();
+    bool SaveSettings();   // false (and the notice) if the profile or ENV/user.def was not written
     
 
     bool  ShellSoundsLoad();
 
     static int InputIndexFromConfig(uint32_t type, uint32_t index);
     static bool IsHasSGM(const std::string &username, int id);
+    // a save file the game can load: there, and a mission save with its level number (a damaged or tiny
+    // file, e.g. a 4-byte one, is not offered and never loaded; SaveImport::SaveFileLevel)
+    static bool IsLoadableSave(const std::string &path);
     static bool IsHasRestartForLevel(const std::string &username, int id);
     
     bool IsWindowedFlag()
@@ -2007,6 +2096,11 @@ public:
     virtual size_t ypaworld_func168(NC_STACK_ypabact *pbact);
     virtual size_t LoadGame(const std::string &saveFile);
     virtual size_t SaveGame(const std::string &saveFile);
+    // the look switch's snapshot: SaveGame without touching profile files, every write checked,
+    // ends with "; look-snapshot-end <level>" (src/look_switch.h)
+    bool SaveLookSnapshot(const std::string &saveFile);
+    bool _saveLookSnapshot = false;
+    bool _loadLookSnapshot = false; // LoadGame of the look snapshot: a missing file is an error
     virtual bool SaveSettings(UserData *usr, const std::string &fileName, uint32_t sdfMask);
     virtual size_t LoadSettings(const std::string &fileName, const std::string &userName, uint32_t sdfMask, bool updateGameShell, bool playIntro = false);
     virtual bool ReloadInput(size_t id);
@@ -2167,6 +2261,7 @@ public:
     int LoadingParseSaveFile(const std::string &filename);
     void LoadingUnitsRefresh();
     int ParseSettingsFile(const std::string &fname, uint32_t sdfMask);
+    void AddSettingsParsers(ScriptParser::HandlersList &parsers, uint32_t sdfMask);
     void listSaveDir(const std::string &saveDir);
     bool InitMapRegionsNet();
     int yw_ParseWorldIni(const std::string &filename);
@@ -2326,8 +2421,19 @@ public:
         }
     }
     
+    // A port control's hint in the tooltip line (the 1998 tooltips are ids of the .lng; this
+    // one is a text of its own, shown over them like the highest id).
+    static const int32_t kPortTooltipId = 0x7fff;
+    void SetShowingTooltipText(const std::string &text)
+    {
+        _toolTipPortText = text;
+        SetShowingTooltip(kPortTooltipId);
+    }
+
     std::string GetTooltipString() const
     {
+        if ( _toolTipId == kPortTooltipId )
+            return _toolTipPortText;
         return Locale::Text::Tooltip(_toolTipId);
     }
     
@@ -2340,6 +2446,7 @@ public:
     
     bool ypaworld_func64__sub21__sub6(TClickBoxInf *winp);
     int ypaworld_func64__sub21__sub4(TInputState *arg, int a3);
+    void RouteFullNotice();
     int ypaworld_func64__sub21__sub3();
     int UserActBuildCheck();
     int sb_0x4d3d44(TClickBoxInf *winp);
@@ -2348,6 +2455,7 @@ public:
     int yw_MouseFindCreationPoint(TClickBoxInf *winp);
     
     void sb_0x4c87fc(const std::string &a2, GuiBase *lstvw);
+    void OpenRestartBox(); // in-mission RESTART NOW TO FINISH? (KEEP THIS LOOK; yw_game_ui.cpp)
     void NetSendExitMsg(uint8_t normExit);
     void sub_449DE8(const std::string &a2);
     
@@ -2511,7 +2619,10 @@ public:
     
     NC_STACK_base *_skyObject  = NULL;
     
-    int32_t _renderSectors = 0; // Render distance in sectors 
+    int32_t _renderSectors = 0; // Sector window for the SIMULATION (collision/avoidance eligibility, build
+                                // effects): always the 0.8.5 value for the same settings (SetFarView)
+    int32_t _drawSectors = 5;   // Sector window that is DRAWN (render window, fillers, cull, super items)
+    int32_t _simVizLimit = 1400; // 0.8.5's vis limit for the same settings (3D mouse picking range)
     
     NC_STACK_base *_beeBox = NULL;
     NC_STACK_skeleton *_colsubSkeleton  = NULL;
@@ -2547,6 +2658,14 @@ public:
     uint32_t _menuHoldTimeStamp = 0;
     
     int32_t _timeStamp = 0;
+    // Replaying a won mission (save_safety.h, ypaworld_func183):
+    bool _wonStateLoaded = false;        // this mission started from its won end state (.fin)
+    bool _offerReplayChoice = false;     // ask "replay from the start / stay" + the menu row
+    bool _askReplayNow = false;          // open the question on the next mission frame
+    bool _replayFreshRequested = false;  // STATE_RESTART builds the level fresh instead of .rst
+    bool _forceFreshStart = false;       // the next ypaworld_func183 ignores the won state
+    bool _practiceReplay = false;        // a won mission replayed from the start: campaign progress unchanged
+    void ClearWonReplay() { _wonStateLoaded = _offerReplayChoice = _askReplayNow = _replayFreshRequested = _practiceReplay = false; }
     int32_t _frameTime = 0;
     uint32_t _framesElapsed = 0;
     
@@ -2572,6 +2691,7 @@ public:
     bool _mouseGrabbed = false; // Grab mouse for unit steer-turn
     
     int32_t _toolTipId = 0;
+    std::string _toolTipPortText;
     int32_t _toolTipHotKeyId = -1; // Used to display hotkey name
     
     std::array<SDL_Color, World::COLOR_MAX_NUMBER> _iniColors;
@@ -2617,6 +2737,7 @@ public:
     
     bool _makingWaypointsMode = false;
     int32_t _waypointCount = 0;
+    uint32_t _waypointCmdrId = 0;   // the squad the current Shift hold's clicks were for
     vec3d _firstWaypointPosition;
 
     std::array<NC_STACK_bitmap *, 11> _mousePointers = Common::ArrayInit<NC_STACK_bitmap *, 11>(NULL);

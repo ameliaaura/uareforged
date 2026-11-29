@@ -11,6 +11,8 @@ namespace Parsers
 
 class SaveBact
 {
+public:
+    static void ResetLoadState();
 protected:
     bool SaveBactParser(ScriptParser::Parser &parser, NC_STACK_ypabact *b, const std::string &p1, const std::string &p2);
 

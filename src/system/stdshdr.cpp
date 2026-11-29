@@ -50,6 +50,67 @@ void main()\
 }";
 
 
+// The 2D layer's area filter (see gfx.h _uiDownProg): every source texel under the
+// screen pixel's footprint (uiFoot = footprint in texels per axis, >= 1), weighted by
+// its exact overlap, averaged with premultiplied alpha so transparent texels do not
+// darken edges. At footprint 1 on an axis this is the bilinear weighting. Same interface
+// as the standard program; used only for the screen quad when the sharp layer is shown
+// smaller than its pixels. uiLod > 0 (tiny windows) reads that mip level of the layer (2x2 box
+// reductions) so the footprint stays within 16 texels and no texel is skipped. Slivers under 1/1000 texel at the footprint edges are skipped, so a
+// whole-number scale (the 3x layer at the game's own resolution) reads exactly 3x3 texels.
+const std::string GFXEngine:: _uiDownPShaderText =
+"\
+#version 410 core\n\
+layout(std140) uniform Parameters\
+{\
+    mat4 MProj;\
+    mat4 MView;\
+    vec3 Fog;\
+    vec3 AlphaFog;\
+    bool Textured;\
+    bool Flat;\
+    bool ATest;\
+};\
+uniform sampler2D texSample;\
+uniform vec2 uiFoot;\
+uniform int uiLod;\
+in vec4 smoothColor;\
+flat in vec4 flatColor;\
+in vec2 texCoords;\
+out vec4 fragColor;\
+void main()\
+{\
+    vec4 clr;\
+    if (Flat) clr = flatColor; else clr = smoothColor;\
+    ivec2 ts = textureSize(texSample, uiLod);\
+    vec2 c = texCoords * vec2(ts);\
+    vec2 a = c - 0.5 * uiFoot;\
+    vec2 b = c + 0.5 * uiFoot;\
+    ivec2 i0 = max(ivec2(floor(a + 0.001)), ivec2(0));\
+    ivec2 i1 = min(ivec2(ceil(b - 0.001)) - 1, ts - 1);\
+    vec3 rgb = vec3(0.0);\
+    float al = 0.0, ws = 0.0;\
+    for (int y = i0.y; y <= i1.y; y++)\
+    {\
+        float wy = min(b.y, float(y + 1)) - max(a.y, float(y));\
+        if (wy <= 0.0) continue;\
+        for (int x = i0.x; x <= i1.x; x++)\
+        {\
+            float w = (min(b.x, float(x + 1)) - max(a.x, float(x))) * wy;\
+            if (w <= 0.0) continue;\
+            vec4 t = texelFetch(texSample, ivec2(x, y), uiLod);\
+            rgb += t.rgb * (t.a * w);\
+            al += t.a * w;\
+            ws += w;\
+        }\
+    }\
+    vec4 tex = ws > 0.0 ? vec4(al > 0.0 ? rgb / al : vec3(0.0), al / ws) : vec4(0.0);\
+    clr = tex * clr;\
+    if (ATest && clr.w <= 0.0)\
+        discard;\
+    fragColor = clr;\
+}";
+
 const std::string GFXEngine:: _stdVShaderText =
 "\
 #version 410 core\n\

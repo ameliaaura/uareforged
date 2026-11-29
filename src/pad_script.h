@@ -13,8 +13,13 @@
 //                         rightstick, leftshoulder, rightshoulder, dpup, dpdown, dpleft,
 //                         dpright, misc1, paddle1..4, touchpad, lefttrigger, righttrigger)
 //     key <esc|return|up|down> (one keyboard hit: the page's Esc / Enter / arrows)
+//     leftx|lefty|rightx|righty <value>   a stick axis to -32768..32767 (stays until changed; test builds only)
+//     unplug / replug     detach the virtual pad / attach it again, sticks centred (test builds only)
 //   UA_PAD_TYPE=ps5|xbox|generic  the controller type it reports (button names on the page)
-// Every step is logged ("pad script: ...") and the game side logs what it saw.
+//   UA_PAD_NAME=<text>            the name it reports (test builds only; default "UA virtual pad (UA_PAD_SCRIPT)")
+// Every step is logged ("pad script: ...") and the game side logs what it saw (buttons); for the
+// sliders the vehicle gets, add UA_JOY_SCRIPT (src/joy_script.h; with no device it only logs, and
+// UA_JOY_TAKE works).
 namespace PadScript
 {
 void Init();             // after SDL's game controller init, before the device pick

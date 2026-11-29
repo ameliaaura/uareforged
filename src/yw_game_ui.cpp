@@ -1,13 +1,20 @@
+#include <new>
+#include <functional>
+#include "route_queue.h"
 #ifdef UA_VR_ENABLED
 #include "gfxsettings.h"
 #include "vr/vr.h"
 #include "vr/vr_radio.h"
 #endif
+#include "display_fit.h"
+#include "locale/format_sig.h"
+#include "fps_meter.h"
 #include <inttypes.h>
 #include <algorithm>
 #include <string.h>
 #include <math.h>
 #include <iterator>
+#include <map>
 #include "env.h"
 #include "includes.h"
 #include "yw_internal.h"
@@ -22,7 +29,17 @@
 #include "world/analyzer.h"
 #include "input_aim.h"
 #include "pad_page.h"
+#include "winp.h"
+#include "pad_remap.h"
+#include "look_switch.h"
+#include "newcomer.h"
+#include "pause_menu.h"
+#include "live_settings.h"
+#include "gfxsettings.h"
+#include "system/inivals.h"
+#include "report_box.h"
 #include "pad_script.h"
+#include "text_wrap.h"
 
 
 extern uint32_t bact_id;
@@ -308,8 +325,12 @@ static void VRPauseSettingClick(NC_STACK_ypaworld *yw, int id)
     fprintf(stderr, "UAVR pause: %s\n", VRSettingsRowLabel(row).c_str());
 }
 
-// a header row on the Settings page - the same three-line geometry as a button
-// row (sub_4DA8DC), the text centred on the window background without a button bar.
+#endif
+
+void sub_451714(TileMap *, CmdStream *cur, const std::string &txt, int a2, uint8_t a4);
+
+// a header row on the VR Settings page, a hint row on the desktop controller page - the same three-line
+// geometry as a button row (sub_4DA8DC), the text centred on the window background without a button bar.
 static void VRPauseHeaderLine(NC_STACK_ypaworld *yw, CmdStream *cur, const std::string &txt)
 {
     for (int part = 0; part < 3; part++)
@@ -336,10 +357,14 @@ static void VRPauseHeaderLine(NC_STACK_ypaworld *yw, CmdStream *cur, const std::
         FontUA::next_line(cur);
     }
 }
-#endif
 
 // Desktop in-mission menu (VR off; the VR pause panel above replaces it in a headset).
 //   main:       the 1998 rows (ids 8..12: exit, save, load, restart, continue) + 13 CONTROLLER SETTINGS
+//               + 14 LOOK: 1998 / REFORGED [F10], 15 COMPARE SCREENSHOT [SHIFT+F10], 16 LOOK HINT: ON/OFF,
+//               17 KEEP THIS LOOK (the look switched to becomes the player's LOOK; offers RESTART NOW when the
+//               interface must follow) (src/look_switch.h; 14 and 15 close the menu and act at once, off where
+//               the look can't switch; 17 off unless the look on screen is not the player's own)
+//               + 19 SETTINGS (desktop flat builds: the live settings page below, src/live_settings.h)
 //   controller: the Input page's controller settings (ids 8..15, with CONTROLLER BUTTONS =
 //               the button page, src/pad_page.h), applied live; when the
 //               menu closes they are written into the profile's controller lines only
@@ -347,12 +372,43 @@ static void VRPauseHeaderLine(NC_STACK_ypaworld *yw, CmdStream *cur, const std::
 // In single player the open menu holds the mission (yw_MenuHoldsMission).
 void ypaworld_func64__sub7__sub2__sub8(NC_STACK_ypaworld *yw); // open the exit menu
 void ypaworld_func64__sub7__sub2__sub9(NC_STACK_ypaworld *yw); // close it
-static int s_dskPage = 0;       // 0 main, 1 controller settings
+static int s_dskPage = 0;       // 0 main, 1 controller settings, 2 won mission: replay / stay, 3 settings (live_settings.h)
 static int s_dskRows = 0;       // rows the window is laid out for (0 = not yet)
+static std::vector<int> s_dskOrder; // the laid-out rows' ids, top to bottom (src/pause_menu.h)
+static int s_dskOrderPage = -1;     // the page s_dskOrder belongs to
+static uint32_t s_dskOff = 0;       // main page: rows that are off (bit id - 8), left out
 static bool s_dskDirty = false; // a setting changed: patch the profile on close
-enum DskRow { DSK_LAYOUT, DSK_INVTANK, DSK_INVAIR, DSK_JOY, DSK_FF, DSK_HUM, DSK_BUTTONS, DSK_BACK, DSK_COUNT };
-static const int kDskMainRows = 6;
-static const int kDskMaxRows = DSK_COUNT;
+// CONTROLLER: 1998 / MODERN / CUSTOM, the aircraft nose and the tank right stick are the controller
+// choices of src/pad_remap.h (also on the CONTROLLER BUTTONS page); the hint rows under BACK are text
+// only (the Tank stick layout row, and the aircraft nose while it is on the right stick), as many as
+// the wrapped hints need.
+enum DskRow { DSK_PRESET, DSK_LAYOUT, DSK_NOSE, DSK_SIDE, DSK_INVTANK, DSK_INVAIR, DSK_JOY, DSK_FF, DSK_HUM, DSK_INVPADX,
+              DSK_INVMOUSEY, DSK_INVMOUSEX, DSK_BUTTONS, DSK_BACK, DSK_HINT, DSK_COUNT = DSK_HINT + 4 };
+#ifdef __ANDROID__
+static const int kDskMainRows = 6; // flat Android: no look switch rows (desktop feature)
+#else
+static const int kDskMainRows = 11 + UA_LIVE_SETTINGS; // + 18 Send Feedback (src/report_box.h), 19 Settings
+#endif
+// + REPLAY FROM START (id 8 + kDskMainRows) in a mission started from its won state
+static const int kDskMaxRows = DSK_COUNT > kDskMainRows + 1 ? (int)DSK_COUNT : kDskMainRows + 1;
+static const int kDskReplayId = 8 + kDskMainRows;
+// page 2, the question after landing in a won mission (save_safety.h): a title row, a note and
+// the two choices; keyboard (Up/Down, Enter; Esc = stay), controller (D-pad/stick, A;
+// B/Start = stay) and mouse
+enum WonRow { WON_TITLE, WON_NOTE, WON_REPLAY, WON_STAY, WON_COUNT };
+static int s_wonFocus = WON_STAY;
+static bool s_wonChosen = false;   // a choice was made on page 2 (closing without one = stay)
+// keys / controller / dev aid choices wait here until the point of the frame where the
+// 1998 confirm box applies its result (the level state set earlier would be reset)
+static int s_wonPending = -1;      // WonRow, or WON_COUNT = the confirmed menu row
+static const char *s_wonHow = "";
+static const int kConfirmReplay = 30; // confirm-box action of the REPLAY FROM START row
+static const int kConfirmRestart = 31; // confirm-box action of KEEP THIS LOOK's RESTART NOW TO FINISH?
+
+static int DskMainRows(NC_STACK_ypaworld *yw)
+{
+    return kDskMainRows + ((yw->_offerReplayChoice && !yw->_isNetGame) ? 1 : 0);
+}
 
 static bool DesktopMenu()
 {
@@ -363,11 +419,74 @@ static bool DesktopMenu()
 #endif
 }
 
+// The controller page's hint rows: the Tank stick layout hint, and the aircraft nose one while the nose
+// is on the right stick, wrapped to the rows' width (at most DSK_COUNT - DSK_HINT rows in all).
+static std::vector<std::string> DskHintLines(NC_STACK_ypaworld *yw)
+{
+    static std::string key;
+    static std::vector<std::string> lines;
+    std::vector<std::string> texts;
+    texts.push_back(Locale::Text::Advanced(Locale::ADV_PAD_TANKHINT));
+    if ( PadRemap::ActiveSticks().nose == PadRemap::NOSE_RIGHT )
+        texts.push_back(Locale::Text::Advanced(Locale::ADV_PAD_NOSEHINT));
+    const int room = dword_5C8B88 - 2 * yw->_fontBorderW;
+    std::string k = std::to_string(room);
+    for (const std::string &t : texts)
+        k += "|" + t;
+    if ( k == key )
+        return lines;
+    key = k;
+    lines.clear();
+    TileMap *font = yw->_guiTiles[0];
+    auto measure = [font](const std::string &t) {
+        const int w = GFX::Engine.TextWidth(t);
+        return (w >= 0 || !font) ? w : font->GetWidth(t);
+    };
+    const int maxRows = DSK_COUNT - DSK_HINT;
+    for (size_t i = 0; i < texts.size(); i++)
+    {
+        const int left = maxRows - (int)lines.size() - (int)(texts.size() - 1 - i); // keep a row for each later hint
+        if ( left <= 0 )
+            break;
+        for (const std::string &l : TextWrap::WrapLines(texts[i], measure, room, left))
+            if ( (int)lines.size() < maxRows )
+                lines.push_back(l);
+    }
+    return lines;
+}
+
+// The rows of the current page, top to bottom: the controller and won-mission pages as they
+// were; the main page ("Paused") in PauseMenu's order, rows that are off left out (Quest: 1998 order).
+static std::vector<int> DskPageIds(NC_STACK_ypaworld *yw)
+{
+    std::vector<int> ids;
+    if ( s_dskPage == 1 || s_dskPage == 2 || s_dskPage == LiveSettings::PAGE_LIVE )
+    {
+        const int rows = s_dskPage == 1 ? (int)DSK_HINT + (int)DskHintLines(yw).size()
+                       : s_dskPage == 2 ? (int)WON_COUNT : (int)LiveSettings::BuildRows().size();
+        for (int r = 0; r < rows; r++)
+            ids.push_back(8 + r);
+        return ids;
+    }
+#ifdef __ANDROID__
+    const bool classic = true;
+#else
+    const bool classic = false;
+#endif
+    return PauseMenu::Order(s_dskOff, kDskMainRows, DskMainRows(yw) > kDskMainRows, kDskReplayId, classic);
+}
+
+static bool DskShown(int id)
+{
+    return std::find(s_dskOrder.begin(), s_dskOrder.end(), id) != s_dskOrder.end();
+}
+
 static void DskLayout(NC_STACK_ypaworld *yw)
 {
-    const int rows = s_dskPage ? (int)DSK_COUNT : kDskMainRows;
-    if ( rows == s_dskRows )
+    const std::vector<int> ids = DskPageIds(yw);
+    if ( s_dskRows && s_dskOrderPage == s_dskPage && ids == s_dskOrder )
         return;
+    const int rows = (int)ids.size();
     exit_menu.numEntries = exit_menu.shownEntries = rows;
     exit_menu.minShownEntries = exit_menu.maxShownEntries = rows;
     if ( exit_menu.buttons.size() < (size_t)(8 + kDskMaxRows) )
@@ -376,9 +495,12 @@ static void DskLayout(NC_STACK_ypaworld *yw)
         exit_menu.buttons[i] = ButtonBox();
     const int v5 = yw->_fontH + exit_menu.upperVborder + dword_5C8B84;
     for (int r = 0; r < rows; r++)
-        exit_menu.buttons[8 + r] = ButtonBox(dword_5C8B80, r * dword_5C8B7C + v5, dword_5C8B88, yw->_fontH);
+        if ( s_dskPage != 1 || ids[r] < 8 + DSK_HINT ) // the controller page's hint rows are text only
+            exit_menu.buttons[ids[r]] = ButtonBox(dword_5C8B80, r * dword_5C8B7C + v5, dword_5C8B88, yw->_fontH);
     exit_menu.SetRect(yw, -2, -2);
     s_dskRows = rows;
+    s_dskOrder = ids;
+    s_dskOrderPage = s_dskPage;
 }
 
 static void DskSetPage(NC_STACK_ypaworld *yw, int page)
@@ -387,12 +509,20 @@ static void DskSetPage(NC_STACK_ypaworld *yw, int page)
         return;
     s_dskPage = page;
     DskLayout(yw);
+    if ( page == LiveSettings::PAGE_LIVE )
+        NC_STACK_winp::TakePadPresses();   // only presses made on the page count (B = Back)
 }
 
 // menu closed (Continue, Esc, close box, Exit/Save/Load/Restart): main page next time,
 // changed settings into the profile
 static void DskClosed(NC_STACK_ypaworld *yw)
 {
+    if ( s_dskPage == 2 && !s_wonChosen )
+    {
+        printf("UA: won mission: stay on the finished map (menu closed)\n");
+        fflush(stdout);
+    }
+    s_wonChosen = false;
     PadPage::Close(yw); // saves its own changes
     DskSetPage(yw, 0);
     if ( s_dskDirty && yw->_GameShell && !yw->_GameShell->UserName.empty() )
@@ -408,9 +538,151 @@ static std::string DskOnOff(const std::string &caption, bool on)
     return caption + (on ? ": ON" : ": OFF");
 }
 
+// The newer rows: state word and "caption: state" order from the locale (ADV_STATE_FMT,
+// first %s = caption, second = state), filled by plain substitution (no printf of text).
+static std::string DskState(const std::string &caption, bool on)
+{
+    std::string f = Locale::Text::Advanced(Locale::ADV_STATE_FMT);
+    const std::string st = Locale::Text::Advanced(on ? Locale::ADV_STATE_ON : Locale::ADV_STATE_OFF);
+    size_t a = f.find("%s");
+    if ( a == std::string::npos )
+        return caption + ": " + st;
+    f.replace(a, 2, caption);
+    size_t b = f.find("%s", a + caption.size());
+    if ( b == std::string::npos )
+        return f + " " + st;
+    f.replace(b, 2, st);
+    return f;
+}
+
+// The Settings page (src/live_settings.h): row id 8 + its place in LiveSettings::BuildRows().
+static int DskLiveRow(int id)
+{
+    const std::vector<int> rows = LiveSettings::BuildRows();
+    const int i = id - 8;
+    return (i >= 0 && i < (int)rows.size()) ? rows[i] : -1;
+}
+
+static std::string DskLiveLabel(int id)
+{
+    using namespace LiveSettings;
+    switch ( DskLiveRow(id) )
+    {
+#if UA_BACKGROUND_ROW
+    case ROW_BACKGROUND:
+    {
+        static const Locale::ADV vals[] = {Locale::ADV_BACKGROUND_KEEP, Locale::ADV_BACKGROUND_MUTE, Locale::ADV_BACKGROUND_PAUSE};
+        return Caption(Locale::Text::Advanced(Locale::ADV_BACKGROUND),
+                       Locale::Text::Advanced(vals[BackgroundMode::Normalize(System::BackgroundSetting())]));
+    }
+#endif
+#if UA_SYNC_ROW
+    case ROW_SYNC:   // what is in effect (a request the driver refused shows what stayed); during the benchmark the choice
+        return Caption(Locale::Text::Advanced(Locale::ADV_SCREEN_SYNC),
+                       Locale::Text::Advanced(ScreenSync::RowOn(GfxSettings::BenchRunning() ? System::VsyncSetting() : GFX::Engine.SyncInEffect())
+                                              ? Locale::ADV_STATE_ON : Locale::ADV_STATE_OFF));
+#endif
+#if UA_FPSLIMIT_ROW
+    case ROW_FPSLIMIT:   // a hand-set gfx.maxfps the row does not list shows as its number
+        return Caption(Locale::Text::Advanced(Locale::ADV_FPSLIMIT),
+                       FpsState(System::FrameLimitSetting(), Locale::Text::Advanced(Locale::ADV_FPSLIMIT_SCREEN),
+                                Locale::Text::Advanced(Locale::ADV_FPSLIMIT_UNLIMITED)));
+#endif
+    case ROW_BACK:
+        return Locale::Text::Advanced(Locale::ADV_BACK);
+    default:
+        return " ";
+    }
+}
+
+#if UA_SYNC_ROW
+bool yw_ApplyScreenSync(int req, const char *who); // yw_func2.cpp, as Options OK applies it
+#endif
+
+static void DskSetPage(NC_STACK_ypaworld *yw, int page);
+
+// a click on a Settings page row (button up): the next value, applied and stored at once as Options OK does
+static void DskLiveClick(NC_STACK_ypaworld *yw, int id)
+{
+    using namespace LiveSettings;
+    static const char *kWho = "in-mission menu";
+    switch ( DskLiveRow(id) )
+    {
+#if UA_BACKGROUND_ROW
+    case ROW_BACKGROUND:
+        System::SetBackgroundSetting(BackgroundMode::Next(System::BackgroundSetting()), kWho);
+        break;
+#endif
+#if UA_SYNC_ROW
+    case ROW_SYNC:
+    {
+        // the graphics benchmark runs unsynced and uncapped: the choice is stored and shown, and the benchmark's end
+        // applies it (GFXEngine::BenchUncap(false) -> ApplyFramePacing)
+        const bool bench = GfxSettings::BenchRunning();
+        const int req = SyncClickRequest(bench ? System::VsyncSetting() : GFX::Engine.SyncInEffect(), System::VsyncSetting());
+        if ( req >= 0 && bench )
+        {
+            System::SetVsyncSetting(req, kWho);
+            printf("in-mission menu: screen sync stored; it applies when the graphics benchmark ends\n");
+        }
+        else if ( req >= 0 )
+            yw_ApplyScreenSync(req, kWho);
+        break;
+    }
+#endif
+#if UA_FPSLIMIT_ROW
+    case ROW_FPSLIMIT:
+        System::SetFrameLimitSetting(FrameLimit::Next(System::FrameLimitSetting(), System::IniConf::GfxMaxFps.Get<int>()), kWho);
+        if ( GfxSettings::BenchRunning() )   // uncapped while it runs; its end applies the stored choice
+            printf("in-mission menu: frame rate limit stored; it applies when the graphics benchmark ends\n");
+        else
+            GFX::Engine.ApplyFrameCap();
+        break;
+#endif
+    case ROW_BACK:
+        DskSetPage(yw, LiveSettings::PAGE_MAIN);
+        return;
+    default:
+        return;
+    }
+    printf("in-mission menu: setting now %s\n", DskLiveLabel(id).c_str());
+    fflush(stdout);
+}
+
+// Back from the Settings page to the main page (the menu stays open); false when the Settings page is not up.
+// how: for the log.
+static bool DskEscBack(NC_STACK_ypaworld *yw, const char *how = "the menu key")
+{
+    if ( !DesktopMenu() || exit_menu.IsClosed() || !LiveSettings::EscGoesBack(s_dskPage) )
+        return false;
+    DskSetPage(yw, LiveSettings::PAGE_MAIN);
+    printf("in-mission menu: Settings page: %s goes back to the menu\n", how);
+    fflush(stdout);
+    return true;
+}
+
+// The Settings page reads its own Back keys, whatever Quit is bound to: Esc (the TV pointer's B arrives as Esc too)
+// and the controller's B. The key is used up here, so the Quit binding does not close the menu in the same frame.
+static void DskLiveKeys(NC_STACK_ypaworld *yw, TInputState *inpt)
+{
+    if ( !DesktopMenu() || exit_menu.IsClosed() || s_dskPage != LiveSettings::PAGE_LIVE )
+        return;
+    const uint32_t presses = NC_STACK_winp::TakePadPresses();
+    const bool esc = inpt->KbdLastHit == Input::KC_ESCAPE;
+    const bool padB = (presses & (1u << PadRemap::BTN_B)) != 0;
+    if ( !esc && !padB )
+        return;
+    DskEscBack(yw, esc ? "Esc" : "the controller's B");
+    inpt->KbdLastHit = Input::KC_NONE;
+    inpt->KbdLastDown = Input::KC_NONE;
+    inpt->HotKeyID = -1;
+}
+
 static std::string DskLabel(NC_STACK_ypaworld *yw, int id)
 {
     const uint32_t p = yw->_preferences;
+    if ( !s_dskPage && id == kDskReplayId && DskMainRows(yw) > kDskMainRows )
+        return Locale::Text::Advanced(Locale::ADV_REPLAYSTART);
     if ( !s_dskPage )
     {
         switch ( id )
@@ -421,17 +693,48 @@ static std::string DskLabel(NC_STACK_ypaworld *yw, int id)
         case 11: return Locale::Text::Common(Locale::CMN_RESTART);
         case 12: return Locale::Text::Common(Locale::CMN_CONTINUE);
         case 13: return Locale::Text::Advanced(Locale::ADV_CTRLSETTINGS);
+        case 14: return LookSwitch::MenuLookLabel(yw);
+        case 15: return LookSwitch::MenuCompareLabel(yw);
+        case 16: return LookSwitch::MenuHintLabel();
+        case 17: return Locale::Text::Advanced(Locale::ADV_LOOK_KEEP);
+        case 18: return ReportBox::MenuLabel(yw);
+        case 19: return Locale::Text::Advanced(Locale::ADV_MENU_SETTINGS);
         default: return " ";
         }
     }
+    if ( s_dskPage == LiveSettings::PAGE_LIVE )
+        return DskLiveLabel(id);
+    if ( s_dskPage == 2 )
+    {
+        switch ( id - 8 )
+        {
+        case WON_TITLE:  return Locale::Text::Advanced(Locale::ADV_WONTITLE);
+        case WON_NOTE:   return Locale::Text::Advanced(Locale::ADV_WONNOTE);
+        case WON_REPLAY: return Locale::Text::Advanced(Locale::ADV_WONREPLAY);
+        case WON_STAY:   return Locale::Text::Advanced(Locale::ADV_WONSTAY);
+        default:         return " ";
+        }
+    }
+    if ( id - 8 >= DSK_HINT )
+    {
+        const std::vector<std::string> h = DskHintLines(yw);
+        const size_t i = (size_t)(id - 8 - DSK_HINT);
+        return i < h.size() ? h[i] : std::string(" ");
+    }
     switch ( id - 8 )
     {
+    case DSK_PRESET:  return PadPage::PresetLabel();
+    case DSK_NOSE:    return PadPage::NoseLabel();
+    case DSK_SIDE:    return PadPage::SideLabel();
     case DSK_LAYOUT:  return Locale::Text::Advanced((p & World::PREF_ALTJOYSTICK) ? Locale::ADV_TANKSTICK_AIM : Locale::ADV_TANKSTICK_DRIVE);
     case DSK_INVTANK: return DskOnOff(Locale::Text::Advanced(Locale::ADV_INVERTAIM_TANK), p & World::PREF_INVERTAIM_TANK);
     case DSK_INVAIR:  return DskOnOff(Locale::Text::Advanced(Locale::ADV_INVERTAIM_AIR), p & World::PREF_INVERTAIM_AIR);
-    case DSK_JOY:     return DskOnOff("Joystick / controller", !(p & World::PREF_JOYDISABLE));
-    case DSK_FF:      return DskOnOff("Force feedback", !(p & World::PREF_FFDISABLE));
+    case DSK_JOY:     return DskOnOff(Locale::Text::Advanced(Locale::ADV_PAD_JOY), !(p & World::PREF_JOYDISABLE));
+    case DSK_FF:      return DskOnOff(Locale::Text::Advanced(Locale::ADV_PAD_FF), !(p & World::PREF_FFDISABLE));
     case DSK_HUM:     return DskOnOff(Locale::Text::Advanced(Locale::ADV_ENGINERUMBLE), p & World::PREF_ENGINERUMBLE);
+    case DSK_INVPADX:   return DskState(Locale::Text::Advanced(Locale::ADV_INVERT_PADX), p & World::PREF_INVERT_PAD_X);
+    case DSK_INVMOUSEY: return DskState(Locale::Text::Advanced(Locale::ADV_INVERT_MOUSEY), p & World::PREF_INVERT_MOUSE_Y);
+    case DSK_INVMOUSEX: return DskState(Locale::Text::Advanced(Locale::ADV_INVERT_MOUSEX), p & World::PREF_INVERT_MOUSE_X);
     case DSK_BUTTONS: return Locale::Text::Advanced(Locale::ADV_PADBUTTONS);
     case DSK_BACK:    return Locale::Text::Advanced(Locale::ADV_BACK);
     default:          return " ";
@@ -444,6 +747,9 @@ static void DskSettingClick(NC_STACK_ypaworld *yw, int id)
     uint32_t &p = yw->_preferences;
     switch ( id - 8 )
     {
+    case DSK_PRESET:  PadPage::NextPreset("in-mission menu"); break;
+    case DSK_NOSE:    PadPage::NextNose("in-mission menu"); break;
+    case DSK_SIDE:    PadPage::NextSide("in-mission menu"); break;
     case DSK_LAYOUT:
         p ^= World::PREF_ALTJOYSTICK;
         if ( yw->_GameShell )
@@ -457,6 +763,9 @@ static void DskSettingClick(NC_STACK_ypaworld *yw, int id)
             yw->_GameShell->joystickEnabled = !(p & World::PREF_JOYDISABLE);
         break;
     case DSK_FF:      p ^= World::PREF_FFDISABLE; break;
+    case DSK_INVPADX:   p ^= World::PREF_INVERT_PAD_X; break;
+    case DSK_INVMOUSEY: p ^= World::PREF_INVERT_MOUSE_Y; break;
+    case DSK_INVMOUSEX: p ^= World::PREF_INVERT_MOUSE_X; break;
     case DSK_HUM:
         p ^= World::PREF_ENGINERUMBLE;
         Input::Engine.SetEngineRumble( (p & World::PREF_ENGINERUMBLE) != 0 );
@@ -474,18 +783,171 @@ static void DskSettingClick(NC_STACK_ypaworld *yw, int id)
     ypa_log_out("in-mission controller setting: %s\n", DskLabel(yw, id).c_str());
 }
 
+// "Replay from the start" (the question page or the confirmed menu row): the mission is
+// rebuilt fresh from the pre-mission state (main.cpp, STATE_RESTART + _replayFreshRequested)
+static void WonReplayFresh(NC_STACK_ypaworld *yw, const char *how)
+{
+    if ( !yw->_offerReplayChoice || yw->_isNetGame )
+        return;
+    yw->_replayFreshRequested = true;
+    yw->_levelInfo.State = TLevelInfo::STATE_RESTART;
+    printf("UA: won mission: replay from the start (%s)\n", how);
+    fflush(stdout);
+}
+
+static void WonOpenQuestion(NC_STACK_ypaworld *yw)
+{
+    if ( exit_menu.IsClosed() )
+        ypaworld_func64__sub7__sub2__sub8(yw);
+    DskSetPage(yw, 2);
+    s_wonFocus = WON_STAY;
+    s_wonChosen = false;
+    s_wonPending = -1;
+    NC_STACK_winp::TakePadPresses();   // only presses made while the question is up count
+    printf("UA: won mission: asking replay from the start / stay on the finished map\n");
+    fflush(stdout);
+}
+
+// a choice on page 2 (row id 8 + WonRow), applied at once
+static void WonChoose(NC_STACK_ypaworld *yw, int row, const char *how)
+{
+    if ( row == WON_REPLAY )
+    {
+        s_wonChosen = true;
+        WonReplayFresh(yw, how);
+        ypaworld_func64__sub7__sub2__sub9(yw);
+    }
+    else if ( row == WON_STAY )
+    {
+        s_wonChosen = true;
+        printf("UA: won mission: stay on the finished map (%s)\n", how);
+        fflush(stdout);
+        ypaworld_func64__sub7__sub2__sub9(yw);
+    }
+}
+
+// page 2 keys and controller (the mouse goes through the menu's own buttons)
+static void WonKeys(NC_STACK_ypaworld *yw, TInputState *inpt)
+{
+    const uint32_t presses = NC_STACK_winp::TakePadPresses();
+    const int key = inpt->KbdLastHit;
+    if ( key == Input::KC_UP || key == Input::KC_DOWN ||
+         (presses & ((1u << PadRemap::BTN_DPUP) | (1u << NC_STACK_winp::PAD_STICK_UP) |
+                     (1u << PadRemap::BTN_DPDOWN) | (1u << NC_STACK_winp::PAD_STICK_DOWN))) )
+        s_wonFocus = (s_wonFocus == WON_REPLAY) ? WON_STAY : WON_REPLAY;
+
+    int choose = -1;
+    if ( key == Input::KC_RETURN || key == Input::KC_NUMENTER || key == Input::KC_SPACE || (presses & (1u << PadRemap::BTN_A)) )
+        choose = s_wonFocus;
+    else if ( presses & ((1u << PadRemap::BTN_B) | (1u << PadRemap::BTN_START)) )
+        choose = WON_STAY;
+    if ( key != Input::KC_NONE && key != Input::KC_ESCAPE )
+    {
+        inpt->KbdLastHit = Input::KC_NONE;
+        inpt->KbdLastDown = Input::KC_NONE;
+    }
+    if ( choose >= 0 )
+    {
+        s_wonPending = choose;
+        s_wonHow = "key / controller";
+    }
+}
+
+// Dev aid (inert unless set): UA_WON_CHOICE=<frames>,<replay|stay|menu> answers the
+// question <frames> mission frames after it opened, as the keys would; "menu" closes it
+// (stay), reopens the main page and uses its REPLAY FROM START row (as confirmed) after
+// another <frames> frames.
+static void WonDevAid(NC_STACK_ypaworld *yw)
+{
+    static int after = -2, frames = 0, stage = 0;
+    static std::string what;
+    if ( after == -2 )
+    {
+        after = -1;
+        if ( const char *v = getenv("UA_WON_CHOICE") )
+        {
+            after = atoi(v);
+            const char *c = strchr(v, ',');
+            what = c ? c + 1 : "stay";
+        }
+    }
+    if ( after < 0 || !yw->_offerReplayChoice || stage >= 3 )
+        return;
+    if ( stage == 0 && s_dskPage == 2 && exit_menu.IsOpen() )
+    {
+        stage = 1;
+        frames = 0;
+    }
+    if ( stage == 0 )
+        return;
+    frames++;
+    if ( stage == 1 && frames == after )
+    {
+        fprintf(stderr, "won mission: dev aid UA_WON_CHOICE answers '%s'\n", what.c_str());
+        s_wonHow = "dev aid";
+        if ( what == "replay" )
+        {
+            s_wonPending = WON_REPLAY;
+            stage = 3;
+        }
+        else
+        {
+            s_wonPending = WON_STAY;
+            stage = (what == "menu") ? 2 : 3;
+            frames = 0;
+        }
+    }
+    else if ( stage == 2 && frames == after )
+    {
+        ypaworld_func64__sub7__sub2__sub8(yw);   // main page: the REPLAY FROM START row shows
+    }
+    else if ( stage == 2 && frames == 2 * after )
+    {
+        s_wonPending = WON_COUNT;
+        s_wonHow = "menu row, dev aid";
+        stage = 3;
+    }
+}
+
 // Dev aid (desktop; synthetic clicks never reach SDL on macOS, so this is the only way
 // to check the menu unattended): UA_MENU_AT=n[,controller][,toggle=R.R...][,close=m]
 // opens the in-mission menu at the n-th mission frame, optionally on the controller
 // page, toggles the listed controller rows (0 layout, 1 invert tanks, 2 invert aircraft,
-// 3 joystick, 4 force feedback, 5 engine vibration) as clicks would, and closes it at
+// 3 joystick, 4 force feedback, 5 engine vibration, 6 invert pad x, 7 invert mouse y,
+// 8 invert mouse x; test builds also p CONTROLLER preset, n aircraft nose, s tank right stick) as clicks would, and closes it at
 // frame m (which patches the profile like a real close). ",buttons" also opens the
-// CONTROLLER BUTTONS page (as its row would). Inert unless set.
+// CONTROLLER BUTTONS page (as its row would); ",feedback" (test builds only) chooses SEND FEEDBACK 60 frames after
+// opening. Test builds only: ",settings" opens the Settings page (as the SETTINGS row would), ",live=bsf" clicks its
+// rows in that order (b IN BACKGROUND, s SCREEN SYNC, f FRAME RATE LIMIT) as clicks would, ",shot" saves a
+// screenshot of the menu 20 and 80 frames after opening (Esc itself comes as a real key: UA_GAME_INPUT kd:Escape).
+// Inert unless set.
 static void DskDevAid(NC_STACK_ypaworld *yw)
 {
+    // UA_RESIZE_AT=<mission frame>:<W>x<H>: resize the (hidden) window during the mission, as
+    // a player dragging it does (screen-fit check). Inert unless set.
+    {
+        static int rzAt = -2, rzW = 0, rzH = 0, rzFrame = 0;
+        if ( rzAt == -2 )
+        {
+            rzAt = -1;
+            if ( const char *r = getenv("UA_RESIZE_AT") )
+                if ( sscanf(r, "%d:%dx%d", &rzAt, &rzW, &rzH) != 3 )
+                    rzAt = -1;
+        }
+        if ( rzAt > 0 && ++rzFrame == rzAt )
+        {
+            if ( SDL_Window *w = SDL_GL_GetCurrentWindow() )
+                SDL_SetWindowSize(w, rzW, rzH);
+            printf("[RESIZE] mission frame %d window -> %dx%d\n", rzFrame, rzW, rzH);
+        }
+    }
     static int openAt = -2, closeAt = -1, frames = 0;
-    static bool page = false, buttons = false;
+    static bool page = false, buttons = false, feedback = false;
     static std::string toggles;
+#if defined(UA_TEST_HOOKS) && UA_LIVE_SETTINGS
+    static bool settings = false, shot = false;
+    static std::string live;
+#endif
     if ( openAt == -2 )
     {
         openAt = -1;
@@ -494,10 +956,17 @@ static void DskDevAid(NC_STACK_ypaworld *yw)
             openAt = atoi(v);
             page = strstr(v, "controller") != NULL;
             buttons = strstr(v, "buttons") != NULL;
+            feedback = strstr(v, "feedback") != NULL; // ",feedback": the SEND FEEDBACK row 60 frames later
             if ( const char *t = strstr(v, "toggle=") )
                 toggles = std::string(t + 7, strcspn(t + 7, ","));
             if ( const char *c = strstr(v, "close=") )
                 closeAt = atoi(c + 6);
+#if defined(UA_TEST_HOOKS) && UA_LIVE_SETTINGS
+            settings = strstr(v, "settings") != NULL;
+            shot = strstr(v, "shot") != NULL;
+            if ( const char *t = strstr(v, "live=") )
+                live = std::string(t + 5, strcspn(t + 5, ","));
+#endif
         }
     }
     if ( openAt < 0 )
@@ -509,17 +978,115 @@ static void DskDevAid(NC_STACK_ypaworld *yw)
             ypaworld_func64__sub7__sub2__sub8(yw);
         if ( page || buttons || !toggles.empty() )
             DskSetPage(yw, 1);
+        static const int kDigitRow[9] = { DSK_LAYOUT, DSK_INVTANK, DSK_INVAIR, DSK_JOY, DSK_FF, DSK_HUM, DSK_INVPADX,
+                                          DSK_INVMOUSEY, DSK_INVMOUSEX };
         for (size_t i = 0; i < toggles.size(); i++)
-            if ( toggles[i] >= '0' && toggles[i] < '0' + DSK_BUTTONS )
-                DskSettingClick(yw, 8 + (toggles[i] - '0'));
+        {
+            const char t = toggles[i];
+            if ( t >= '0' && t <= '8' )
+                DskSettingClick(yw, 8 + kDigitRow[t - '0']);
+#ifdef UA_TEST_HOOKS
+            else if ( t == 'p' || t == 'n' || t == 's' ) // test builds only: the controller choice rows
+                DskSettingClick(yw, 8 + (t == 'p' ? DSK_PRESET : (t == 'n' ? DSK_NOSE : DSK_SIDE)));
+#endif
+        }
         if ( buttons )
             DskSettingClick(yw, 8 + DSK_BUTTONS);
-        fprintf(stderr, "in-mission menu: dev aid UA_MENU_AT opened it at frame %d (page %s)\n", frames, s_dskPage ? "controller" : "main");
+#if defined(UA_TEST_HOOKS) && UA_LIVE_SETTINGS
+        if ( settings || !live.empty() )
+            DskSetPage(yw, LiveSettings::PAGE_LIVE);
+        const std::vector<int> liveRows = LiveSettings::BuildRows();
+        for (char t : live)
+        {
+            const int want = t == 'b' ? LiveSettings::ROW_BACKGROUND : t == 's' ? LiveSettings::ROW_SYNC
+                           : t == 'f' ? LiveSettings::ROW_FPSLIMIT : -1;
+            for (size_t r = 0; r < liveRows.size(); r++)
+                if ( liveRows[r] == want )
+                    DskLiveClick(yw, 8 + (int)r);
+        }
+#endif
+        fprintf(stderr, "in-mission menu: dev aid UA_MENU_AT opened it at frame %d (page %s)\n", frames,
+                s_dskPage == LiveSettings::PAGE_LIVE ? "settings" : s_dskPage ? "controller" : "main");
     }
+#if defined(UA_TEST_HOOKS) && UA_LIVE_SETTINGS
+    if ( shot && (frames == openAt + 20 || frames == openAt + 80) && exit_menu.IsOpen() )
+        GFX::Engine.SaveScreenshot(s_dskPage == LiveSettings::PAGE_LIVE ? "menu-settings" : "menu-main");
+#endif
+#ifdef UA_TEST_HOOKS
+    if ( feedback && frames == openAt + 50 )
+        GFX::Engine.SaveScreenshot("pause-menu"); // the menu with its rows (UA_SHOT_DIR)
+    if ( feedback && frames == openAt + 60 && exit_menu.IsOpen() )
+    {
+        // as a click on the row does (test builds only: no report box without a player in release builds)
+        ypaworld_func64__sub7__sub2__sub9(yw);
+        ReportBox::Open(yw, "menu");
+        fprintf(stderr, "in-mission menu: dev aid UA_MENU_AT chose SEND FEEDBACK at frame %d\n", frames);
+    }
+#else
+    (void)feedback;
+#endif
     if ( frames == closeAt && exit_menu.IsOpen() )
     {
         ypaworld_func64__sub7__sub2__sub9(yw);
         fprintf(stderr, "in-mission menu: dev aid UA_MENU_AT closed it at frame %d\n", frames);
+    }
+}
+
+// Help answered Yes in a mission: the page opens in the browser (yw.cpp, ypaworld_func185, next
+// frame) and the player is away from the game, so the mission waits in the pause menu (single
+// player, desktop) until they come back and choose Continue.
+// a notice under the open in-mission menu (the message log is not drawn while the menu is up):
+// "the browser could not be opened" + the address to type; until the menu closes
+static std::string s_menuNotice1, s_menuNotice2;
+
+void yw_MenuNotice(NC_STACK_ypaworld *yw, const std::string &l1, const std::string &l2)
+{
+    s_menuNotice1 = l1;
+    s_menuNotice2 = l2;
+    if ( DesktopMenu() && !yw->_isNetGame && exit_menu.IsClosed() )
+        ypaworld_func64__sub7__sub2__sub8(yw); // single player: shown under the (paused) menu
+}
+
+static void HelpPauseMission(NC_STACK_ypaworld *yw)
+{
+    if ( yw->_isNetGame || !DesktopMenu() )
+        return;
+    if ( exit_menu.IsClosed() )
+        ypaworld_func64__sub7__sub2__sub8(yw);
+    printf("help: mission paused while the page is open\n");
+}
+
+// Dev aid (inert unless set): UA_HELP_AT=<frame>[,yes] asks the in-mission Help question at that
+// mission frame, as the "?" button does; ",yes" answers Yes 60 frames later (as the OK click would).
+static void HelpDevAid(NC_STACK_ypaworld *yw)
+{
+    static int at = -2, frames = 0;
+    static bool yes = false;
+    if ( at == -2 )
+    {
+        at = -1;
+        if ( const char *v = getenv("UA_HELP_AT") )
+        {
+            at = atoi(v);
+            yes = strstr(v, "yes") != NULL;
+        }
+    }
+    if ( at <= 0 )
+        return;
+    frames++;
+    if ( frames == at )
+    {
+        yw->sub_449DE8(Locale::Text::Help(Locale::HELP_GAMEPLAY));
+        fprintf(stderr, "help: dev aid UA_HELP_AT asked at frame %d\n", frames);
+    }
+    else if ( yes && frames == at + 60 && dword_5C8B78 == 13 && lstvw2.IsOpen() )
+    {
+        yw->GuiWinClose( &lstvw2 );
+        dword_5BAF9C = 0;
+        yw->_helpURL = yw->_helpSavedURL;
+        yw->_helpSavedURL.clear();
+        HelpPauseMission(yw);
+        fprintf(stderr, "help: dev aid UA_HELP_AT answered yes at frame %d\n", frames);
     }
 }
 
@@ -528,6 +1095,10 @@ bool yw_MenuHoldsMission(NC_STACK_ypaworld *yw)
     if ( !yw || yw->_isNetGame || !DesktopMenu() )
         return false;
     if ( exit_menu.IsOpen() )
+        return true;
+    if ( LookSwitch::HoldsMission() ) // a compare screenshot: both looks show the same moment
+        return true;
+    if ( ReportBox::HoldsMission() )  // the Send Feedback box is open (single player)
         return true;
     // its "really exit / save / load / restart?" box
     return dword_5BAF9C == 3 && lstvw2.IsOpen() && dword_5BAFAC == &exit_menu;
@@ -567,6 +1138,108 @@ float flt_516530;
 
 tehMap robo_map;
 
+// The open (not iconified) Map, Squadron and Messages windows, logical pixels: the in-mission message lines
+// and the F10 hint keep clear of them.
+int yw_OpenHudWindows(DisplayLayout::Box *out, int max)
+{
+    GuiBase *cand[3] = {&robo_map, &squadron_manager, &info_log};
+    int n = 0;
+    for (GuiBase *g : cand)
+        if ( n < max && g->IsOpen() && !(g->flags & GuiBase::FLAG_ICONIFED) )
+            out[n++] = DisplayLayout::Box(g->x, g->y, g->w, g->h);
+    return n;
+}
+
+// Options > "Show frame rate" (desktop; the VR build has its own FPS COUNTER): read once from display.txt in the
+// settings folder (0.8.5 never reads or rewrites that file), set by Options OK.
+static int s_showFps = -1;   // -1 = not read yet
+static DisplayLayout::Box s_msgLinesBox;   // the in-mission message lines' place, as last drawn (w 0 = none); the cards
+                                           // count it only when drawn this frame (s_msgLinesFrame)
+static DisplayLayout::Box s_fpsBox;        // the frame rate's place this frame (w 0 = none): the cards, drawn after it, keep clear
+// the cards' other obstacles (yw_CardAvoidBoxes), each with the mission 2D frame it was last worked out in: one that was
+// not there this frame or the last one does not count (the cards are drawn before some of them each frame)
+static uint32_t s_cardFrame = 0;           // counts the mission's 2D frames
+static uint32_t s_msgLinesFrame = 0;
+static DisplayLayout::Box s_captionBox;    // the destruction caption (blinking: its place counts while it is due)
+static uint32_t s_captionFrame = 0;
+static DisplayLayout::Box s_tooltipBox;    // the tooltip line(s) above the bottom bar
+static uint32_t s_tooltipFrame = 0;
+
+bool yw_ShowFps()
+{
+    if ( s_showFps < 0 )
+        s_showFps = atoi(System::DisplayValue("showfps").c_str()) ? 1 : 0;
+    return s_showFps == 1;
+}
+
+void yw_SetShowFps(bool on)
+{
+    s_showFps = on ? 1 : 0;
+    if ( System::SetDisplayValue("showfps", on ? "1" : "0") )
+        printf("options: show frame rate %s\n", on ? "on" : "off");
+    else
+        printf("options: show frame rate %s (not saved: the settings folder cannot be written)\n", on ? "on" : "off");
+}
+
+// The frame rate in the top-right corner of a mission, under the top (energy) bar; moved clear of an open Map,
+// Squadron or Messages window the way the message lines and the F10 tip are (DisplayFit::PlaceBox). Not while a
+// look-switch compare screenshot is taken, not in VR, not on the Quest / phone.
+static void yw_DrawFps(NC_STACK_ypaworld *yw)
+{
+#ifdef __ANDROID__
+    (void)yw;
+#else
+    static FpsMeter::Meter meter;
+    bool on = yw_ShowFps() && !GFX::Engine.VRMode();
+#ifdef UA_VR_ENABLED
+    on = on && !VR::Active();
+#endif
+    s_fpsBox = DisplayLayout::Box();
+    if ( !on )
+    {
+        meter.start = 0;
+        meter.shown = -1;
+        return;
+    }
+    meter.Frame(SDL_GetTicks());
+    if ( meter.shown < 0 || LookSwitch::HoldsMission() )
+        return;
+    TileMap *font = yw->_guiTiles[15];
+    // the width as drawn: the interface pack's own font when it draws the text, else the 1998 bitmap font
+    auto width = [font](const std::string &t) {
+        const int tw = GFX::Engine.TextWidth(t);
+        return tw >= 0 ? tw : font->GetWidth(t);
+    };
+    const int gap = yw->_fontH / 2;
+    const int w = width("9999 fps") + 4, h = yw->_fontH;
+    DisplayLayout::Box spot(yw->_screenSize.x - w - gap, yw->_upScreenBorder + gap, w, h);
+    DisplayLayout::Box wins[4];
+    int n = yw_OpenHudWindows(wins, 3);
+    if ( s_msgLinesBox.w > 0 )
+        wins[n++] = s_msgLinesBox;   // the message lines are kept clear of too
+    if ( n > 0 )
+    {
+        const DisplayLayout::Box area(0, yw->_upScreenBorder, yw->_screenSize.x,
+                                      yw->_screenSize.y - yw->_downScreenBorder - yw->_upScreenBorder);
+        DisplayLayout::Box free;
+        if ( !DisplayFit::PlaceBox(spot, area, wins, n, gap, &free) )
+            return;   // no clear spot this frame
+        spot = free;
+    }
+    s_fpsBox = spot;
+    const std::string txt = FpsMeter::Label(meter.shown);
+    CmdStream fb;
+    fb.reserve(128);
+    FontUA::select_tileset(&fb, 15);
+    FontUA::set_xpos(&fb, spot.x + spot.w - width(txt) - 2);   // right-aligned in its box
+    FontUA::set_ypos(&fb, spot.y);
+    FontUA::set_txtColor(&fb, yw->_iniColors[63].r, yw->_iniColors[63].g, yw->_iniColors[63].b);
+    FontUA::FormateClippedText(font, &fb, txt, w, 32);
+    FontUA::set_end(&fb);
+    GFX::Engine.ProcessDrawSeq(fb);
+#endif
+}
+
 typedef int (*mapFunc)(NC_STACK_ypaworld *yw, int x, int y);
 
 NC_STACK_ypaworld *dword_5BAA60; // For sort func
@@ -582,6 +1255,48 @@ energPanel up_panel;
 GuiList gui_lstvw;
 
 bzd bzda;
+
+// for the beginner tip cards (src/newcomer.h): read only
+int yw_BottomBarMode()
+{
+    return bzda.field_1D0;
+}
+
+bool yw_MapWindowOpen()
+{
+    return robo_map.IsOpen() && !(robo_map.flags & GuiBase::FLAG_ICONIFED);
+}
+
+DisplayLayout::Box yw_LoadFailedBox(NC_STACK_ypaworld *yw); // yw.cpp
+
+void yw_NoteTooltipBox(const DisplayLayout::Box &b)
+{
+    s_tooltipBox = b;
+    s_tooltipFrame = s_cardFrame;
+}
+
+// What a card on the playfield (the F10 hint, a beginner tip card) keeps clear of, one list for both, as drawn in THIS
+// frame (the cards are drawn after all of them): the open Map / Squadron / Messages windows, the message lines, the
+// frame rate, the destruction caption, the tooltip line(s) and the one-line damaged-save notice (the saving-failed
+// notice: DisplayFit::PlaceCard keeps below it). Empty boxes are left out. *nWin = how many are windows (first); the
+// rest are texts (DisplayFit::LegacyFallback never crosses them).
+int yw_CardAvoidBoxes(NC_STACK_ypaworld *yw, DisplayLayout::Box *out, int max, int *nWin)
+{
+    int n = yw_OpenHudWindows(out, max);
+    if ( nWin )
+        *nWin = n;
+    auto fresh = [](uint32_t f) { return f == s_cardFrame; };
+    auto add = [&](const DisplayLayout::Box &b) { if ( n < max && b.w > 0 && b.h > 0 ) out[n++] = b; };
+    if ( fresh(s_msgLinesFrame) )
+        add(s_msgLinesBox);
+    add(s_fpsBox);
+    if ( fresh(s_captionFrame) )
+        add(s_captionBox);
+    if ( fresh(s_tooltipFrame) )
+        add(s_tooltipBox);
+    add(yw_LoadFailedBox(yw));
+    return n;
+}
 
 ////////////////////////////////////////
 ////////////////////////////////////////
@@ -600,11 +1315,27 @@ void NC_STACK_ypaworld::sb_0x4c87fc(const std::string &a2, GuiBase *lstvw)
     dword_5BAF9C = 3;
 }
 
+void NC_STACK_ypaworld::OpenRestartBox()
+{
+    // as the 1998 rows' "really?" boxes: the menu makes way for the question; OK = RESTART NOW, Cancel = LATER
+    dword_5C8B78 = kConfirmRestart;
+    if ( sub_4C885C() != 3 && exit_menu.IsOpen() )
+        GuiWinClose( &exit_menu );
+    sb_0x4c87fc( Locale::Text::Advanced(Locale::ADV_RESTART_FINISH), &exit_menu );
+    printf("look switch: RESTART NOW TO FINISH? shown\n");
+}
+
 void NC_STACK_ypaworld::sub_449DE8(const std::string &a2)
 {
     if ( !_isNetGame )
     {
-        sb_0x4c87fc( Locale::Text::Advanced(Locale::ADV_RLYHELP) , &exit_menu);
+#ifdef __ANDROID__
+        // the Quest opens no browser: the 1998 question as before
+        sb_0x4c87fc( Locale::Text::Advanced(Locale::ADV_RLYHELP), &exit_menu);
+#else
+        // one short question (it leaves the game); the 1998 text in a language without the new wording
+        sb_0x4c87fc( Locale::Text::Reworded(Locale::ADV_HELP_ASK, Locale::Text::Advanced(Locale::ADV_RLYHELP)), &exit_menu);
+#endif
 
         dword_5C8B78 = 13;
 
@@ -738,7 +1469,24 @@ void sb_0x451034__sub8(NC_STACK_ypaworld *yw)
 }
 
 
-Common::Point sub_4F681C(vec2d in)
+// The map's projection fields (MapProjection writes them into robo_map before drawing). Computed here without
+// touching robo_map, so that the map's key (MapSteerKey) uses exactly the arithmetic of the drawing.
+struct MapProj { int f1F8, f1FC, f200, f204, f1F0, f1F4; };
+
+static MapProj MapProjFields(NC_STACK_ypaworld *yw)
+{
+    MapProj p;
+    p.f1F8 = robo_map.w - robo_map.field_24C;
+    p.f1FC = robo_map.h - robo_map.field_250;
+    p.f200 = robo_map.x + robo_map.field_244 - (yw->_screenSize.x / 2);
+    p.f204 = robo_map.y + robo_map.field_23C - (yw->_screenSize.y / 2);
+    p.f1F0 = robo_map.field_1D8 / robo_map.field_1E0 - (robo_map.w - robo_map.field_24C) / 2;
+    p.f1F4 = -(robo_map.field_1DC / robo_map.field_1E4 + (robo_map.h - robo_map.field_250) / 2);
+    return p;
+}
+
+// a world point (x, z) as the map draws it: its pixel, rounded as drawn (dround)
+static Common::Point MapPointFrom(const MapProj &p, vec2d in)
 {
     if ( robo_map.field_1E8 & 0x100 )
     {
@@ -749,20 +1497,53 @@ Common::Point sub_4F681C(vec2d in)
         in.y = robo_map.field_1DC + flt_516504 * a1a + flt_51650C * a2a;
     }
 
-    return Common::Point( robo_map.field_200 + dround(in.x / robo_map.field_1E0) - robo_map.field_1F0
-                        , robo_map.field_204 + dround(-in.y / robo_map.field_1E4) - robo_map.field_1F4 );
+    return Common::Point( p.f200 + dround(in.x / robo_map.field_1E0) - p.f1F0
+                        , p.f204 + dround(-in.y / robo_map.field_1E4) - p.f1F4 );
+}
+
+#ifdef UA_TEST_HOOKS
+// UA_MAP_TRACE (test builds): a hash of the coordinates the map's drawing really draws for what the player steers
+// (mouse markers, the player's own units, their view triangles and lines, the drag box), taken at the draw calls
+// marked as such: an oracle independent of the map's key
+static bool g_mapSteerRec = false;
+static int g_mapSteerSite = 0;
+static uint64_t g_mapSteerHash = 0;
+static void MapSteerNote(int a, int b, int c, int d)
+{
+    if ( g_mapSteerRec && g_mapSteerSite > 0 )
+    {
+        const int v[] = {a, b, c, d};
+        g_mapSteerHash = UiRegion::Fnv(g_mapSteerHash, v, sizeof(v));
+    }
+}
+#define MAP_STEER_SITE(stmt) do { g_mapSteerSite++; stmt; g_mapSteerSite--; } while (0)
+#else
+static inline void MapSteerNote(int, int, int, int) {}
+#define MAP_STEER_SITE(stmt) do { stmt; } while (0)
+#endif
+
+Common::Point sub_4F681C(vec2d in)
+{
+    MapProj p;
+    p.f1F8 = robo_map.field_1F8; p.f1FC = robo_map.field_1FC;
+    p.f200 = robo_map.field_200; p.f204 = robo_map.field_204;
+    p.f1F0 = robo_map.field_1F0; p.f1F4 = robo_map.field_1F4;
+    return MapPointFrom(p, in);
 }
 
 void sub_4F68FC(float a3, float a4, float a5, float a6, SDL_Color a7)
 {
     GFX::Engine.raster_func217(a7);
-    GFX::Engine.raster_func201( Common::Line( sub_4F681C({a3, a4}), sub_4F681C({a5, a6}) )  );
+    const Common::Point q0 = sub_4F681C({a3, a4}), q1 = sub_4F681C({a5, a6});
+    MapSteerNote(q0.x, q0.y, q1.x, q1.y);
+    GFX::Engine.raster_func201( Common::Line( q0, q1 )  );
 }
 
 
 void sub_4F6980(CmdStream *cur, float a1, float a2, char a3, int a4, int a5)
 {
     Common::Point tmp = sub_4F681C( {a1, a2} );
+    MapSteerNote(tmp.x, tmp.y, (uint8_t)a3, a4 * 4096 + a5);
 
     int v7 = tmp.x - a4 / 2 - robo_map.field_200;
     int v8 = tmp.y - a5 / 2 - robo_map.field_204;
@@ -998,7 +1779,7 @@ void sb_0x4f8f64__sub1(NC_STACK_ypaworld *yw)
     {
         if ( yw->_userRobo != yw->_userUnit && yw->_userUnit->_parent )
         {
-            sub_4F68FC(yw->_userUnit->_position.x, yw->_userUnit->_position.z, yw->_userUnit->_parent->_position.x, yw->_userUnit->_parent->_position.z, yw->GetColor(11));
+            MAP_STEER_SITE(sub_4F68FC(yw->_userUnit->_position.x, yw->_userUnit->_position.z, yw->_userUnit->_parent->_position.x, yw->_userUnit->_parent->_position.z, yw->GetColor(11)));
 
             if ( yw->_userUnit->IsParentMyRobo() )
             {
@@ -1019,7 +1800,7 @@ void sb_0x4f8f64__sub1(NC_STACK_ypaworld *yw)
                 }
 
                 if ( v7 )
-                    sub_4F68FC(yw->_userUnit->_position.x, yw->_userUnit->_position.z, a5, a6, yw->GetColor(9));
+                    MAP_STEER_SITE(sub_4F68FC(yw->_userUnit->_position.x, yw->_userUnit->_position.z, a5, a6, yw->GetColor(9)));
             }
         }
     }
@@ -1052,8 +1833,8 @@ void sb_0x4f8f64__sub1(NC_STACK_ypaworld *yw)
 
         if ( yw->_userUnit )
         {
-            sub_4F68FC(yw->_userUnit->_position.x, 0.0, yw->_userUnit->_position.x, -yw->_mapLength.y, yw->GetColor(13));
-            sub_4F68FC(0.0, yw->_userUnit->_position.z, yw->_mapLength.x, yw->_userUnit->_position.z, yw->GetColor(13));
+            MAP_STEER_SITE(sub_4F68FC(yw->_userUnit->_position.x, 0.0, yw->_userUnit->_position.x, -yw->_mapLength.y, yw->GetColor(13)));
+            MAP_STEER_SITE(sub_4F68FC(0.0, yw->_userUnit->_position.z, yw->_mapLength.x, yw->_userUnit->_position.z, yw->GetColor(13)));
         }
 
         if ( robo_map.field_1E8 & 0x200 )
@@ -1062,6 +1843,7 @@ void sb_0x4f8f64__sub1(NC_STACK_ypaworld *yw)
             int hh = yw->_screenSize.y / 2;
 
             GFX::Engine.raster_func217( yw->GetColor(12) );
+            MAP_STEER_SITE(MapSteerNote(dword_516510 - wh, dword_516514 - hh, dword_516518 - wh, dword_51651C - hh));   // (the drag box as drawn)
             
             GFX::Engine.raster_func201( {dword_516510 - wh,
                                          dword_516514 - hh,
@@ -1361,6 +2143,101 @@ void sb_0x4f8f64__sub2(NC_STACK_ypaworld *yw, CmdStream *cur)
     }
 }
 
+// The view triangle the map draws for a unit at zoom > 2 (sub_4F6DFC): its corners (a3,v28), (v16,v15), (v27,v29)
+// and whether its base is drawn (the host station's and the occupied unit's, which also follow the player's view
+// direction). Shared by the drawing and the map's key (MapSteerKey).
+static int MapViewTriangle(NC_STACK_ypaworld *yw, NC_STACK_ypabact *bact, float c[6])
+{
+    int v31 = 0;
+    float v33, v35;
+
+    float v21;
+    float v22;
+    float v23;
+    float v24;
+    float v25;
+
+    if ( bact == yw->_userRobo )
+    {
+        v33 = bact->_viewer_rotation.m02;
+        v35 = bact->_viewer_rotation.m22;
+
+        if ( bact == yw->_userUnit )
+        {
+            v21 = -380.0;
+            v22 = 380.0;
+
+            v23 = -300.0;
+            v24 = 600.0;
+            v25 = -300.0;
+
+            v31 = 1;
+        }
+        else
+        {
+            v21 = -85.0;
+            v22 = 85.0;
+
+            v23 = 0.0;
+            v24 = 700.0;
+            v25 = 0.0;
+        }
+    }
+    else if ( bact == yw->_userUnit )
+    {
+        v33 = yw->_viewerRotation.m02;
+        v35 = yw->_viewerRotation.m22;
+
+        v21 = -190.0;
+        v22 = 190.0;
+
+        v23 = -200.0;
+        v24 = 400.0;
+        v25 = -200.0;
+
+        v31 = 1;
+    }
+    else
+    {
+        v33 = bact->_rotation.m02;
+        v35 = bact->_rotation.m22;
+
+        v21 = -40.0;
+        v22 = 40.0;
+
+        v23 = 0.0;
+        v24 = 350.0;
+        v25 = 0.0;
+    }
+
+    float v30 = sqrt(POW2(v33) + POW2(v35));
+    float v34, v36;
+
+    if ( v30 <= 0.0 )
+    {
+        v36 = 1.0;
+        v34 = 0.0;
+    }
+    else
+    {
+        v34 = v33 / v30;
+        v36 = v35 / v30;
+    }
+
+    float v14 = -v34;
+
+    float a3 = v36 * v21 + v14 * v23 + bact->_position.x;
+    float v28 = v34 * v21 + v36 * v23 + bact->_position.z;
+    float v16 = v36 * 0.0 + v14 * v24 + bact->_position.x;
+    float v15 = v34 * 0.0 + v36 * v24 + bact->_position.z;
+
+    float v27 = v36 * v22 + v14 * v25 + bact->_position.x;
+    float v29 = v34 * v22 + v36 * v25 + bact->_position.z;
+
+    c[0] = a3; c[1] = v28; c[2] = v16; c[3] = v15; c[4] = v27; c[5] = v29;
+    return v31;
+}
+
 void sub_4F6DFC(NC_STACK_ypaworld *yw, CmdStream *cur, int height, int width, NC_STACK_ypabact *bact, int a6)
 {
     if ( bact->_status != BACT_STATUS_DEAD && !bact->IsHiddenFor( yw->GetPlayerOwner() ) )
@@ -1431,108 +2308,30 @@ void sub_4F6DFC(NC_STACK_ypaworld *yw, CmdStream *cur, int height, int width, NC
             }
         }
 
-        sub_4F6980(cur, bact->_position.x, bact->_position.z, v8, height, width);
+        if ( bact == yw->_userRobo || bact == yw->_userUnit )
+            MAP_STEER_SITE(sub_4F6980(cur, bact->_position.x, bact->_position.z, v8, height, width));
+        else
+            sub_4F6980(cur, bact->_position.x, bact->_position.z, v8, height, width);
 
         if ( bact->_bact_type != BACT_TYPES_MISSLE && robo_map.field_1EE > 2 )
         {
-            SDL_Color clr = yw->GetColor(bact->_owner);
+            float c[6];
+            const int v31 = MapViewTriangle(yw, bact, c);
+            const SDL_Color clr = v31 ? yw->GetColor(13) : yw->GetColor(bact->_owner);   // (as before: colour 13 exactly with the base)
 
-            int v31 = 0;
-            float v33, v35;
-
-            float v21;
-            float v22;
-            float v23;
-            float v24;
-            float v25;
-
-            if ( bact == yw->_userRobo )
+            if ( bact == yw->_userRobo || bact == yw->_userUnit )
             {
-                v33 = bact->_viewer_rotation.m02;
-                v35 = bact->_viewer_rotation.m22;
-
-                if ( bact == yw->_userUnit )
-                {
-                    v21 = -380.0;
-                    v22 = 380.0;
-
-                    v23 = -300.0;
-                    v24 = 600.0;
-                    v25 = -300.0;
-
-                    v31 = 1;
-
-                    clr = yw->GetColor(13);
-                }
-                else
-                {
-                    v21 = -85.0;
-                    v22 = 85.0;
-
-                    v23 = 0.0;
-                    v24 = 700.0;
-                    v25 = 0.0;
-                }
-            }
-            else if ( bact == yw->_userUnit )
-            {
-                v33 = yw->_viewerRotation.m02;
-                v35 = yw->_viewerRotation.m22;
-
-                v21 = -190.0;
-                v22 = 190.0;
-
-                v23 = -200.0;
-                v24 = 400.0;
-                v25 = -200.0;
-
-                v31 = 1;
-
-                clr = yw->GetColor(13);
+                MAP_STEER_SITE(sub_4F68FC(c[0], c[1], c[2], c[3], clr));
+                MAP_STEER_SITE(sub_4F68FC(c[4], c[5], c[2], c[3], clr));
             }
             else
             {
-                v33 = bact->_rotation.m02;
-                v35 = bact->_rotation.m22;
-
-                v21 = -40.0;
-                v22 = 40.0;
-
-                v23 = 0.0;
-                v24 = 350.0;
-                v25 = 0.0;
+                sub_4F68FC(c[0], c[1], c[2], c[3], clr);
+                sub_4F68FC(c[4], c[5], c[2], c[3], clr);
             }
-
-            float v30 = sqrt(POW2(v33) + POW2(v35));
-            float v34, v36;
-
-            if ( v30 <= 0.0 )
-            {
-                v36 = 1.0;
-                v34 = 0.0;
-            }
-            else
-            {
-                v34 = v33 / v30;
-                v36 = v35 / v30;
-            }
-
-            float v14 = -v34;
-
-            float a3 = v36 * v21 + v14 * v23 + bact->_position.x;
-            float v28 = v34 * v21 + v36 * v23 + bact->_position.z;
-            float v16 = v36 * 0.0 + v14 * v24 + bact->_position.x;
-            float v15 = v34 * 0.0 + v36 * v24 + bact->_position.z;
-
-            sub_4F68FC(a3, v28, v16, v15, clr);
-
-            float v27 = v36 * v22 + v14 * v25 + bact->_position.x;
-            float v29 = v34 * v22 + v36 * v25 + bact->_position.z;
-
-            sub_4F68FC(v27, v29, v16, v15, clr);
 
             if ( v31 )
-                sub_4F68FC(a3, v28, v27, v29, clr); // Also draw base of view triangle
+                MAP_STEER_SITE(sub_4F68FC(c[0], c[1], c[4], c[5], clr)); // Also draw base of view triangle
         }
 
         if ( bact->_bact_type != BACT_TYPES_MISSLE && bact->_bact_type != BACT_TYPES_ROBO && bact->_owner == yw->_userRobo->_owner )
@@ -1697,6 +2496,9 @@ void sb_0x4f8f64__sub3(NC_STACK_ypaworld *yw, CmdStream *cur)
     }
 
 
+#ifdef UA_TEST_HOOKS
+    g_mapSteerSite++;   // (the markers that follow the mouse: steered)
+#endif
     switch ( yw->_doAction )
     {
     case World::DOACTION_2:
@@ -1774,6 +2576,9 @@ void sb_0x4f8f64__sub3(NC_STACK_ypaworld *yw, CmdStream *cur)
     default:
         break;
     }
+#ifdef UA_TEST_HOOKS
+    g_mapSteerSite--;
+#endif
 
     if ( bzda.field_1D0 & 0x20 )
     {
@@ -1781,7 +2586,7 @@ void sb_0x4f8f64__sub3(NC_STACK_ypaworld *yw, CmdStream *cur)
 
         int v44 = yw->_guiTiles[1]->h;
 
-        sub_4F6980(cur, yw->_userRobo->_position.x, yw->_userRobo->_position.z, v99, v44, v44);
+        MAP_STEER_SITE(sub_4F6980(cur, yw->_userRobo->_position.x, yw->_userRobo->_position.z, v99, v44, v44));
     }
     else
     {
@@ -1850,7 +2655,7 @@ void sb_0x4f8f64__sub3(NC_STACK_ypaworld *yw, CmdStream *cur)
         {
             FontUA::select_tileset(cur, v114);
 
-            sub_4F6980(cur, yw->_userUnit->_position.x, yw->_userUnit->_position.z, 0x89, a4, a5);
+            MAP_STEER_SITE(sub_4F6980(cur, yw->_userUnit->_position.x, yw->_userUnit->_position.z, 0x89, a4, a5));
         }
     }
 
@@ -1920,6 +2725,31 @@ void sb_0x4f8f64__sub0(NC_STACK_ypaworld *yw, CmdStream *cur)
         FontUA::store_u8(cur, 75);
 }
 
+// The map window's projection fields (field_1F0..204, used by drawing AND by map clicks,
+// sub_4F681C / the input pass) and its clip. The vehicle radar overwrites these fields with
+// its own dimensions each frame; the map restores them every frame it is shown, also when
+// its last drawing is reused (gfx.h RegionSlot).
+static void MapProjection(NC_STACK_ypaworld *yw)
+{
+    const MapProj p = MapProjFields(yw);   // (the same fields the map's key projects with: MapSteerKey)
+    robo_map.field_1F8 = p.f1F8;
+    robo_map.field_1FC = p.f1FC;
+
+    robo_map.field_200 = p.f200;
+    robo_map.field_204 = p.f204;
+
+    Common::Rect rect;
+    rect.left = robo_map.field_200;
+    rect.right = robo_map.w - robo_map.field_24C + robo_map.field_200 - 1;
+    rect.top = robo_map.y + robo_map.field_23C - (yw->_screenSize.y / 2);
+    rect.bottom = robo_map.h - robo_map.field_250 + rect.top - 1;
+
+    robo_map.field_1F0 = p.f1F0;
+    robo_map.field_1F4 = p.f1F4;
+
+    GFX::Engine.raster_func211(rect);
+}
+
 void sb_0x4f8f64(NC_STACK_ypaworld *yw)
 {
     int v41 = 0;
@@ -1952,22 +2782,7 @@ void sb_0x4f8f64(NC_STACK_ypaworld *yw)
     int height = yw->_guiTiles[setid]->map[128].w;
     int width = yw->_guiTiles[setid]->h;
 
-    robo_map.field_1F8 = robo_map.w - robo_map.field_24C;
-    robo_map.field_1FC = robo_map.h - robo_map.field_250;
-
-    robo_map.field_200 = robo_map.x + robo_map.field_244 - (yw->_screenSize.x / 2);
-    robo_map.field_204 = robo_map.y + robo_map.field_23C - (yw->_screenSize.y / 2);
-
-    Common::Rect rect;
-    rect.left = robo_map.field_200;
-    rect.right = robo_map.w - robo_map.field_24C + robo_map.field_200 - 1;
-    rect.top = robo_map.y + robo_map.field_23C - (yw->_screenSize.y / 2);
-    rect.bottom = robo_map.h - robo_map.field_250 + rect.top - 1;
-
-    robo_map.field_1F0 = robo_map.field_1D8 / robo_map.field_1E0 - (robo_map.w - robo_map.field_24C) / 2;
-    robo_map.field_1F4 = -(robo_map.field_1DC / robo_map.field_1E4 + (robo_map.h - robo_map.field_250) / 2);
-
-    GFX::Engine.raster_func211(rect);
+    MapProjection(yw);   // picking fields + clip (also on frames that reuse the drawing)
 
     int v33 = robo_map.field_1F0 >> v39;
     int v38 = robo_map.field_1F4 >> v39;
@@ -2861,25 +3676,50 @@ void  sb_0x451034__sub2(NC_STACK_ypaworld *yw)
 }
 
 
+// A saved window rectangle that no longer fits the mission canvas (a smaller logical size: Interface size AUTO,
+// another resolution) is brought inside it, keeping its size where it can and its open state, instead of being
+// dropped (1998 dropped it: the window came back closed at its default place). One that fits is left alone.
+// False only when the canvas cannot hold the window's minimum size.
+static bool yw_RefitSaved(NC_STACK_ypaworld *yw, int32_t *x, int32_t *y, int32_t *w, int32_t *h, int minW, int minH,
+                          const char *what)
+{
+    const DisplayLayout::Box area(0, yw->_upScreenBorder, yw->_screenSize.x,
+                                  yw->_screenSize.y - yw->_downScreenBorder - yw->_upScreenBorder);
+    DisplayLayout::Box b(*x, *y, *w, *h);
+    const bool fits = b.y >= area.y && b.x + b.w <= area.x + area.w && b.y + b.h <= area.y + area.h; // the 1998 test
+    if ( fits )
+        return true;
+#ifdef __ANDROID__
+    return false;  // the Quest keeps the 1998 behaviour: a window that does not fit is dropped
+#else
+#ifdef UA_VR_ENABLED
+    if ( VR::Active() )
+        return false;
+#endif
+    if ( GFX::Engine.VRMode() || b.x < 0 || b.y < 0 || b.w <= 0 || b.h <= 0 )
+        return false;  // VR, or a malformed rectangle: dropped as in 1998, never clamped
+#endif
+    if ( !DisplayFit::ClampBox(&b, area, minW, minH) )
+        return false;
+    printf("ui: saved %s window %d,%d %dx%d refit to %d,%d %dx%d (canvas %dx%d)\n", what, *x, *y, *w, *h, b.x, b.y, b.w,
+           b.h, yw->_screenSize.x, yw->_screenSize.y);
+    *x = b.x;
+    *y = b.y;
+    *w = b.w;
+    *h = b.h;
+    return true;
+}
+
 void sub_4C32A8(NC_STACK_ypaworld *yw, TMFWinStatus *status)
 {
     if ( status->Valid )
-    {
-        if ( status->Rect.y < yw->_upScreenBorder
-                || status->Rect.x + status->Rect.w > yw->_screenSize.x
-                || status->Rect.y + status->Rect.h > yw->_screenSize.y - yw->_downScreenBorder )
-        {
-            status->Valid = false;
-        }
-    }
+        status->Valid = yw_RefitSaved(yw, &status->Rect.x, &status->Rect.y, &status->Rect.w, &status->Rect.h,
+                                      robo_map.field_210, robo_map.field_212, "map");
 
-    if ( status->Valid )
-    {
-        if ( yw->_roboMapStatus.Data[4] < yw->_upScreenBorder
-                || yw->_roboMapStatus.Data[3] + yw->_roboMapStatus.Data[5] > yw->_screenSize.x
-                || yw->_roboMapStatus.Data[6] + yw->_roboMapStatus.Data[4] > yw->_screenSize.y - yw->_downScreenBorder )
-            status->Valid = false;
-    }
+    // the map's other rectangle (Data 3..6: x, y, w, h; empty = none, handled by the caller)
+    if ( status->Valid && status->Data[5] && status->Data[6] )
+        status->Valid = yw_RefitSaved(yw, &status->Data[3], &status->Data[4], &status->Data[5], &status->Data[6],
+                                      robo_map.field_210, robo_map.field_212, "map (other size)");
 }
 
 void sub_4C1970(NC_STACK_ypaworld *yw, int a2)
@@ -2995,25 +3835,15 @@ int sb_0x451034__sub3(NC_STACK_ypaworld *yw)
 
     sub_4C32A8(yw, &yw->_roboMapStatus);
     if ( yw->_roboFinderStatus.Valid )
-    {
-        if ( yw->_roboFinderStatus.Rect.y < yw->_upScreenBorder
-                || yw->_roboFinderStatus.Rect.x + yw->_roboFinderStatus.Rect.w > yw->_screenSize.x
-                || yw->_roboFinderStatus.Rect.h + yw->_roboFinderStatus.Rect.y > yw->_screenSize.y - yw->_downScreenBorder )
-        {
-            yw->_roboFinderStatus.Valid = false;
-        }
-    }
+        yw->_roboFinderStatus.Valid = yw_RefitSaved(yw, &yw->_roboFinderStatus.Rect.x, &yw->_roboFinderStatus.Rect.y,
+                                                    &yw->_roboFinderStatus.Rect.w, &yw->_roboFinderStatus.Rect.h, 1, 1,
+                                                    "squadron");
 
     sub_4C32A8(yw, &yw->_vhclMapStatus);
     if ( yw->_vhclFinderStatus.Valid )
-    {
-        if ( yw->_vhclFinderStatus.Rect.y < yw->_upScreenBorder
-                || yw->_vhclFinderStatus.Rect.w + yw->_vhclFinderStatus.Rect.x > yw->_screenSize.x
-                || yw->_vhclFinderStatus.Rect.h + yw->_vhclFinderStatus.Rect.y > yw->_screenSize.y - yw->_downScreenBorder )
-        {
-            yw->_vhclFinderStatus.Valid = false;
-        }
-    }
+        yw->_vhclFinderStatus.Valid = yw_RefitSaved(yw, &yw->_vhclFinderStatus.Rect.x, &yw->_vhclFinderStatus.Rect.y,
+                                                    &yw->_vhclFinderStatus.Rect.w, &yw->_vhclFinderStatus.Rect.h, 1, 1,
+                                                    "squadron (vehicle)");
 
     if ( !yw->_roboMapStatus.Data[5] || !yw->_roboMapStatus.Data[6] )
         yw->_roboMapStatus.Valid = false;
@@ -3055,6 +3885,29 @@ int sb_0x451034__sub3(NC_STACK_ypaworld *yw)
         sub_4C1970(yw, 0);
     }
 
+    // Measurement aid: UA_MAP_RECT=fx,fy,fw,fh[,zoom] opens the host station map with
+    // that rect, as fractions of the playfield (zoom 1..4 = the map's own steps).
+    // Inert unless set.
+    if ( const char *mr = getenv("UA_MAP_RECT") )
+    {
+        float fx = 0, fy = 0, fw = 0, fh = 0;
+        int zoom = -1;
+        if ( sscanf(mr, "%f,%f,%f,%f,%d", &fx, &fy, &fw, &fh, &zoom) >= 4 )
+        {
+            const int top = yw->_upScreenBorder, avail = yw->_screenSize.y - yw->_downScreenBorder - top;
+            robo_map.w = std::max((int)robo_map.field_210, std::min(yw->_screenSize.x, (int)(fw * yw->_screenSize.x)));
+            robo_map.h = std::max((int)robo_map.field_212, std::min(avail, (int)(fh * avail)));
+            robo_map.x = std::min(yw->_screenSize.x - robo_map.w, std::max(0, (int)(fx * yw->_screenSize.x)));
+            robo_map.y = top + std::min(avail - robo_map.h, std::max(0, (int)(fy * avail)));
+            if ( zoom >= 1 && zoom <= 4 )
+                robo_map.field_1EE = zoom;
+            sub_4C1970(yw, 0);
+            yw->GuiWinOpen(&robo_map);
+            yw->GuiWinToFront(&robo_map);
+            printf("[MAP_RECT] map %d,%d %dx%d zoom %d (screen %dx%d)\n", robo_map.x, robo_map.y, robo_map.w, robo_map.h,
+                   (int)robo_map.field_1EE, yw->_screenSize.x, yw->_screenSize.y);
+        }
+    }
 
     if ( yw->_roboFinderStatus.Valid )
     {
@@ -3073,6 +3926,16 @@ int sb_0x451034__sub3(NC_STACK_ypaworld *yw)
 
         squadron_manager.SetRect(yw, -2, -2);
     }
+
+    // Measurement aid: UA_SQUAD_OPEN=1 opens the squadron manager where it is. Inert unless set.
+    if ( const char *so = getenv("UA_SQUAD_OPEN") )
+        if ( so[0] == '1' )
+        {
+            yw->GuiWinOpen(&squadron_manager);
+            yw->GuiWinToFront(&squadron_manager);
+            printf("[SQUAD_OPEN] squadron %d,%d %dx%d (screen %dx%d)\n", squadron_manager.x, squadron_manager.y,
+                   squadron_manager.w, squadron_manager.h, yw->_screenSize.x, yw->_screenSize.y);
+        }
 
     return 1;
 }
@@ -3114,13 +3977,17 @@ void create_info_log(NC_STACK_ypaworld *yw)
         if ( yw->_timeStamp )
         {
             std::string tmp = fmt::sprintf("<%02d:%02d:%02d>", (yw->_timeStamp >> 10) / 60 / 60 % 24, (yw->_timeStamp >> 10) / 60 % 60, (yw->_timeStamp >> 10) % 60);
-            std::string tmp2 = Locale::Text::Common(Locale::CMN_MISNCONT);
-            sprintf(info_log.msgs[0].txt, tmp2.c_str(), tmp.c_str());
+            // the catalogue's text with the time in place of its "%s"; a player's own text with any other
+            // conversion gets the built-in one, and a long text is cut to the message's room
+            std::string line;
+            if ( !Locale::FormatSig::FillOne(Locale::Text::Common(Locale::CMN_MISNCONT), tmp, &line) )
+                Locale::FormatSig::FillOne(Locale::DefaultStrings::Commons[Locale::CMN_MISNCONT], tmp, &line);
+            Locale::FormatSig::CopyCut(info_log.msgs[0].txt, sizeof(info_log.msgs[0].txt), line);
         }
         else
         {
             std::string tmp = Locale::Text::Common(Locale::CMN_WELCOME);
-            strcpy(info_log.msgs[0].txt, tmp.c_str());
+            Locale::FormatSig::CopyCut(info_log.msgs[0].txt, sizeof(info_log.msgs[0].txt), tmp);
         }
 
         info_log.msgs[0].field_4 = yw->_timeStamp + 1;
@@ -3143,7 +4010,18 @@ void create_exit_menu(NC_STACK_ypaworld *yw)
     int tmp = yw->_guiTiles[0]->GetWidth("WWWWWWW");
 
     GuiList::tInit args;
+#ifdef __ANDROID__
     args.title = Locale::Text::WinName(Locale::WINNAME_EXIT);
+#else
+    // "Paused" only where the open menu really holds the mission (single player, desktop menu:
+    // yw_MenuHoldsMission); in multiplayer or VR the battle runs on: "Game Menu". 1998 English: "Exit Menu";
+    // a language without the new words keeps its 1998 title.
+    if ( !yw->_isNetGame && DesktopMenu() )
+        args.title = Locale::Text::Reworded(Locale::ADV_PAUSED, Locale::Text::WinName(Locale::WINNAME_EXIT));
+    else
+        args.title = Locale::Text::Reworded(Locale::ADV_GAME_MENU, Locale::Text::WinName(Locale::WINNAME_EXIT));
+    printf("in-mission menu title: %s\n", args.title.c_str());
+#endif
     args.resizeable = false;
     args.numEntries = 5;
     args.shownEntries = 5;
@@ -3167,6 +4045,9 @@ void create_exit_menu(NC_STACK_ypaworld *yw)
         args.entryWidth = 4 * tmp + 16;
         s_dskPage = 0;
         s_dskRows = 0;
+        s_dskOrder.clear();
+        s_dskOrderPage = -1;
+        s_dskOff = 0;
         s_dskDirty = false;
     }
 
@@ -3425,13 +4306,16 @@ int sb_0x451034(NC_STACK_ypaworld *yw)
 }
 
 
+static bool WinDrawRetained(GuiBase *g);   // (retained windows, below)
+
 void sb_0x4d7c08__sub0__sub1()
 {
     if ( bzda.IsOpen() )
     {
-        GFX::Engine.ProcessDrawSeq(bzda.cmdCommands, &bzda.cmdInclude);
+        if ( !WinDrawRetained(&bzda) )
+            GFX::Engine.ProcessDrawSeq(bzda.cmdCommands, &bzda.cmdInclude);
 
-        if ( gui_lstvw.IsOpen() )
+        if ( gui_lstvw.IsOpen() && !WinDrawRetained(&gui_lstvw) )
             GFX::Engine.ProcessDrawSeq(gui_lstvw.cmdCommands, &gui_lstvw.cmdInclude);
     }
 }
@@ -3673,8 +4557,390 @@ static void yw_VRPointerAndCard(NC_STACK_ypaworld *yw)
 }
 #endif
 
+// The host station map is drawn into the hi-density UI layer through a retained
+// region (gfx.h RegionSlot): drawn at once when anything here changes, else at a
+// capped rate. Everything the map's own drawing reads from input or selection is in
+// the key; unit movement is what the capped rate covers.
+// The window and sector layers alone (what ProcessDrawSeq(cmdCommands) draws).
+static uint64_t MapRegionKeyA(NC_STACK_ypaworld *yw)
+{
+    uint64_t h = UiRegion::kFnvSeed;
+    const int geo[] = {robo_map.x, robo_map.y, robo_map.w, robo_map.h, robo_map.field_1EC, robo_map.field_1ED,
+                       robo_map.field_1EE, (int)robo_map.field_1E8, yw->_screenSize.x, yw->_screenSize.y,
+                       yw->_upScreenBorder, yw->_downScreenBorder};
+    h = UiRegion::Fnv(h, geo, sizeof(geo));
+    const float view[] = {robo_map.field_1D8, robo_map.field_1DC, robo_map.field_1E0, robo_map.field_1E4};
+    h = UiRegion::Fnv(h, view, sizeof(view));
+    h = UiRegion::Fnv(h, robo_map.cmdCommands.data(), robo_map.cmdCommands.size());
+    for (const CmdStream *inc : robo_map.cmdInclude)
+        if ( inc )
+            h = UiRegion::Fnv(h, inc->data(), inc->size());
+    return h;
+}
+
+// Discrete state the map's unit layer shows (sb_0x4f8f64 and its subs), without positions:
+// a change here redraws the map at once; ordinary movement stays on the capped rate.
+// Which units are drawn (appear / disappear / icon), action and tool modes, orders and
+// waypoints of every commander and its units, host station duty lines, power station
+// output, gate energy labels.
+static uint64_t MapOverlayKey(NC_STACK_ypaworld *yw)
+{
+    using UiRegion::FnvV;
+    uint64_t h = UiRegion::kFnvSeed;
+    h = FnvV(h, (int)yw->_doAction);
+    h = FnvV(h, bzda.field_1D0);
+    h = FnvV(h, yw->_beamEnergyCapacity);
+    if ( yw->_cellOnMouse )
+    {
+        h = FnvV(h, (int)yw->_cellOnMouse->owner);
+        h = FnvV(h, (int)(yw->_userRobo && yw->_cellOnMouse->IsCanSee(yw->_userRobo->_owner)));
+    }
+    const uint8_t me = yw->_userRobo ? yw->_userRobo->_owner : 0;
+    for ( const auto &ps : yw->_powerStations )
+    {
+        h = FnvV(h, ps.first);
+        h = FnvV(h, ps.second.EffectivePower);
+        h = FnvV(h, (int)(ps.second.pCell && ps.second.pCell->IsCanSee(me)));
+    }
+    for ( const TMapGate &gate : yw->_levelInfo.Gates )
+    {
+        h = FnvV(h, (int)(gate.PCell ? gate.PCell->PurposeType : -1));
+        if ( gate.PCell && gate.PCell->PurposeType == cellArea::PT_GATEOPENED )
+            h = FnvV(h, yw->sb_0x4f8f64__sub3__sub0(gate.CellId));
+    }
+    // Orders as the map draws them (sb_0x4f8f64__sub1, sub3): targets by identity (a moving
+    // target's position is movement, on the capped rate), a cell target's fixed point, the
+    // secondary target, waypoint / cycle flags and the waypoints themselves.
+    auto orders = [&h](NC_STACK_ypabact *b) {
+        h = FnvV(h, b);
+        h = FnvV(h, (int)b->_status);
+        h = FnvV(h, (int)b->_primTtype);
+        h = FnvV(h, (const void *)b->_primT.pbact);
+        if ( b->_primTtype == BACT_TGT_TYPE_CELL )
+        {
+            const int tp[] = {(int)b->_primTpos.x, (int)b->_primTpos.z};
+            h = UiRegion::Fnv(h, tp, sizeof(tp));
+        }
+        h = FnvV(h, (int)b->_secndTtype);
+        h = FnvV(h, (const void *)b->_secndT.pbact);
+        h = FnvV(h, (int)(b->_status_flg & (BACT_STFLAG_WAYPOINT | BACT_STFLAG_WAYPOINTCCL)));
+        const int wc[] = {b->_current_waypoint, b->_waypoints_count};
+        h = UiRegion::Fnv(h, wc, sizeof(wc));
+        for (int i = 0; i < b->_waypoints_count && i < 32; i++)
+        {
+            const int wp[] = {(int)b->_waypoints[i].x, (int)b->_waypoints[i].z};
+            h = UiRegion::Fnv(h, wp, sizeof(wp));
+        }
+    };
+    for ( NC_STACK_ypabact *c : yw->_cmdrsRemap )
+    {
+        orders(c);
+        for ( NC_STACK_ypabact *k : c->_kidList )
+            orders(k);
+    }
+    if ( yw->_userUnit )
+        orders(yw->_userUnit);
+    for ( NC_STACK_ypabact *b : yw->_unitsList )
+    {
+        if ( b->_bact_type != BACT_TYPES_ROBO || b == yw->_userRobo )
+            continue;
+        NC_STACK_yparobo *r = dynamic_cast<NC_STACK_yparobo *>(b);
+        if ( !r )
+            continue;
+        const int duty[] = {r->_roboRadarValue > 0 ? r->_roboRadarCellID : -1, r->_roboSafetyValue > 0 ? r->_roboSafetyCellID : -1,
+                            r->_roboPowerValue > 0 ? r->_roboPowerCellID : -1, r->_roboEnemyValue > 0 ? r->_roboEnemyCellID : -1,
+                            r->_roboConqValue > 0 ? r->_roboConqCellID : -1, r->_roboPositionValue > 0 ? r->_roboPositionCellID : -1,
+                            r->_roboExploreValue > 0 ? r->_roboExploreCellID : -1, r->_roboDangerValue > 0 ? r->_roboDangerCellID : -1,
+                            r->_roboBuildingDuty ? r->_roboBuildingCellID : -1, r->_roboVehicleDuty ? r->_roboVehicleCellID : -1};
+        h = FnvV(h, b);
+        h = UiRegion::Fnv(h, duty, sizeof(duty));
+    }
+    // super items (bomb / wave state markers), the blinking message sender
+    for ( const TMapSuperItem &si : yw->_levelInfo.SuperItems )
+    {
+        const int st[] = {(int)si.Type, (int)si.State};
+        h = UiRegion::Fnv(h, st, sizeof(st));
+    }
+    h = FnvV(h, yw->_lastMsgSender);
+    // the units the map draws (the cell range of sb_0x4f8f64): which ones, their icon and health
+    // band; summed per unit so the order of the cell lists (units crossing cells) does not matter
+    const int v39 = robo_map.field_1EE + 2;
+    const int mw = robo_map.w - robo_map.field_24C, mh = robo_map.h - robo_map.field_250;
+    const int f1F0 = robo_map.field_1D8 / robo_map.field_1E0 - mw / 2;
+    const int f1F4 = -(robo_map.field_1DC / robo_map.field_1E4 + mh / 2);
+    const int x0 = std::max(1, f1F0 >> v39), y0 = std::max(1, f1F4 >> v39);
+    const int x1 = std::min(yw->_mapSize.x - 1, (mw + f1F0) >> v39), y1 = std::min(yw->_mapSize.y - 1, (mh + f1F4) >> v39);
+    const uint8_t viewer = yw->GetPlayerOwner();
+    uint64_t units = 0;
+    for (int y = y0; y <= y1; y++)
+        for (int x = x0; x <= x1; x++)
+        {
+            cellArea &cell = yw->_cells(x, y);
+            if ( !(robo_map.MapViewMask & cell.view_mask) )
+                continue;
+            for ( NC_STACK_ypabact *b : cell.unitsList )
+            {
+                const int band = b->_energy_max > 0 ? std::min(3, std::max(0, (int)(4.0f * b->_energy / b->_energy_max - 0.0001f))) : 0;
+                const int u[] = {b->_bact_type, (int)b->_owner, (int)b->_vehicleID, (int)(b->_status == BACT_STATUS_DEAD),
+                                 (int)b->IsHiddenFor(viewer), band};
+                uint64_t uh = UiRegion::FnvV(UiRegion::kFnvSeed, b);
+                uh = UiRegion::Fnv(uh, u, sizeof(u));
+                units += uh * 0x9E3779B97F4A7C15ULL + (uh >> 29);
+            }
+        }
+    h = FnvV(h, units);
+    return h;
+}
+
+// What the map draws from the player's input and own units, as the pixels it draws them at (MapPointFrom with the
+// projection fields of this frame, MapProjFields; the rounding of the drawing, dround):
+//  - the mouse's ground intersection: the move marker (DOACTION_2) and the teleport preview (DOACTION_10);
+//  - the occupied unit: its glyph and blink, the crosshair lines through it, its lines to its host station and to
+//    its primary target (rotated mode), its view triangle (from the view direction, MapViewTriangle);
+//  - the host station: its glyph and its view triangle (its view direction);
+//  - the unit under the mouse: its markers follow its position, and its squad's (DOACTION_8);
+//  - the left-button drag box: its four corners as drawn, while it is active.
+// (the cell under the mouse, its owner/visibility, selection, orders, action flags: MapRegionKey / MapOverlayKey)
+static uint64_t MapSteerKey(NC_STACK_ypaworld *yw)
+{
+    using UiRegion::FnvV;
+    uint64_t h = UiRegion::kFnvSeed;
+#ifdef UA_TEST_HOOKS
+    // test aid UA_MAP_OLDKEY=1 (test builds): the previous key terms (the intersection's floor() bucket, the drag box),
+    // the deliberate break the oracle (UA_MAP_TRACE) must catch
+    static int oldKey = -1;
+    if ( oldKey < 0 ) { const char *v = getenv("UA_MAP_OLDKEY"); oldKey = (v && v[0] == '1') ? 1 : 0; }
+    if ( oldKey )
+    {
+        const int iso[] = {(int)floorf(yw->_cellMouseIsectPos.x / robo_map.field_1E0), (int)floorf(yw->_cellMouseIsectPos.z / robo_map.field_1E4)};
+        h = UiRegion::Fnv(h, iso, sizeof(iso));
+        if ( robo_map.field_1E8 & 0x200 )
+        {
+            const int box[] = {dword_516510, dword_516514, dword_516518, dword_51651C};
+            h = UiRegion::Fnv(h, box, sizeof(box));
+        }
+        return h;
+    }
+#endif
+    const MapProj p = MapProjFields(yw);
+    auto put = [&](float x, float z) { const Common::Point q = MapPointFrom(p, {x, z}); h = FnvV(h, q.x); h = FnvV(h, q.y); };
+    put(yw->_cellMouseIsectPos.x, yw->_cellMouseIsectPos.z);
+    if ( NC_STACK_ypabact *u = yw->_userUnit )
+    {
+        put(u->_position.x, u->_position.z);
+        put(u->_position.x, 0.0); put(u->_position.x, -yw->_mapLength.y);
+        put(0.0, u->_position.z); put(yw->_mapLength.x, u->_position.z);
+        if ( u->_parent )
+            put(u->_parent->_position.x, u->_parent->_position.z);
+        if ( u->_primTtype == BACT_TGT_TYPE_CELL )
+            put(u->_primTpos.x, u->_primTpos.z);
+        else if ( u->_primTtype == BACT_TGT_TYPE_UNIT && u->_primT.pbact )
+            put(u->_primT.pbact->_position.x, u->_primT.pbact->_position.z);
+    }
+    if ( yw->_userRobo )
+        put(yw->_userRobo->_position.x, yw->_userRobo->_position.z);
+    if ( yw->_bactOnMouse )
+    {
+        put(yw->_bactOnMouse->_position.x, yw->_bactOnMouse->_position.z);
+        // the squad of the unit under the mouse, highlighted while pointing at it (DOACTION_8: sub_4F7BE8)
+        if ( NC_STACK_ypabact *sq = sub_4D3C3C(yw->_bactOnMouse) )
+        {
+            put(sq->_position.x, sq->_position.z);
+            for (NC_STACK_ypabact *kid : sq->_kidList)
+                if ( kid->_status != BACT_STATUS_DEAD )
+                    put(kid->_position.x, kid->_position.z);
+        }
+    }
+    NC_STACK_ypabact *own[2] = {yw->_userRobo, yw->_userUnit != yw->_userRobo ? yw->_userUnit : nullptr};
+    for (NC_STACK_ypabact *b : own)
+        if ( b && b->_bact_type != BACT_TYPES_MISSLE )
+        {
+            float c[6];
+            h = FnvV(h, MapViewTriangle(yw, b, c));
+            put(c[0], c[1]); put(c[2], c[3]); put(c[4], c[5]);
+        }
+    h = FnvV(h, robo_map.field_1E8 & 0x200);
+    if ( robo_map.field_1E8 & 0x200 )
+    {
+        const int box[] = {dword_516510, dword_516514, dword_516518, dword_51651C, yw->_screenSize.x / 2, yw->_screenSize.y / 2};
+        h = UiRegion::Fnv(h, box, sizeof(box));
+    }
+    return h;
+}
+
+#if defined(UA_TEST_HOOKS) && !defined(__ANDROID__)
+// UA_MAP_TRACE=1 with UA_WIN_VERIFY=1 (test builds): the oracle. The steered coordinates of each real map drawing are
+// kept (g_mapSteerHash); on a frame that reuses the map, the verifier's fresh drawing (MapVerifyBegin..End, put back
+// afterwards) records them again: if they differ, the kept drawing was shown although a steered pixel had moved.
+static int s_mapTrace = -1;
+static uint64_t s_mapOracleLast = 0;
+static bool s_mapOracleValid = false;
+static long s_mapOracleSamples = 0, s_mapOracleMiss = 0;
+static bool MapTraceOn()
+{
+    if ( s_mapTrace < 0 ) { const char *v = getenv("UA_MAP_TRACE"); s_mapTrace = (v && v[0] == '1') ? 1 : 0; }
+    return s_mapTrace == 1;
+}
+#endif
+
+static uint64_t MapRegionKey(NC_STACK_ypaworld *yw, uint64_t keyA)
+{
+    using UiRegion::FnvV;
+    uint64_t h = keyA;
+    h = FnvV(h, MapOverlayKey(yw));
+    // markers that follow the mouse / selection (sb_0x4f8f64__sub2, the drag box)
+    h = FnvV(h, yw->_bactOnMouse);
+    h = FnvV(h, yw->_cellOnMouse);
+    h = FnvV(h, yw->_guiActFlags);
+    h = FnvV(h, yw->_mouseGrabbed);
+    h = FnvV(h, yw->_userUnit);
+    h = FnvV(h, yw->_activeCmdrID);
+    h = FnvV(h, yw->_activeCmdrRemapIndex);
+    h = FnvV(h, MapSteerKey(yw));   // mouse intersection, own units, view triangles, drag box: as drawn
+    // blink phases used by the map (300 and 500 ms)
+    h = FnvV(h, (int)((yw->_timeStamp / 300) & 1));
+    h = FnvV(h, (int)((yw->_timeStamp / 500) & 1));
+    return h;
+}
+
+
+// Measurement aid: UA_WIN_STATS=1 times the drawing of every in-mission window (its queued
+// fills included) and prints the average per frame every 5 s. Inert unless set.
+static int WinStatsOn()
+{
+    static int on = -1;
+    if ( on < 0 ) { const char *v = getenv("UA_WIN_STATS"); on = (v && v[0] == '1') ? 1 : 0; }
+    return on;
+}
+
+static const char *WinStatsName(GuiBase *g)
+{
+    if ( g == &robo_map ) return "map";
+    if ( g == &squadron_manager ) return "finder";
+    if ( g == &info_log ) return "log";
+    if ( g == &exit_menu ) return "menu";
+    if ( g == &gui_lstvw ) return "build";
+    if ( g == &bzda ) return "toolbar";
+    if ( g == &up_panel ) return "energy";
+    return "other";
+}
+
+static void WinStatsAdd(const char *name, double ms, bool frameEnd)
+{
+    static std::map<std::string, std::pair<double, long>> acc;
+    static long frames = 0;
+    static uint64_t last = 0;
+    if ( name )
+    {
+        acc[name].first += ms;
+        acc[name].second++;
+    }
+    if ( !frameEnd )
+        return;
+    frames++;
+    const uint64_t now = SDL_GetPerformanceCounter();
+    if ( !last ) last = now;
+    if ( (now - last) * 1000.0 / SDL_GetPerformanceFrequency() < 5000.0 )
+        return;
+    std::string out = fmt::sprintf("win-stats: %ld frames:", frames);
+    for (const auto &a : acc)
+        out += fmt::sprintf(" %s %.3f ms/frame (drawn in %ld)", a.first.c_str(), a.second.first / std::max(1L, frames), a.second.second);
+    printf("%s\n", out.c_str());
+    acc.clear();
+    frames = 0;
+    last = now;
+}
+
+// Retained in-mission windows (gfx.h WinSlot): which windows, and their key. A window's
+// picture is fully described by its draw streams (tiles, positions, text, colours), so the
+// key is a hash of those streams plus its rect: any change at all (selection, hover,
+// scrolling, a number, a new line) gives another key and the window is drawn again in
+// that frame. Windows with their own extra drawing (postDraw: the map) are not included.
+static int WinRegionId(GuiBase *g)
+{
+    if ( g->postDraw )
+        return -1;
+    if ( g == &squadron_manager ) return 0;
+    if ( g == &info_log ) return 1;
+    if ( g == &exit_menu ) return 2;
+    if ( g == &gui_lstvw ) return 3;
+    if ( g == &lstvw2 ) return 4;
+    if ( g == &bzda ) return 5;
+    if ( g == &up_panel ) return 6;
+    return -1;
+}
+
+static uint64_t WinRegionKey(const GuiBase *g)
+{
+    uint64_t h = UiRegion::kFnvSeed;
+    const int geo[] = {g->x, g->y, g->w, g->h};
+    h = UiRegion::Fnv(h, geo, sizeof(geo));
+    h = UiRegion::HashBytes(h, g->cmdCommands.data(), g->cmdCommands.size());
+    for (const CmdStream *inc : g->cmdInclude)
+        h = inc ? UiRegion::HashBytes(h, inc->data(), inc->size()) : UiRegion::FnvV(h, 0);
+    return h;
+}
+
+// A retained window at its draw slot: drawn now, or its last drawing reused. false = not a
+// retained window (or not this frame): the caller draws it as before.
+static bool WinDrawRetained(GuiBase *g);
+
+// The map keeps its own reuse: a window over or under an open map is drawn as before.
+static bool WinOverMap(const GuiBase *g)
+{
+    if ( robo_map.IsClosed() || (robo_map.flags & GuiBase::FLAG_ICONIFED) )
+        return false;
+    return g->x < robo_map.x + robo_map.w && robo_map.x < g->x + g->w && g->y < robo_map.y + robo_map.h && robo_map.y < g->y + g->h;
+}
+
+static bool WinDrawRetained(GuiBase *g)
+{
+    GFX::Engine.WinAbMissionFrame();
+    const int wid = GFX::Engine.WinEligible() ? WinRegionId(g) : -1;
+    if ( wid < 0 || WinOverMap(g) )
+        return false;
+    if ( GFX::Engine.WinSlot(wid, g->x, g->y, g->w, g->h, WinRegionKey(g)) )
+    {
+        GFX::Engine.ProcessDrawSeq(g->cmdCommands, &g->cmdInclude);
+        GFX::Engine.WinDrawn(wid);
+        while ( GFX::Engine.WinProbeBegin(wid) )   // its probe drawings, when something was drawn under it lately
+        {
+            GFX::Engine.ProcessDrawSeq(g->cmdCommands, &g->cmdInclude);
+            GFX::Engine.WinProbeEnd(wid);
+        }
+    }
+    else if ( GFX::Engine.WinVerifyOn() )
+    {
+        GFX::Engine.WinVerifyBegin(wid);
+        GFX::Engine.ProcessDrawSeq(g->cmdCommands, &g->cmdInclude);
+        GFX::Engine.WinVerifyEnd(wid);
+    }
+    return true;
+}
+
+static void sb_0x4d7c08__sub0_draw(NC_STACK_ypaworld *yw);
+#if defined(UA_TEST_HOOKS) && !defined(__ANDROID__)
+static void WinDevAid(NC_STACK_ypaworld *yw);   // measurement aid UA_WIN_AT (below)
+#endif
+
 void sb_0x4d7c08__sub0(NC_STACK_ypaworld *yw)
 {
+#if defined(UA_TEST_HOOKS) && !defined(__ANDROID__)
+    WinDevAid(yw);   // every mission frame drawn, also while the Paused menu or a question holds the mission
+#endif
+    // UA_WIN_AB (measurements): the in-mission 2D drawing's CPU time, queued fills included
+    const uint64_t ab0 = GFX::Engine.WinAbOn() ? SDL_GetPerformanceCounter() : 0;
+    sb_0x4d7c08__sub0_draw(yw);
+    if ( ab0 )
+    {
+        GFX::Engine.Screen();
+        GFX::Engine.WinAbAdd2D(SDL_GetPerformanceCounter() - ab0);
+    }
+}
+
+static void sb_0x4d7c08__sub0_draw(NC_STACK_ypaworld *yw)
+{
+    s_cardFrame++;
     if ( yw->_userUnit->_bact_type != BACT_TYPES_MISSLE )
     {
 #ifdef UA_VR_ENABLED
@@ -3690,22 +4956,203 @@ void sb_0x4d7c08__sub0(NC_STACK_ypaworld *yw)
         for(GuiBaseList::iterator it = yw->_guiActive.begin(); it != yw->_guiActive.end(); it++)
         {
             GuiBase *lstnode = *it;
+            const uint64_t wsT0 = WinStatsOn() ? (GFX::Engine.Screen(), SDL_GetPerformanceCounter()) : 0;
             if ( !(lstnode->flags & 0x20) )
             {
                 if ( lstnode->flags & GuiBase::FLAG_ICONIFED )
                 {
                     GFX::Engine.ProcessDrawSeq(lstnode->iconString);
                 }
+                else if ( WinDrawRetained(lstnode) )
+                    ;   // a retained window: drawn or reused there
                 else
                 {
-                    GFX::Engine.ProcessDrawSeq(lstnode->cmdCommands, &lstnode->cmdInclude);
+                    const bool isMap = lstnode == &robo_map;
+                    int rs = 1;
+                    if ( isMap && GFX::Engine.RegionEligible() )
+                    {
+                        const uint64_t keyA = MapRegionKeyA(yw);
+                        rs = GFX::Engine.RegionSlot(robo_map.x, robo_map.y, robo_map.w, robo_map.h, MapRegionKey(yw, keyA), keyA);
+#if defined(UA_TEST_HOOKS) && !defined(__ANDROID__)
+                        {
+                            // UA_MAP_TRACE=1 (test builds): what the map's key holds of the player's steering (MapSteerKey:
+                            // the drawn pixels of the mouse markers, own units, view triangles, drag box; the cell and unit
+                            // under the mouse, action flags, selection, orders, view, zoom, follow): whenever it changed, the
+                            // map must be drawn in that same frame. Counted separately (from the drawn pixels): the mouse
+                            // marker crossing a rounding boundary inside one map cell, the own view triangle turning while
+                            // the unit stays on its pixel, the drag box's corners moving. The oracle (independent of the
+                            // key) is in mapVerify below.
+                            static uint64_t last = 0, lastTri = 0;
+                            static long changes = 0, reusedOnChange = 0, frames = 0;
+                            static long cross = 0, crossKept = 0, turn = 0, turnKept = 0, box = 0, boxKept = 0;
+                            static int lastFloor[2] = {0, 0}, lastPix[2] = {0, 0}, lastOwn[2] = {0, 0}, lastBox[4] = {0, 0, 0, 0};
+                            static const void *lastCell = nullptr;
+                            if ( MapTraceOn() )
+                            {
+                                using UiRegion::FnvV;
+                                uint64_t h = UiRegion::kFnvSeed;
+                                h = FnvV(h, MapSteerKey(yw));
+                                h = FnvV(h, yw->_cellOnMouse); h = FnvV(h, yw->_bactOnMouse); h = FnvV(h, yw->_guiActFlags);
+                                h = FnvV(h, yw->_activeCmdrID); h = FnvV(h, MapOverlayKey(yw));
+                                const float v[] = {robo_map.field_1D8, robo_map.field_1DC, robo_map.field_1E0, robo_map.field_1E4};
+                                h = UiRegion::Fnv(h, v, sizeof(v));
+                                h = FnvV(h, (int)robo_map.field_1EE); h = FnvV(h, (int)robo_map.field_1ED);
+                                const MapProj pj = MapProjFields(yw);
+                                const Common::Point ip = MapPointFrom(pj, {yw->_cellMouseIsectPos.x, yw->_cellMouseIsectPos.z});
+                                const int fl[2] = {(int)floorf(yw->_cellMouseIsectPos.x / robo_map.field_1E0),
+                                                   (int)floorf(yw->_cellMouseIsectPos.z / robo_map.field_1E4)};
+                                uint64_t tri = UiRegion::kFnvSeed;
+                                Common::Point op(0, 0);
+                                if ( NC_STACK_ypabact *u = yw->_userUnit )
+                                {
+                                    float c[6];
+                                    tri = FnvV(tri, MapViewTriangle(yw, u, c));
+                                    for (int k = 0; k < 3; k++) { const Common::Point q = MapPointFrom(pj, {c[2 * k], c[2 * k + 1]}); tri = FnvV(tri, q.x); tri = FnvV(tri, q.y); }
+                                    op = MapPointFrom(pj, {u->_position.x, u->_position.z});
+                                }
+                                const int bx[4] = {dword_516510, dword_516514, dword_516518, dword_51651C};
+                                frames++;
+                                if ( frames > 1 )
+                                {
+                                    if ( h != last )
+                                    {
+                                        changes++;
+                                        if ( rs == 0 )
+                                            reusedOnChange++;
+                                        if ( changes <= 40 || rs == 0 )
+                                            printf("map-trace: map frame %ld: steered state changed -> %s\n", frames, rs == 0 ? "KEPT DRAWING SHOWN (wrong)" : "drawn this frame");
+                                    }
+                                    if ( yw->_cellOnMouse == lastCell && fl[0] == lastFloor[0] && fl[1] == lastFloor[1] &&
+                                         (ip.x != lastPix[0] || ip.y != lastPix[1]) )
+                                    {
+                                        cross++;   // the old floor bucket held, the drawn marker pixel moved
+                                        if ( rs == 0 ) crossKept++;
+                                    }
+                                    if ( tri != lastTri && op.x == lastOwn[0] && op.y == lastOwn[1] )
+                                    {
+                                        turn++;   // turning in place: the view triangle moved, the unit did not
+                                        if ( rs == 0 ) turnKept++;
+                                    }
+                                    static int boxLines = 0;
+                                    if ( (robo_map.field_1E8 & 0x200) && boxLines < 50 )
+                                    {
+                                        boxLines++;
+                                        printf("map-trace: map frame %ld: drag box %d,%d - %d,%d -> %s\n", frames, bx[0], bx[1], bx[2], bx[3], rs == 0 ? "kept drawing" : "drawn");
+                                    }
+                                    if ( (robo_map.field_1E8 & 0x200) && memcmp(bx, lastBox, sizeof(bx)) )
+                                    {
+                                        box++;   // the drag box's corners moved
+                                        if ( rs == 0 ) boxKept++;
+                                    }
+                                }
+                                last = h; lastTri = tri; lastCell = yw->_cellOnMouse;
+                                lastFloor[0] = fl[0]; lastFloor[1] = fl[1]; lastPix[0] = ip.x; lastPix[1] = ip.y;
+                                lastOwn[0] = op.x; lastOwn[1] = op.y; memcpy(lastBox, bx, sizeof(bx));
+                                if ( frames % 600 == 0 )
+                                {
+                                    printf("map-trace: %ld map frames, %ld with a steered change, %ld of them showed the kept drawing\n", frames, changes, reusedOnChange);
+                                    printf("map-trace: marker crossed a rounding boundary inside one cell %ld times (kept drawing %ld); turned in place %ld frames (kept %ld); drag box moved %ld frames (kept %ld)\n",
+                                           cross, crossKept, turn, turnKept, box, boxKept);
+                                    printf("map-oracle: %ld reusing frames checked against a fresh drawing's steered coordinates, %ld where they had moved (wrong)\n",
+                                           s_mapOracleSamples, s_mapOracleMiss);
+                                }
+                            }
+                        }
+#endif
+                    }
+                    // UA_WIN_VERIFY=1 (test builds only): a reused map (all of it, or its window/sector layer) against a fresh drawing
+                    auto mapVerify = [&]() {
+#ifdef UA_TEST_HOOKS
+                        if ( GFX::Engine.MapVerifyBegin() )
+                        {
+#ifndef __ANDROID__
+                            const bool oracle = rs == 0 && MapTraceOn() && s_mapOracleValid;
+                            if ( oracle ) { g_mapSteerRec = true; g_mapSteerHash = UiRegion::kFnvSeed; }
+#endif
+                            GFX::Engine.ProcessDrawSeq(lstnode->cmdCommands, &lstnode->cmdInclude);
+                            lstnode->postDraw(yw);
+                            GFX::Engine.MapVerifyEnd();
+#ifndef __ANDROID__
+                            if ( oracle )
+                            {
+                                g_mapSteerRec = false;
+                                s_mapOracleSamples++;
+                                if ( g_mapSteerHash != s_mapOracleLast && ++s_mapOracleMiss <= 20 )
+                                    printf("map-oracle: a reused frame whose fresh drawing draws steered things elsewhere (KEPT DRAWING SHOWN, wrong)\n");
+                            }
+#endif
+                        }
+#endif
+                    };
+                    if ( rs == 0 )
+                    {
+                        MapProjection(yw);   // the map's last drawing is in place; restore its picking fields
+                        mapVerify();
+                    }
+                    else
+                    {
+                        // the unit layer (postDraw) clears and rebuilds t1_cmdbuf_3, which the window/sector layer
+                        // includes: a probe drawing starts from the stream this drawing started from
+                        static CmdStream inc3;
+                        bool inc3Ok = false;   // (no memory for the copy: no probe drawings, drawn as before)
+                        if ( isMap && GFX::Engine.MapProbeMayFollow() )
+                        {
+                            try { inc3 = robo_map.t1_cmdbuf_3; inc3Ok = true; }
+                            catch ( const std::bad_alloc & ) { CmdStream().swap(inc3); }
+                        }
+#if defined(UA_TEST_HOOKS) && !defined(__ANDROID__)
+                        const bool oracleRec = isMap && MapTraceOn();   // (the steered coordinates of this real drawing)
+                        if ( oracleRec ) { g_mapSteerRec = true; g_mapSteerHash = UiRegion::kFnvSeed; }
+#endif
+                        if ( rs == 1 )
+                        {
+                            GFX::Engine.ProcessDrawSeq(lstnode->cmdCommands, &lstnode->cmdInclude);
+                            if ( isMap )
+                                GFX::Engine.RegionLayerDone();
+                        }
 
-                    if ( lstnode->postDraw )
-                        lstnode->postDraw(yw);
+                        if ( lstnode->postDraw )
+                            lstnode->postDraw(yw);
+#if defined(UA_TEST_HOOKS) && !defined(__ANDROID__)
+                        if ( oracleRec ) { g_mapSteerRec = false; s_mapOracleLast = g_mapSteerHash; s_mapOracleValid = true; }
+#endif
+
+                        if ( isMap )
+                        {
+                            GFX::Engine.RegionDrawn();
+                            // its probe drawings, when units' markers were drawn under it lately (gfx.h WinProbeBegin)
+                            if ( !inc3Ok )
+                                GFX::Engine.WinProbeAbort(GFX::GFXEngine::kMapProbe);
+                            while ( GFX::Engine.WinProbeBegin(GFX::GFXEngine::kMapProbe) )
+                            {
+                                try { robo_map.t1_cmdbuf_3 = inc3; }
+                                catch ( const std::bad_alloc & ) { GFX::Engine.WinProbeAbort(GFX::GFXEngine::kMapProbe); }
+                                GFX::Engine.ProcessDrawSeq(lstnode->cmdCommands, &lstnode->cmdInclude);
+                                lstnode->postDraw(yw);
+                                GFX::Engine.WinProbeEnd(GFX::GFXEngine::kMapProbe);
+                            }
+                            if ( rs == 2 )
+                                mapVerify();
+                        }
+                    }
                 }
+            }
+            if ( wsT0 )
+            {
+                GFX::Engine.Screen();   // its queued fills
+                WinStatsAdd(WinStatsName(lstnode), (SDL_GetPerformanceCounter() - wsT0) * 1000.0 / SDL_GetPerformanceFrequency(), false);
             }
         }
         PadPage::Draw(yw); // CONTROLLER BUTTONS page over the in-mission menu
+        if ( !s_menuNotice1.empty() )
+        {
+            if ( exit_menu.IsOpen() )
+                LookSwitch::DrawNoticeBox(yw, s_menuNotice1, s_menuNotice2, exit_menu.y + exit_menu.h + yw->_fontH / 2);
+            else
+                s_menuNotice1.clear(); // the menu was closed: read, gone (the message log keeps it)
+        }
+        LookSwitch::DrawBench(yw);                // the first-start benchmark's caption
+        yw_DrawFps(yw);                           // Options > Show frame rate (off: one test)
         UA_VR_HUD_LAP(HUD_WINDOWS);
 
         if ( yw->_userUnit->_status != BACT_STATUS_DEAD )
@@ -3715,7 +5162,19 @@ void sb_0x4d7c08__sub0(NC_STACK_ypaworld *yw)
         }
         UA_VR_HUD_LAP(HUD_MARKERS);
         draw_tooltip(yw);
-        GFX::Engine.ProcessDrawSeq(up_panel.cmdCommands, &up_panel.cmdInclude);
+        // the cards last: placed clear of this frame's message lines, frame rate, caption and tooltip (yw_CardAvoidBoxes)
+        LookSwitch::Draw(yw, exit_menu.IsOpen() || yw_MenuHoldsMission(yw)); // the look switch hint (first mission starts); not over a menu or its question
+        Newcomer::Frame(yw, exit_menu.IsOpen() || yw_MenuHoldsMission(yw) || PadPage::IsOpen() || ReportBox::IsOpen()); // beginner tip cards (training missions; off: one test); held back while Send Feedback is open
+        {
+            const uint64_t wsT0 = WinStatsOn() ? (GFX::Engine.Screen(), SDL_GetPerformanceCounter()) : 0;
+            if ( !WinDrawRetained(&up_panel) )
+                GFX::Engine.ProcessDrawSeq(up_panel.cmdCommands, &up_panel.cmdInclude);
+            if ( wsT0 )
+            {
+                GFX::Engine.Screen();
+                WinStatsAdd("energy", (SDL_GetPerformanceCounter() - wsT0) * 1000.0 / SDL_GetPerformanceFrequency(), true);
+            }
+        }
 #ifdef UA_VR_ENABLED
         // in a vehicle the tool bar floats over the moving world on the VR panel
         // (and over the dash below it); a dark backing keeps its thin icons readable.
@@ -5305,7 +6764,7 @@ void  ypaworld_func64__sub7__sub2(NC_STACK_ypaworld *yw, TInputState *inpt)
                 {
                     if ( exit_menu.IsClosed() )
                         ypaworld_func64__sub7__sub2__sub8(yw);
-                    else
+                    else if ( !DskEscBack(yw) )   // the Settings page: back to the menu, not to the mission
                         ypaworld_func64__sub7__sub2__sub9(yw);
                 }
 
@@ -5408,7 +6867,21 @@ void sub_4E1D6C(NC_STACK_ypaworld *yw, CmdStream *cur, int x, int y, uint8_t ico
 
     if ( !a8.empty() )
     {
-        FontUA::select_tileset(cur, 31);
+        // TV mode: the numbers in white in the interface's text font (the one the tooltips use, about
+        // twice as tall as the energy bar's own 5 px figures), at the same place and centred in the 15 px
+        // panel (the energy icons' line height), so they can be read across the room. Without that font
+        // (none loaded): the game's 10 px on-screen figures. TV mode off: the 1998 font, as always.
+        if ( GFX::Engine.TvMode() && GFX::Engine.TextWidth("0") >= 0 )
+        {
+            FontUA::select_tileset(cur, 30);
+            FontUA::set_center_xpos(cur, x + up_panel.field_1DC + 4);
+            FontUA::set_ypos(cur, 0);
+            FontUA::set_txtColor(cur, 255, 255, 255);
+            FontUA::copy_position(cur);
+            FontUA::add_txt(cur, up_panel.field_1E4, 1, a8);
+            return;
+        }
+        FontUA::select_tileset(cur, GFX::Engine.TvMode() ? 15 : 31);
 
         FontUA::set_center_xpos(cur, x + up_panel.field_1DC + 4);
         FontUA::set_ypos(cur, 0);
@@ -7252,6 +8725,15 @@ void sub_4DA8DC(NC_STACK_ypaworld *yw, CmdStream *cur, int a4, int a3, const std
 
 
 
+void ypaworld_func64__sub7__sub6__sub3(NC_STACK_ypaworld *yw, int a2, int a4);
+
+// the controller settings page under the CONTROLLER BUTTONS page: its rows follow a change made there
+void yw_DskRefreshUnderPadPage(NC_STACK_ypaworld *yw)
+{
+    if ( DesktopMenu() && s_dskPage == 1 && exit_menu.IsOpen() )
+        ypaworld_func64__sub7__sub6__sub3(yw, 0, 0);
+}
+
 void ypaworld_func64__sub7__sub6__sub3(NC_STACK_ypaworld *yw, int a2, int a4)
 {
     exit_menu.itemBlock.clear();
@@ -7280,11 +8762,15 @@ void ypaworld_func64__sub7__sub6__sub3(NC_STACK_ypaworld *yw, int a2, int a4)
 
     if ( DesktopMenu() )
     {
-        // rows of the current page; bit (0x100 << (id - 8)) = disabled / pressed
-        for (int r = 0; r < s_dskRows; r++)
+        // rows of the current page in their order; bit (0x100 << (id - 8)) = disabled / pressed
+        for (int r = 0; r < s_dskRows && r < (int)s_dskOrder.size(); r++)
         {
-            const int bit = 0x100 << r;
-            sub_4DA8DC(yw, &exit_menu.itemBlock, s_dskPage ? 0 : (a4 & bit), a2 & bit, DskLabel(yw, 8 + r));
+            const int id = s_dskOrder[r];
+            const int bit = 0x100 << (id - 8);
+            if ( s_dskPage == 1 && id - 8 >= DSK_HINT )
+                VRPauseHeaderLine(yw, &exit_menu.itemBlock, DskLabel(yw, id)); // a hint row: text, no button
+            else
+                sub_4DA8DC(yw, &exit_menu.itemBlock, s_dskPage ? 0 : (a4 & bit), a2 & bit, DskLabel(yw, id));
         }
         exit_menu.ItemsPostLayout(yw, &exit_menu.itemBlock, 0, "xyz");
         FontUA::set_end(&exit_menu.itemBlock);
@@ -7303,10 +8789,324 @@ void ypaworld_func64__sub7__sub6__sub3(NC_STACK_ypaworld *yw, int a2, int a4)
 }
 
 
+#if defined(UA_TEST_HOOKS) && !defined(__ANDROID__)
+// Test aid (test builds only: it can change the mission): UA_WIN_AT=<frame>:<what>[,<frame>:<what>...]
+// at the n-th mission frame: finder / log open the Squadron manager / Messages window at its
+// saved size, finderbig / logbig open it enlarged (wide, all rows; findercenter: over the
+// screen centre), menu opens the Paused menu,
+// build opens the vehicle build list, close closes the finder and the log, scroll scrolls the
+// finder one row, select selects the next squad in it, confirm opens the Restart Mission question
+// over the mission (cancel answers Cancel, confirmok answers OK), menuoff closes the Paused menu, hudoff turns the vehicle HUD off, logcenter centres the Messages
+// window, die destroys the vehicle the player sits in (diecap: as its
+// blinking caption's on phase starts; closeondeath closes the finder and the log that frame), glyphfail<N> / sheetfail<N> make the next
+// N glyph renders / sheet lookups fail, f12 presses F12 through
+// SDL, snapb saves the frame on screen (UA_SHOT_DIR), squad<N> gives the host station a new squad
+// of N units (vehicle of its first squad), squads<N> gives it N new squads of 2, hover marks a unit
+// whose marker lies on the open Squadron manager as under the mouse on every frame (its
+// marker and life bar are drawn under the window; hoveroff stops it), mappan moves the open map's view a little every
+// frame (as following a moving unit does; mappanoff stops it). Inert unless set.
+static void WinDevAid(NC_STACK_ypaworld *yw)
+{
+    static int init = 0, frames = 0;
+    static std::vector<std::pair<int, std::string>> steps;
+    if ( !init )
+    {
+        init = 1;
+        if ( const char *v = getenv("UA_WIN_AT") )
+            for (const char *c = v; c && *c; )
+            {
+                int f = 0;
+                char what[32] = {0};
+                if ( sscanf(c, "%d:%31[a-z0-9]", &f, what) == 2 )
+                    steps.push_back({f, what});
+                c = strchr(c, ',');
+                if ( c ) c++;
+            }
+    }
+    if ( steps.empty() )
+        return;   // (called from the mission HUD drawing: mission frames only, paused or not)
+    frames++;
+    static bool dieOnCaption = false;
+    static int snapAfterDeath = 0;
+    static bool closeOnDeath = false;
+    if ( dieOnCaption && yw->_userUnit && yw->_userUnit != yw->_userRobo && (yw->_timeStamp / 500 & 1) && yw->_timeStamp % 500 < 120 )
+    {
+        dieOnCaption = false;
+        bact_arg84 a;
+        a.energy = -(yw->_userUnit->_energy + 100000);
+        a.unit = NULL;
+        yw->_userUnit->ModifyEnergy(&a);
+        printf("[WIN_AT] mission frame %d: vehicle destroyed at the caption's on phase (game time %d ms)\n", frames, (int)yw->_timeStamp);
+        snapAfterDeath = 6;
+    }
+    if ( closeOnDeath && yw->_userUnit && yw->_userUnit->_status == BACT_STATUS_DEAD && (yw->_timeStamp / 500 & 1) )
+    {
+        // the frame the destruction caption first shows: the windows close in that same frame (before it draws)
+        closeOnDeath = false;
+        yw->GuiWinClose(&squadron_manager);
+        yw->GuiWinClose(&info_log);
+        printf("[WIN_AT] mission frame %d: windows closed as the destruction caption shows\n", frames);
+    }
+    static bool pan = false;
+    if ( pan && robo_map.IsOpen() )
+    {
+        // "mappan": the map's view moves a little every frame, as when it follows a moving unit
+        robo_map.field_1D8 += 3.0f;
+        sub_4C1814(yw, robo_map.field_1CC - robo_map.field_244, robo_map.field_1D2);
+    }
+    static bool hover = false;
+    if ( hover && yw->_userRobo && squadron_manager.IsOpen() )
+    {
+        // "hover": as if the mouse rested on a unit whose marker lies on the Squadron
+        // Manager: its cursor marker and life bar are drawn under the window every frame (as on a desktop
+        // whose mouse rests on a unit beside a big window)
+        NC_STACK_ypabact *pick = NULL;
+        int seen = 0, px = 0, py = 0;
+        auto onWindow = [&](NC_STACK_ypabact *b) {
+            const vec3d d = b->_position - yw->_viewerPosition;
+            mat3x3 m = yw->_viewerRotation;
+            GFX::Engine.matrixAspectCorrection(m, false);
+            const float x = m.m00 * d.x + m.m01 * d.y + m.m02 * d.z, y = m.m10 * d.x + m.m11 * d.y + m.m12 * d.z;
+            const float z = m.m20 * d.x + m.m21 * d.y + m.m22 * d.z;
+            if ( z <= 30.0f )
+                return false;
+            const int sx = (int)((x / z * 0.5f + 0.5f) * yw->_screenSize.x), sy = (int)((y / z * 0.5f + 0.5f) * yw->_screenSize.y);
+            if ( x > -z && x < z && y > -z && y < z )
+            {
+                seen++;
+                px = sx;
+                py = sy;
+            }
+            return sx > squadron_manager.x && sx < squadron_manager.x + squadron_manager.w && sy > squadron_manager.y &&
+                   sy < squadron_manager.y + squadron_manager.h;
+        };
+        std::function<void(NC_STACK_ypabact *)> visit = [&](NC_STACK_ypabact *b) {
+            if ( b != yw->_userRobo && b != yw->_userUnit && b->_status != BACT_STATUS_DEAD && b->_bact_type != BACT_TYPES_MISSLE &&
+                 onWindow(b) && !pick )
+                pick = b;
+            for ( NC_STACK_ypabact *k : b->_kidList )
+                visit(k);
+        };
+        for ( NC_STACK_ypabact *r : yw->_unitsList )
+            visit(r);
+        if ( pick )
+        {
+            yw->_bactOnMouse = pick;
+            yw->_guiActFlags |= 0x20;
+        }
+        if ( frames % 600 == 0 )
+            printf("[WIN_AT] mission frame %d: hover %s (%d units on screen, last at %d,%d)\n", frames,
+                   pick ? "on a unit under the window" : "found no unit under the window", seen, px, py);
+    }
+    if ( snapAfterDeath > 0 )
+    {
+        // the frames on screen right after (a one-frame leftover shows here)
+        snapAfterDeath--;
+        GFX::Engine.SaveScreenshot(fmt::sprintf("death-%05d", frames));
+    }
+    for (const auto &st : steps)
+    {
+        if ( st.first != frames )
+            continue;
+        const std::string &w = st.second;
+        if ( w == "mappan" || w == "mappanoff" )
+        {
+            pan = w == "mappan";
+            printf("[WIN_AT] mission frame %d: map view %s\n", frames, pan ? "moving every frame" : "still");
+            continue;
+        }
+        if ( w == "hover" || w == "hoveroff" )
+        {
+            hover = w == "hover";
+            printf("[WIN_AT] mission frame %d: %s\n", frames, hover ? "a unit on the Squadron Manager hovered every frame" : "hover off");
+            continue;
+        }
+        GuiList *list = NULL;
+        if ( w == "finder" || w == "finderbig" || w == "findercenter" )
+            list = &squadron_manager;
+        else if ( w == "log" || w == "logbig" )
+            list = &info_log;
+        if ( list )
+        {
+            if ( w == "finderbig" || w == "logbig" || w == "findercenter" )
+            {
+                // enlarged: tall and wide, beside the screen centre (findercenter: over it)
+                list->entryWidth = std::min((int)list->maxEntryWidth, yw->_screenSize.x * (w == "findercenter" ? 45 : 40) / 100);
+                list->shownEntries = list->maxShownEntries;
+                const int avail = yw->_screenSize.y - yw->_upScreenBorder - yw->_downScreenBorder - 2 * yw->_fontH;
+                if ( list->entryHeight > 0 )
+                    list->shownEntries = std::max((int)list->minShownEntries, std::min((int)list->shownEntries, avail / list->entryHeight));
+                list->SetRect(yw, list == &squadron_manager ? yw->_screenSize.x / (w == "findercenter" ? 20 : 40) : yw->_screenSize.x * 11 / 20,
+                              yw->_upScreenBorder + yw->_fontH);
+            }
+            yw->GuiWinOpen(list);
+            yw->GuiWinToFront(list);
+        }
+        else if ( w == "menu" )
+        {
+            if ( exit_menu.IsClosed() )
+                ypaworld_func64__sub7__sub2__sub8(yw);
+        }
+        else if ( w == "build" )
+        {
+            if ( gui_lstvw.IsClosed() )
+            {
+                yw->GuiWinOpen(&gui_lstvw);
+                gui_lstvw.listFlags |= (GuiList::GLIST_FLAG_IN_SELECT | GuiList::GLIST_FLAG_NO_SCROLL);
+                bzda.field_1D0 = bzda.field_8E0 <= bzda.field_8F8 ? 16 : 2;
+            }
+        }
+        else if ( w == "confirm" )
+        {
+            // the Paused menu's Restart Mission row: its "really?" box (the in-mission confirm box)
+            dword_5C8B78 = 11;
+            if ( sub_4C885C() != 3 )
+                yw->GuiWinClose(&exit_menu);
+            yw->sb_0x4c87fc(Locale::Text::Advanced(Locale::ADV_RLYRESTART), &exit_menu);
+        }
+        else if ( !w.compare(0, 9, "glyphfail") || !w.compare(0, 9, "sheetfail") )
+        {
+            // the next N glyph renders / hi-density sheet lookups fail (as a short memory shortage would)
+            const int nf = std::max(1, atoi(w.c_str() + 9));
+            GFX::Engine.ArmDrawFail(w[0] == 'g' ? nf : 0, w[0] == 's' ? nf : 0);
+        }
+        else if ( w == "hudoff" )
+            yw->_hud.field_0 = 0;   // the vehicle HUD (radar, sight) off, as its key does
+        else if ( w == "logcenter" )
+        {
+            info_log.SetRect(yw, yw->_screenSize.x / 2 - info_log.w / 2, yw->_screenSize.y / 2 - info_log.h / 2);
+            yw->GuiWinOpen(&info_log);
+            yw->GuiWinToFront(&info_log);
+        }
+        else if ( w == "diecap" )
+            dieOnCaption = true;
+        else if ( w == "closeondeath" )
+            closeOnDeath = true;   // close the finder and the log the frame the destruction caption shows   // die as the blinking caption's "on" phase starts (below)
+        else if ( w == "die" )
+        {
+            // the vehicle the player sits in is destroyed (its blinking caption shows; the windows close)
+            if ( yw->_userUnit && yw->_userUnit != yw->_userRobo )
+            {
+                bact_arg84 a;
+                a.energy = -(yw->_userUnit->_energy + 100000);
+                a.unit = NULL;
+                yw->_userUnit->ModifyEnergy(&a);
+            }
+        }
+        else if ( w == "f12" )
+        {
+            // a real F12 press through SDL (Send Feedback's default key)
+            SDL_Event e;
+            memset(&e, 0, sizeof(e));
+            e.type = SDL_KEYDOWN;
+            e.key.keysym.scancode = SDL_SCANCODE_F12;
+            e.key.keysym.sym = SDLK_F12;
+            SDL_PushEvent(&e);
+            e.type = SDL_KEYUP;
+            SDL_PushEvent(&e);
+        }
+        else if ( w == "snapb" )
+            GFX::Engine.SaveScreenshot(fmt::sprintf("winat-%05d", frames));   // the frame on screen now
+        else if ( w == "menuoff" )
+        {
+            if ( exit_menu.IsOpen() )
+                ypaworld_func64__sub7__sub2__sub9(yw);
+        }
+        else if ( w == "confirmok" )
+        {
+            if ( lstvw2.IsOpen() )
+            {
+                yw->GuiWinClose(&lstvw2);   // as its OK button: the question's action (Restart: the mission again)
+                dword_5BAF9C = 1;
+            }
+        }
+        else if ( w == "cancel" )
+        {
+            if ( lstvw2.IsOpen() )
+            {
+                yw->GuiWinClose(&lstvw2);   // as its Cancel button
+                dword_5BAF9C = 2;
+            }
+        }
+        else if ( w == "close" )
+        {
+            yw->GuiWinClose(&squadron_manager);
+            yw->GuiWinClose(&info_log);
+        }
+        else if ( w == "scroll" )
+        {
+            if ( squadron_manager.firstShownEntries + squadron_manager.shownEntries < squadron_manager.numEntries )
+                squadron_manager.firstShownEntries++;
+        }
+        else if ( w == "select" )
+        {
+            NC_STACK_ypabact *next = NULL, *first = NULL;
+            bool seen = false;
+            for (NC_STACK_ypabact *b : squadron_manager.squads)
+            {
+                if ( !b || b == yw->_userRobo )
+                    continue;
+                if ( !first ) first = b;
+                if ( seen ) { next = b; break; }
+                if ( b->_commandID == yw->_activeCmdrID ) seen = true;
+            }
+            if ( !next ) next = first;
+            if ( next )
+                yw->_activeCmdrID = next->_commandID;
+        }
+        else if ( !w.compare(0, 5, "squad") )
+        {
+            NC_STACK_yparobo *robo = dynamic_cast<NC_STACK_yparobo *>(yw->_userRobo);
+            const bool many = !w.compare(0, 6, "squads");
+            const int n = std::max(1, std::min(24, atoi(w.c_str() + (many ? 6 : 5))));
+            int vid = -1;
+            if ( robo )
+                for (NC_STACK_ypabact *k : robo->GetKidList())
+                    if ( k && k->_bact_type != BACT_TYPES_GUN ) { vid = k->_vehicleID; break; }
+            if ( robo && vid >= 0 )
+                for (int i = 0; i < (many ? n : 1); i++)
+                {
+                    vec3d pos = robo->_position;
+                    pos.x += 300.0 * ((i % 5) - 2);
+                    pos.z += 300.0 * (i / 5 + 1);
+                    robo->MakeSquad(std::vector<int>(many ? 2 : n, vid), pos, true);
+                }
+        }
+        printf("[WIN_AT] mission frame %d: %s (finder %d,%d %dx%d, %d squads; log %d,%d %dx%d; screen %dx%d; host station at %.0f,%.0f)\n",
+               frames, w.c_str(), squadron_manager.x, squadron_manager.y, squadron_manager.w, squadron_manager.h,
+               (int)squadron_manager.numEntries, info_log.x, info_log.y, info_log.w, info_log.h, yw->_screenSize.x, yw->_screenSize.y,
+               yw->_userRobo ? yw->_userRobo->_position.x : 0.0f, yw->_userRobo ? yw->_userRobo->_position.z : 0.0f);
+    }
+}
+#endif
+
+
 void NC_STACK_ypaworld::ypaworld_func64__sub7__sub6(TInputState *inpt)
 {
     if ( DesktopMenu() )
+    {
         DskDevAid(this);
+        HelpDevAid(this);
+        // TV mode's pad pointer while the menu holds the mission, and on the Settings page in a network game too
+        // (the menu does not hold the mission there); the won question has its own keys
+        NC_STACK_winp::SetPadPointer((yw_MenuHoldsMission(this) || (s_dskPage == LiveSettings::PAGE_LIVE && exit_menu.IsOpen())) &&
+                                     s_dskPage != 2);
+    }
+
+    // a mission started from its won state: ask once, right away (save_safety.h)
+    if ( DesktopMenu() && _askReplayNow && !_isNetGame && _levelInfo.State == TLevelInfo::STATE_PLAYING && sub_4C885C() != 3 )
+    {
+        _askReplayNow = false;
+        WonOpenQuestion(this);
+    }
+    if ( DesktopMenu() )
+    {
+        DskLayout(this); // the REPLAY FROM START row comes and goes with the mission
+        WonDevAid(this);
+        if ( s_dskPage == 2 && exit_menu.IsOpen() )
+            WonKeys(this, inpt);
+        DskLiveKeys(this, inpt);
+    }
 
     if ( exit_menu.IsClosed() )
     {
@@ -7381,6 +9181,16 @@ void NC_STACK_ypaworld::ypaworld_func64__sub7__sub6(TInputState *inpt)
             case 13:
                 _helpURL = _helpSavedURL;
                 _helpSavedURL.clear();
+                HelpPauseMission(this);
+                break;
+
+            case kConfirmReplay:
+                WonReplayFresh(this, "menu row");
+                break;
+
+            case kConfirmRestart:
+                // RESTART NOW: the mission is kept and comes back after the new start (look_switch.h)
+                LookSwitch::RestartForLook(this);
                 break;
 
             default:
@@ -7393,6 +9203,20 @@ void NC_STACK_ypaworld::ypaworld_func64__sub7__sub6(TInputState *inpt)
         {
             dword_5BAF9C = 0;
         }
+    }
+
+    if ( DesktopMenu() && s_wonPending >= 0 )
+    {
+        const int row = s_wonPending;
+        s_wonPending = -1;
+        if ( row == WON_COUNT )
+        {
+            if ( exit_menu.IsOpen() )
+                ypaworld_func64__sub7__sub2__sub9(this);
+            WonReplayFresh(this, s_wonHow);
+        }
+        else
+            WonChoose(this, row, s_wonHow);
     }
 
     if ( exit_menu.IsClosed() )
@@ -7415,8 +9239,27 @@ void NC_STACK_ypaworld::ypaworld_func64__sub7__sub6(TInputState *inpt)
         if ( _userUnit->_status == BACT_STATUS_DEAD )
             a4 |= 0x200;
 
+        // a practice replay cannot be saved: its progress is never kept (save_safety.h)
+        if ( _practiceReplay )
+            a4 |= 0x200;
+
         if ( _isNetGame )
             a4 |= 0xE00;
+
+        // look switch rows (main page 14, 15): off where the look can't switch (multiplayer, no Reforge pack)
+        if ( DesktopMenu() && !s_dskPage && (!LookSwitch::Available(this) || _userUnit->_status == BACT_STATUS_DEAD) )
+            a4 |= (0x100 << 6) | (0x100 << 7);
+#ifndef __ANDROID__
+        // KEEP THIS LOOK (main page 17): only while the look on screen is not the player's own
+        if ( DesktopMenu() && !s_dskPage && !LookSwitch::KeepAvailable(this) )
+            a4 |= 0x100 << 9;
+#endif
+        // the main page leaves the rows that are off out (src/pause_menu.h): lay it out again when that changes
+        if ( DesktopMenu() && !s_dskPage && (uint32_t)(a4 >> 8) != s_dskOff )
+        {
+            s_dskOff = (uint32_t)(a4 >> 8);
+            DskLayout(this);
+        }
 
         if ( inpt->ClickInf.selected_btn == &exit_menu )
         {
@@ -7454,17 +9297,56 @@ void NC_STACK_ypaworld::ypaworld_func64__sub7__sub6(TInputState *inpt)
                 selId = -1; // handled: skip the original ids 8..12 below
             }
 #endif
-            // desktop: the controller page's rows and the main page's CONTROLLER SETTINGS
-            if ( DesktopMenu() && selId >= 8 && selId < 8 + s_dskRows && (s_dskPage || selId == 13) )
+            // desktop: the controller page's rows and the main page's CONTROLLER SETTINGS, LOOK rows,
+            // REPLAY FROM START; the won-mission question page (titles are not buttons)
+            if ( DesktopMenu() && selId >= 8 && DskShown(selId) && (s_dskPage || selId >= 13) )
             {
-                if ( winpt->flag & (TClickBoxInf::FLAG_BTN_DOWN | TClickBoxInf::FLAG_BTN_HOLD) )
+                const bool off = (!s_dskPage && (a4 & (0x100 << (selId - 8)))) ||
+                                 (s_dskPage == 2 && (selId == 8 + WON_TITLE || selId == 8 + WON_NOTE));
+                if ( !off && (winpt->flag & (TClickBoxInf::FLAG_BTN_DOWN | TClickBoxInf::FLAG_BTN_HOLD)) )
                     a2 |= 0x100 << (selId - 8);
-                if ( winpt->flag & TClickBoxInf::FLAG_BTN_UP )
+                if ( !off && (winpt->flag & TClickBoxInf::FLAG_BTN_UP) )
                 {
-                    if ( s_dskPage )
+                    if ( s_dskPage == 1 )
                         DskSettingClick(this, selId);
-                    else
+                    else if ( s_dskPage == 2 )
+                        WonChoose(this, selId - 8, "mouse");
+                    else if ( s_dskPage == LiveSettings::PAGE_LIVE )
+                        DskLiveClick(this, selId);
+                    else if ( selId == 13 )
                         DskSetPage(this, 1);
+                    else if ( selId == PauseMenu::ID_SETTINGS && UA_LIVE_SETTINGS && selId < 8 + kDskMainRows )
+                        DskSetPage(this, LiveSettings::PAGE_LIVE);
+                    else if ( selId == 16 )
+                        LookSwitch::ToggleHint();
+                    else if ( selId == 17 )
+                    {
+                        // KEEP THIS LOOK: saved now; the interface follows only after a restart: ask
+                        if ( LookSwitch::KeepFromMenu(this) )
+                            OpenRestartBox();
+                        else
+                            ypaworld_func64__sub7__sub2__sub9(this);
+                    }
+                    else if ( selId == PauseMenu::ID_FEEDBACK && selId < 8 + kDskMainRows )
+                    {
+                        // SEND FEEDBACK: the menu closes (not in the screenshot), then the box opens
+                        ypaworld_func64__sub7__sub2__sub9(this);
+                        ReportBox::Open(this, "menu");
+                    }
+                    else if ( selId == kDskReplayId && DskMainRows(this) > kDskMainRows )
+                    {
+                        // REPLAY FROM START: confirmed like the 1998 RESTART row
+                        dword_5C8B78 = kConfirmReplay;
+                        if ( sub_4C885C() != 3 )
+                            GuiWinClose( &exit_menu );
+                        sb_0x4c87fc( Locale::Text::Advanced(Locale::ADV_RLYREPLAY), &exit_menu );
+                    }
+                    else
+                    {
+                        // LOOK / COMPARE SCREENSHOT: close the menu (it must not be in the picture), act next frame
+                        LookSwitch::Request(selId == 14 ? LookSwitch::ACT_TOGGLE : LookSwitch::ACT_COMPARE);
+                        ypaworld_func64__sub7__sub2__sub9(this);
+                    }
                 }
                 selId = -1; // handled: skip the original ids 8..12 below
             }
@@ -7559,6 +9441,8 @@ void NC_STACK_ypaworld::ypaworld_func64__sub7__sub6(TInputState *inpt)
                 break;
             }
         }
+        if ( DesktopMenu() && s_dskPage == 2 )
+            a2 |= 0x100 << s_wonFocus; // the row Enter / A would choose
         exit_menu.InputHandle(this, inpt);
         exit_menu.Formate(this);
 
@@ -7606,7 +9490,14 @@ void ypaworld_func64__sub7__sub4__sub0__sub0(NC_STACK_ypaworld *yw, CmdStream *c
 
     FontUA::store_u8(cur, 98);
 
-    sub_451714(yw->_guiTiles[v8], cur, Locale::Text::Common(Locale::CMN_OK), dword_5BAFA0 - 2 * yw->_fontBorderW, 32);
+    // RESTART NOW / LATER; when a translation does not fit the 1998 box's buttons, its own short OK / CANCEL (the
+    // question above already says what OK does)
+    const int capW = dword_5BAFA0 - 2 * yw->_fontBorderW;
+    const bool restartBox = dword_5C8B78 == kConfirmRestart &&
+                            yw->_guiTiles[v8]->GetWidth(Locale::Text::Advanced(Locale::ADV_RESTART_NOW)) <= capW &&
+                            yw->_guiTiles[v8]->GetWidth(Locale::Text::Advanced(Locale::ADV_RESTART_LATER)) <= capW;
+    sub_451714(yw->_guiTiles[v8], cur, restartBox ? Locale::Text::Advanced(Locale::ADV_RESTART_NOW) : Locale::Text::Common(Locale::CMN_OK),
+               dword_5BAFA0 - 2 * yw->_fontBorderW, 32);
 
     FontUA::unset_flag(cur, 0x10);
 
@@ -7632,7 +9523,8 @@ void ypaworld_func64__sub7__sub4__sub0__sub0(NC_STACK_ypaworld *yw, CmdStream *c
 
     FontUA::store_u8(cur, 98);
 
-    sub_451714(yw->_guiTiles[v8], cur, Locale::Text::Common(Locale::CMN_CANCEL), dword_5BAFA0 - 2 * yw->_fontBorderW, 32);
+    sub_451714(yw->_guiTiles[v8], cur, restartBox ? Locale::Text::Advanced(Locale::ADV_RESTART_LATER) : Locale::Text::Common(Locale::CMN_CANCEL),
+               dword_5BAFA0 - 2 * yw->_fontBorderW, 32);
 
     FontUA::unset_flag(cur, 0x10);
 
@@ -7678,7 +9570,19 @@ void NC_STACK_ypaworld::ypaworld_func64__sub7__sub4(TInputState *inpt)
 
         int a1_1 = 0;
 
-        if ( _kbdLastKeyHit == Input::KC_RETURN )
+        // dev aid: UA_RESTART_ANSWER=now|later[:<frames>] answers RESTART NOW TO FINISH? after that many frames (60)
+        static int restartAskFrames = 0;
+        restartAskFrames = dword_5C8B78 == kConfirmRestart ? restartAskFrames + 1 : 0;
+        const char *restartAns = getenv("UA_RESTART_ANSWER");
+        if ( restartAns && restartAns[0] && restartAskFrames > 0 &&
+             restartAskFrames >= (strchr(restartAns, ':') ? atoi(strchr(restartAns, ':') + 1) : 60) )
+        {
+            printf("[SEQ] dev aid: in-mission restart box answered %s\n", strncmp(restartAns, "now", 3) ? "later" : "now");
+            GuiWinClose( &lstvw2 );
+            dword_5BAF9C = strncmp(restartAns, "now", 3) ? 2 : 1;
+            restartAskFrames = 0;
+        }
+        else if ( _kbdLastKeyHit == Input::KC_RETURN )
         {
             GuiWinClose( &lstvw2 );
 
@@ -8750,6 +10654,10 @@ void NC_STACK_ypaworld::VoiceMessagePlayMsg(NC_STACK_ypabact *unit, int priority
         {
             if ( !unit )
                 unit = _userRobo;
+            // no unit to speak for and no player Host Station (a level taken down while a saved game is refused
+            // half-read): no voice line
+            if ( !unit && msgvals.v1 == 1 )
+                return;
             
             int vo_type = msgvals.type;
 
@@ -8820,6 +10728,7 @@ void sb_0x4d7c08__sub0__sub0(NC_STACK_ypaworld *yw)
         }
     }
 
+    s_msgLinesBox = DisplayLayout::Box();   // no lines drawn (yet) this frame
     if ( sb_0x4d7c08__sub0__sub0__sub0(yw) )
         return;
 
@@ -8834,7 +10743,58 @@ void sb_0x4d7c08__sub0__sub0(NC_STACK_ypaworld *yw)
         v10 = 10;
 
     FontUA::select_tileset(&buf, 15);
-    FontUA::set_ypos(&buf, up_panel.field_1CC + yw->_fontH / 2);
+    // the lines start under the top bar at x 16 (1998); an open Map / Squadron / Messages window there would
+    // have them drawn over its title and contents: they go right of it (or below it) instead. Not in VR (its
+    // panel layout is its own).
+    int tickX = 16, tickY = up_panel.field_1CC + yw->_fontH / 2;
+#ifdef UA_VR_ENABLED
+    if ( !VR::Active() && !GFX::Engine.VRMode() )
+#else
+    if ( !GFX::Engine.VRMode() )
+#endif
+    {
+        DisplayLayout::Box wins[3];
+        const int n = yw_OpenHudWindows(wins, 3);
+        if ( n > 0 )
+        {
+            // the lines' real size: the widest of the messages shown and one row each
+            int rows = 0, widest = 0;
+            for (int k = 0, i = (info_log.msg_count - v10 + 64) % 64; k <= v10; k++, i = (i + 1) % 64)
+                if ( info_log.msgs[i].field_8 > 0 )
+                {
+                    rows++;
+                    widest = std::max(widest, (int)yw->_guiTiles[15]->GetWidth(info_log.msgs[i].txt));
+                }
+            DisplayLayout::Box spot;
+            const DisplayLayout::Box area(0, tickY, yw->_screenSize.x, yw->_screenSize.y - yw->_downScreenBorder - tickY);
+            // no clear spot: the 1998 place
+            if ( rows > 0 && DisplayFit::PlaceBox(DisplayLayout::Box(16, tickY, widest, rows * yw->_fontH), area, wins, n,
+                                                  yw->_fontH / 2 + 2, &spot) )
+            {
+                tickX = spot.x;
+                tickY = spot.y;
+            }
+        }
+    }
+    if ( yw_ShowFps() || Newcomer::Active() || LookSwitch::HintVisible() )
+    {
+        // where the lines go this frame, as drawn (the cards, drawn later this frame, keep clear of them; the frame
+        // rate, drawn before them, next frame)
+        int rows = 0, widest = 0;
+        for (int k = 0, i = (info_log.msg_count - v10 + 64) % 64; k <= v10; k++, i = (i + 1) % 64)
+            if ( info_log.msgs[i].field_8 > 0 )
+            {
+                rows++;
+                const int tw = GFX::Engine.TextWidth(info_log.msgs[i].txt);
+                widest = std::max(widest, tw >= 0 ? tw : (int)yw->_guiTiles[15]->GetWidth(info_log.msgs[i].txt));
+            }
+        if ( rows > 0 )
+        {
+            s_msgLinesBox = DisplayLayout::Box(tickX, tickY, widest, rows * yw->_fontH);
+            s_msgLinesFrame = s_cardFrame;
+        }
+    }
+    FontUA::set_ypos(&buf, tickY);
 
 
     int v11 = (info_log.msg_count - v10) % 64;
@@ -8898,7 +10858,7 @@ void sb_0x4d7c08__sub0__sub0(NC_STACK_ypaworld *yw)
 
             if ( v19 > 0 )
             {
-                FontUA::set_xpos(&buf, 16);
+                FontUA::set_xpos(&buf, tickX);
                 FontUA::set_txtColor(&buf, yw->_iniColors[64].r, yw->_iniColors[64].g, yw->_iniColors[64].b);
                 // Output ingame messages. From analyzer and other.
                 FontUA::TextRelWidthItem(yw->_guiTiles[15], &buf, v14->txt, v19, 4);
@@ -9990,6 +11950,15 @@ void sb_0x4d7c08__sub0__sub4(NC_STACK_ypaworld *yw)
                 msg = Locale::Text::Common(Locale::CMN_UNITDESTR);
         }
 
+        if ( !msg.empty() && (Newcomer::Active() || LookSwitch::HintVisible()) )
+        {
+            // its place while it is due, lit or not (the cards keep clear of it without following its blink)
+            const int tw = GFX::Engine.TextWidth(msg);
+            const int w = tw >= 0 ? tw : (int)yw->_guiTiles[15]->GetWidth(msg);
+            s_captionBox = DisplayLayout::Box((yw->_screenSize.x - w) / 2, yw->_screenSize.y / 2 - yw->_fontH / 2, w, yw->_fontH);
+            s_captionFrame = s_cardFrame;
+        }
+
         if ( !msg.empty() && yw->_timeStamp / 500 & 1 )
         {
             FontUA::select_tileset(&buf, 15);
@@ -11067,13 +13036,24 @@ int NC_STACK_ypaworld::ypaworld_func64__sub21__sub3()
     return 0;
 }
 
+// Shift-click routes (src/route_queue.h): the 1998 rules, plus Input Settings "Shift adds to route"
+// (off by default), with which every click made while Shift is down adds to the squad's route.
 int NC_STACK_ypaworld::ypaworld_func64__sub21__sub4(TInputState *arg, int a3)
 {
+#ifdef __ANDROID__
+    const bool appendOn = false; // desktop mouse orders only: the Quest app keeps the 1998 rules (an imported desktop profile too)
+#else
+    const bool appendOn = (_preferences & World::PREF_ROUTE_APPEND) != 0;
+#endif
+
     if ( !_makingWaypointsMode && arg->Buttons.Is(4) )
     {
         _makingWaypointsMode = true;
         _waypointCount = 0;
-        return a3;
+        // 1998: the frame that sees Shift go down only notes it; with the option on, a click
+        // in that same frame is a Shift-click too (and must never become a plain move order)
+        if ( !RouteQueue::ClickOnShiftDown(appendOn) )
+            return a3;
     }
 
     if ( _makingWaypointsMode && !(arg->Buttons.Is(4)) )
@@ -11084,29 +13064,79 @@ int NC_STACK_ypaworld::ypaworld_func64__sub21__sub4(TInputState *arg, int a3)
 
     if ( _makingWaypointsMode   &&   a3 == World::DOACTION_2 &&   arg->ClickInf.flag & TClickBoxInf::FLAG_LM_DOWN )
     {
-        if ( _waypointCount )
+        const NC_STACK_ypabact *cmdr = (_activeCmdrRemapIndex >= 0 && _activeCmdrRemapIndex < (int)_cmdrsRemap.size())
+                                       ? _cmdrsRemap[_activeCmdrRemapIndex] : NULL;
+        const bool on = appendOn && cmdr;
+        // option on: another squad selected while Shift stays down starts its own count and loop point
+        if ( on && _waypointCount && cmdr->_commandID != _waypointCmdrId )
+            _waypointCount = 0;
+
+        RouteQueue::Squad sq;
+        if ( cmdr )
         {
-            if ( (_firstWaypointPosition.XZ() - _cellMouseIsectPos.XZ()).length() < 100.0 )
-            {
-                _waypointCount++;
-                return World::DOACTION_WP_CYCLE;
-            }
-
-            _waypointCount++;
-
-            return World::DOACTION_WP_ADD;
+            sq.onRoute = (cmdr->_status_flg & BACT_STFLAG_WAYPOINT) != 0;
+            sq.loop = (cmdr->_status_flg & BACT_STFLAG_WAYPOINTCCL) != 0;
+            sq.count = cmdr->_waypoints_count;
+            sq.cellTarget = cmdr->_primTtype == BACT_TGT_TYPE_CELL;
+            // an attack: a unit target, or the 1998 ground path towards one (the enemy kept in _m_cmdID)
+            sq.attacking = cmdr->_primTtype == BACT_TGT_TYPE_UNIT || cmdr->_m_cmdID != 0;
         }
-        else
+        const bool nearFirst = _waypointCount && (_firstWaypointPosition.XZ() - _cellMouseIsectPos.XZ()).length() < 100.0;
+        const RouteQueue::Click c = RouteQueue::Decide(on, _waypointCount, nearFirst, sq);
+
+        if ( on && getenv("UA_ROUTE_LOG") )
         {
-            _firstWaypointPosition = _cellMouseIsectPos;
+            static const char *const names[] = {"new route", "add (1998)", "loop", "after target", "add to route", "route full"};
+            printf("route: Shift-click %d -> %s (route %d points, loop %d, map target %d, attacking %d)\n", _waypointCount + 1,
+                   names[c], sq.count, sq.loop ? 1 : 0, sq.cellTarget ? 1 : 0, sq.attacking ? 1 : 0);
+        }
 
-            _waypointCount++;
+        if ( c == RouteQueue::CLICK_FULL )
+        {
+            // keep the route, say why the stop was not added (no order this click)
+            RouteFullNotice();
+            return World::DOACTION_0;
+        }
 
-            return World::DOACTION_WP_BEGIN;
+        if ( !_waypointCount )
+        {
+            // the loop-closing click goes back to where this route starts
+            if ( c == RouteQueue::CLICK_APPEND )
+                _firstWaypointPosition = cmdr->_waypoints[0];
+            else if ( c == RouteQueue::CLICK_AFTER )
+                _firstWaypointPosition = cmdr->_primTpos;
+            else
+                _firstWaypointPosition = _cellMouseIsectPos;
+            if ( cmdr )
+                _waypointCmdrId = cmdr->_commandID;
+        }
+        _waypointCount++;
+
+        switch ( c )
+        {
+        case RouteQueue::CLICK_CYCLE:  return World::DOACTION_WP_CYCLE;
+        case RouteQueue::CLICK_ADD:    return World::DOACTION_WP_ADD;
+        case RouteQueue::CLICK_AFTER:  return World::DOACTION_WP_AFTER;
+        case RouteQueue::CLICK_APPEND: return World::DOACTION_WP_APPEND;
+        default:                       return World::DOACTION_WP_BEGIN;
         }
     }
 
     return a3;
+}
+
+// "The route is full (32 stops)." with the error sound: a Shift-click stop that does not fit
+void NC_STACK_ypaworld::RouteFullNotice()
+{
+    yw_arg159 m;
+    m.txt = Locale::Text::Advanced(Locale::ADV_ROUTE_FULL);
+    m.unit = NULL;
+    m.Priority = 100;
+    m.MsgID = 0;
+    ypaworld_func159(&m);
+    if ( _GameShell )
+        SFXEngine::SFXe.startSound(&_GameShell->samples1_info, World::SOUND_ID_ERROR);
+    printf("route: the route is full, stop not added\n");
 }
 
 bool NC_STACK_ypaworld::ypaworld_func64__sub21__sub6(TClickBoxInf *winp)
@@ -11295,7 +13325,7 @@ void NC_STACK_ypaworld::yw_3D_MouseSelect(TClickBoxInf *winp)
     yw_arg150 arg150;
     arg150.field_24 = NULL;
     arg150.pos = _viewerPosition;
-    arg150.field_18 = _mouseVector * _normalVizLimit;
+    arg150.field_18 = _mouseVector * _simVizLimit;   // 0.8.5 range for the same settings (draw distance is rendering only)
     arg150.unit = _viewerBact;
 
     ypaworld_arg136 arg149;
@@ -11470,6 +13500,8 @@ void NC_STACK_ypaworld::ypaworld_func64__sub21__sub5(int arg)
     case World::DOACTION_WP_BEGIN:
     case World::DOACTION_WP_ADD:
     case World::DOACTION_WP_CYCLE:
+    case World::DOACTION_WP_AFTER:
+    case World::DOACTION_WP_APPEND:
         if (_activeCmdrRemapIndex >= 0)
         {
             _updateMessage.user_action = arg;
@@ -11964,6 +13996,8 @@ void NC_STACK_ypaworld::ypaworld_func64__sub21(TInputState *arg)
 
         GFX::Engine.SetCursor(v19.pointer_id, 0);
 
+        if ( tooltip == Locale::TIP_ERR_NOENERGY )
+            Newcomer::NoteNoEnergy(this); // beginner tips: the energy card (read only, inert unless tips run)
         if ( tooltip )
             SetShowingTooltip(tooltip);
     }
@@ -11983,9 +14017,48 @@ uint32_t NC_STACK_ypaworld::InputPrefs() const
     return p;
 }
 
+static int s_padLastVehicle = -1; // the pad's stick class of the last mission frame (-1 = none yet)
+#ifdef UA_TEST_HOOKS
+static uint64_t s_padVehicleCalls = 0; // test builds: how often a mission frame chose the pad's stick mapping
+#endif
+
 void NC_STACK_ypaworld::ypaworld_func64__sub1(TInputState *inpt)
 {
     const uint32_t inPrefs = InputPrefs();
+
+    // what the pad's sticks do follows the vehicle (src/pad_remap.h MapSticks; the 1998 choices map
+    // every vehicle the same); VR keeps its own controller mapping. Nothing to do without a game
+    // controller (the sticks are only mapped while one is open).
+    if ( NC_STACK_winp::PadConnected() )
+    {
+        const int t = _userUnit ? _userUnit->_bact_type : BACT_TYPES_NOPE;
+        int veh = (t == BACT_TYPES_TANK) ? PadRemap::VEH_TANK
+                : (t == BACT_TYPES_CAR) ? PadRemap::VEH_CAR
+                : (t == BACT_TYPES_ROBO || t == BACT_TYPES_GUN) ? PadRemap::VEH_STATION
+                : (t == BACT_TYPES_NOPE || t == BACT_TYPES_MISSLE) ? PadRemap::VEH_OTHER : PadRemap::VEH_AIR;
+#ifdef UA_VR_ENABLED
+        if ( VR::Active() )
+            veh = PadRemap::VEH_OTHER;
+#endif
+        // the sticks of this frame were mapped for the class before (the SDL poll comes first): after a
+        // unit change, a fresh pad or the return from a missile they would be the wrong axes, so this one
+        // frame the pad's sticks are neutral. The 1998 choices map every class alike: nothing to do there.
+        if ( veh != s_padLastVehicle && PadRemap::ActiveSticks() != PadRemap::Sticks() )
+        {
+            for (int sl = 12; sl <= 16; sl++)
+                inpt->Sliders[sl] = 0.0;
+#ifdef UA_TEST_HOOKS
+            fprintf(stderr, "pad sticks: vehicle class %d -> %d, sticks neutral for this frame\n", s_padLastVehicle, veh);
+#endif
+        }
+        s_padLastVehicle = veh;
+        NC_STACK_winp::SetPadVehicle(veh);
+#ifdef UA_TEST_HOOKS
+        s_padVehicleCalls++;
+#endif
+    }
+    else
+        s_padLastVehicle = -1;
 
     //Precompute input
     TClickBoxInf *winp = &inpt->ClickInf;
@@ -12072,10 +14145,13 @@ void NC_STACK_ypaworld::ypaworld_func64__sub1(TInputState *inpt)
         winp->selected_btnID = -1;
         winp->flag &= ~(TClickBoxInf::FLAG_BTN_DOWN | TClickBoxInf::FLAG_BTN_HOLD | TClickBoxInf::FLAG_BTN_UP);
 
-        inpt->Sliders[0] += inpt->Sliders[10];
-        inpt->Sliders[1] += inpt->Sliders[11];
-        inpt->Sliders[3] += inpt->Sliders[10];
-        inpt->Sliders[5] -= inpt->Sliders[11] * 1.5;
+        // Mouse inverts (Options > Input, controller settings): off = as before.
+        const float mx = InputAim::Axis(inpt->Sliders[10], (inPrefs & World::PREF_INVERT_MOUSE_X) != 0);
+        const float my = InputAim::Axis(inpt->Sliders[11], (inPrefs & World::PREF_INVERT_MOUSE_Y) != 0);
+        inpt->Sliders[0] += mx;
+        inpt->Sliders[1] += my;
+        inpt->Sliders[3] += mx;
+        inpt->Sliders[5] -= my * 1.5;
 
         if ( winp->flag & TClickBoxInf::FLAG_LM_HOLD )
             inpt->Buttons.Set(0);
@@ -12098,12 +14174,14 @@ void NC_STACK_ypaworld::ypaworld_func64__sub1(TInputState *inpt)
         bool invTank = (inPrefs & World::PREF_INVERTAIM_TANK) != 0;
         bool invPitch = (v34 || _userUnit->_bact_type == BACT_TYPES_GUN) ? invTank
                                                                        : (inPrefs & World::PREF_INVERTAIM_AIR) != 0;
+        bool invPadX = (inPrefs & World::PREF_INVERT_PAD_X) != 0;
 #ifdef UA_VR_ENABLED
         // VR keeps its own tested controller mapping (the 1998 signs).
         if ( VR::Active() )
         {
             invTank = false;
             invPitch = true;
+            invPadX = false;
         }
 #endif
         // the pad's R1/L1 (momentary) may drive a tank in the "stick drives" layout
@@ -12201,9 +14279,9 @@ void NC_STACK_ypaworld::ypaworld_func64__sub1(TInputState *inpt)
         if ( !_joyIgnoreX )
         {
             if ( v13 )
-                inpt->Sliders[3] += inpt->Sliders[12];
+                inpt->Sliders[3] += InputAim::Axis(inpt->Sliders[12], invPadX);
             else
-                inpt->Sliders[0] += inpt->Sliders[12];
+                inpt->Sliders[0] += InputAim::Axis(inpt->Sliders[12], invPadX);
         }
 
         if ( !_joyIgnoreY )
@@ -12243,9 +14321,22 @@ void NC_STACK_ypaworld::ypaworld_func64__sub1(TInputState *inpt)
             {
                 if ( inPrefs & World::PREF_ALTJOYSTICK )
                 {
+#ifndef __ANDROID__
+                    // a stick's absolute throttle lever in charge (src/winp.h): its position = forward speed
+                    const float lever = NC_STACK_winp::JoyThrottleLever();
+#endif
                     if ( inpt->Sliders[4] != 0.0 )
                     {
                     }
+#ifndef __ANDROID__
+                    else if ( lever >= 0.0f )
+                    {
+                        if ( InputAim::LeverBrakes(lever) )
+                            inpt->Buttons.Set(3);
+                        else
+                            inpt->Sliders[4] += lever;
+                    }
+#endif
                     else if ( fabs(inpt->Sliders[14]) < 0.3 )
                     {
                         inpt->Buttons.Set(3);
@@ -12271,6 +14362,21 @@ void NC_STACK_ypaworld::ypaworld_func64__sub1(TInputState *inpt)
             }
             else
             {
+#ifndef __ANDROID__
+                // a stick's absolute throttle lever in charge (src/winp.h) sets the thrust of anything
+                // that flies by thrust; on a UFO-type hover craft (vertical boost) its physical middle
+                // holds height; a centred throttle axis and the pad change speed as before
+                const float lever = NC_STACK_winp::JoyThrottleLever();
+                const bool thrustFlyer = _userUnit->_bact_type == BACT_TYPES_BACT || _userUnit->_bact_type == BACT_TYPES_FLYER;
+                if ( inpt->Sliders[2] != 0.0 )
+                {
+                }
+                else if ( lever >= 0.0f && thrustFlyer )
+                    inpt->Sliders[2] = InputAim::LeverToSpeedRate(lever, _userUnit->_force > 0.0f ? _userUnit->_thraction / _userUnit->_force : 0.0f);
+                else if ( lever >= 0.0f && !v34 )
+                    inpt->Sliders[2] = NC_STACK_winp::JoyThrottleLeverMid();
+                else
+#endif
                 if ( inpt->Sliders[2] == 0.0 )
                     inpt->Sliders[2] += inpt->Sliders[14];
             }
@@ -12293,6 +14399,13 @@ void NC_STACK_ypaworld::ypaworld_func64__sub1(TInputState *inpt)
 void NC_STACK_ypaworld::GUI_Close()
 {
     PadPage::Close(this);
+    NC_STACK_winp::SetPadVehicle(PadRemap::VEH_OTHER); // out of the mission: the 1998 stick mapping
+    s_padLastVehicle = -1;
+#ifdef UA_TEST_HOOKS
+    fprintf(stderr, "pad sticks: %llu mission frames chose a stick mapping (controller %s)\n",
+            (unsigned long long)s_padVehicleCalls, NC_STACK_winp::PadConnected() ? "connected" : "not connected");
+    s_padVehicleCalls = 0;
+#endif
     if ( _guiLoaded )
     {
         ypaworld_func140(&lstvw2);
@@ -12346,4 +14459,94 @@ void NC_STACK_ypaworld::GuiWinClose(GuiBase *win)
         Input::Engine.RemClickBox(win);
         _guiDragDefaultMouse = false;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Dev aid helpers for src/dev_input.cpp (UA_GAME_INPUT): inert unless that aid runs.
+// ---------------------------------------------------------------------------
+
+// Logical screen position (pixels from the top left) of world position x,z on the open map.
+Common::Point yw_DevMapPoint(NC_STACK_ypaworld *yw, float x, float z)
+{
+    const Common::Point p = sub_4F681C( {x, z} );
+    return Common::Point(p.x + yw->_screenSize.x / 2, p.y + yw->_screenSize.y / 2);
+}
+
+bool yw_DevMapOpen()
+{
+    return robo_map.IsOpen();
+}
+
+// One line: the unit the player sits in, and the selected squad's order and route.
+std::string yw_DevStateLine(NC_STACK_ypaworld *yw)
+{
+    std::string s;
+    if ( const NC_STACK_ypabact *u = yw->_userUnit )
+        s += fmt::sprintf("unit type %d pos %.1f,%.1f,%.1f speed %.2f dir %.3f,%.3f,%.3f gun %.3f thrust %.1f", u->_bact_type, u->_position.x,
+                          u->_position.y, u->_position.z, u->_fly_dir_length, u->_rotation.m20, u->_rotation.m21, u->_rotation.m22,
+                          u->_gun_angle_user, u->_thraction);
+    s += fmt::sprintf(" | mouse sector-point %.0f,%.0f", yw->_cellMouseIsectPos.x, yw->_cellMouseIsectPos.z);
+    const NC_STACK_ypabact *c = (yw->_activeCmdrRemapIndex >= 0 && yw->_activeCmdrRemapIndex < (int)yw->_cmdrsRemap.size())
+                                ? yw->_cmdrsRemap[yw->_activeCmdrRemapIndex] : NULL;
+    if ( c )
+    {
+        s += fmt::sprintf(" | squad %u at %.0f,%.0f target %d %.0f,%.0f route %s%s %d/%d:", c->_commandID, c->_position.x, c->_position.z,
+                          c->_primTtype, c->_primTpos.x, c->_primTpos.z, (c->_status_flg & BACT_STFLAG_WAYPOINT) ? "on" : "off",
+                          (c->_status_flg & BACT_STFLAG_WAYPOINTCCL) ? " loop" : "", c->_current_waypoint, c->_waypoints_count);
+        for (int i = 0; i < c->_waypoints_count && i < 32; i++)
+            s += fmt::sprintf(" %.0f,%.0f", c->_waypoints[i].x, c->_waypoints[i].z);
+        s += fmt::sprintf(" | type %d attack-id %d kids", c->_bact_type, c->_m_cmdID);
+        int n = 0;
+        for (const NC_STACK_ypabact *k : c->_kidList)
+            if ( n++ < 8 )
+                s += fmt::sprintf(" %d/%d%s", k->_current_waypoint, k->_waypoints_count, (k->_status_flg & BACT_STFLAG_WAYPOINT) ? "" : "(off)");
+    }
+    else
+        s += " | no squad selected";
+    return s;
+}
+
+// Select the n-th squad of the player's host station (the order the squad list shows).
+bool yw_DevSelectSquad(NC_STACK_ypaworld *yw, int n)
+{
+    yw->sub_4C40AC();
+    if ( n < 0 || n >= (int)yw->_cmdrsRemap.size() )
+        return false;
+    yw->_cmdrIdToSelect = yw->_cmdrsRemap[n]->_commandID;
+    yw->sub_4C40AC();
+    return true;
+}
+
+// The nearest live enemy unit (not a host station) to the selected squad, for UA_GAME_INPUT "mapclick:enemy"
+bool yw_DevNearestEnemy(NC_STACK_ypaworld *yw, float *x, float *z)
+{
+    const NC_STACK_ypabact *c = (yw->_activeCmdrRemapIndex >= 0 && yw->_activeCmdrRemapIndex < (int)yw->_cmdrsRemap.size())
+                                ? yw->_cmdrsRemap[yw->_activeCmdrRemapIndex] : NULL;
+    if ( !c || !yw->_userRobo )
+        return false;
+    float best = -1.0;
+    for (NC_STACK_ypabact *robo : yw->_unitsList)
+    {
+        if ( robo->_owner == yw->_userRobo->_owner )
+            continue;
+        for (NC_STACK_ypabact *cm : robo->_kidList)
+        {
+            std::vector<NC_STACK_ypabact *> all{cm};
+            for (NC_STACK_ypabact *k : cm->_kidList)
+                all.push_back(k);
+            for (NC_STACK_ypabact *u : all)
+            {
+                if ( u->_status == BACT_STATUS_DEAD || u->_bact_type == BACT_TYPES_GUN )
+                    continue;
+                const float d = (u->_position.XZ() - c->_position.XZ()).length();
+                if ( best < 0 || d < best )
+                {
+                    best = d;
+                    *x = u->_position.x;
+                    *z = u->_position.z;
+                }
+            }
+        }
+    }
+    return best >= 0;
 }

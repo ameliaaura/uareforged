@@ -15,7 +15,8 @@ def fail(why):
 
 
 def is_int(v, lo, hi):
-    return type(v) in (int, float) and not isinstance(v, bool) and v == int(v) and lo <= v <= hi
+    # range first: JSON allows 1e309 (infinity in Python), and int() of that would stop the whole check
+    return type(v) in (int, float) and not isinstance(v, bool) and lo <= v <= hi and v == int(v)
 
 
 def main():
@@ -145,6 +146,19 @@ def main():
                         out.append('latest_update\t' + u['url'] + '\t' + u['manifest'] + '\t' + u['sig'])
         if why:
             out.append('latest_ignored\t' + why)
+    # pack_patches (0.8.6 and later): small signed updates of an installed Reforge pack, one per pack version step:
+    #   "pack_patches": [{"from": "0.8.0", "to": "0.8.1", "name": "<file>.zip", "url": "https://<release host>/.../<file>.zip",
+    #                     "bytes": 123, "sha256": "<hex>", "manifest": "<base64>", "sig": "<base64 DER>"}]
+    # Only the shape is checked here (the launcher checks the signature, the manifest and the file). A problem drops
+    # only this field (one "pack_patches_ignored" line); apps before 0.8.6 skip the key (they read only the keys they know).
+    if 'pack_patches' in j:
+        pw = patches_why(j['pack_patches'], hosts, local)
+        if pw:
+            out.append('pack_patches_ignored\t' + pw)
+        else:
+            for x in j['pack_patches']:
+                out.append('\t'.join(['pack_patch', x['from'], x['to'], x['name'], x['url'], '%d' % x['bytes'],
+                                      x['sha256'], x['manifest'], x['sig']]))
     print('\n'.join(out))
 
 
@@ -176,6 +190,43 @@ def update_why(u, local):
         return '.manifest'
     if not isinstance(u.get('sig'), str) or not re.fullmatch(r'[A-Za-z0-9+/]{20,200}={0,2}', u['sig']):
         return '.sig'
+    return ''
+
+
+def patches_why(p, hosts, local):
+    """pack_patches: a list of 1 to 8 entries. Returns '' when the shape is fine, else the reason (as links.js)."""
+    if not isinstance(p, list) or not 1 <= len(p) <= 8:
+        return 'pack_patches: a list of 1 to 8 entries'
+    for i, x in enumerate(p):
+        k = 'pack_patches[%d]' % i
+        if not isinstance(x, dict):
+            return k + ': not an object'
+        if not isinstance(x.get('from'), str) or not VERSION.fullmatch(x['from']):
+            return k + '.from'
+        if not isinstance(x.get('to'), str) or not VERSION.fullmatch(x['to']):
+            return k + '.to'
+        name = x.get('name')
+        if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9._-]{1,100}\.zip', name) or '..' in name:
+            return k + '.name'
+        u = x.get('url')
+        m = re.fullmatch(r'(https|http)://([A-Za-z0-9.-]+)(:[0-9]{1,5})?((/[A-Za-z0-9._~-]+)+)', u) \
+            if isinstance(u, str) and len(u) <= 512 else None
+        if not m or re.search(r'/\.{1,2}(/|$)', m.group(4)) or not m.group(4).endswith('/' + name):
+            return k + '.url'
+        host = m.group(2).lower()
+        if m.group(1) == 'http':
+            if not (local and host == '127.0.0.1' and m.group(3)):
+                return k + '.url'
+        elif m.group(3) or not any(host == h or host.endswith('.' + h) for h in hosts):
+            return k + '.url'
+        if not is_int(x.get('bytes'), 1, 1e10):
+            return k + '.bytes'
+        if not isinstance(x.get('sha256'), str) or not re.fullmatch(r'[0-9a-f]{64}', x['sha256']):
+            return k + '.sha256'
+        if not isinstance(x.get('manifest'), str) or not re.fullmatch(r'[A-Za-z0-9+/]{20,1024}={0,2}', x['manifest']):
+            return k + '.manifest'
+        if not isinstance(x.get('sig'), str) or not re.fullmatch(r'[A-Za-z0-9+/]{20,200}={0,2}', x['sig']):
+            return k + '.sig'
     return ''
 
 

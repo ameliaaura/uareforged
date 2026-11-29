@@ -1,3 +1,12 @@
+#include "key_layout.h"
+#include "keys_ask.h"
+#include "keys_answer.h"
+#include "title_boxes.h"
+#include <algorithm>
+#include <set>
+#include "display_layout.h"
+#include "display_modes.h"
+#include "display_fit.h"
 #ifdef UA_VR_ENABLED
 #include "vr/vr.h"
 // Tunnel-vision value when the Settings page was entered (Cancel restores it).
@@ -11,6 +20,13 @@ static int s_vrCockpitOnEntry = -1; // cockpit setting, restored by Cancel
 #include "yw.h"
 #include "yw_internal.h"
 #include "pad_page.h"
+#ifndef __ANDROID__
+#include "stick_page.h"
+#endif
+#include "cinema_page.h"
+#include "winp.h"
+#include "look_switch.h"
+#include "newcomer.h"
 #include "pad_remap.h"
 #include "reforge.h"
 #include "font.h"
@@ -29,9 +45,32 @@ static int s_vrCockpitOnEntry = -1; // cockpit setting, restored by Cancel
 #include "loaders.h"
 #include "obj3d.h"
 #include "gfxsettings.h"
+#include "gfx_look.h"
+#include "app_restart.h"
 #include "usage_stats.h"
+#include "report_box.h"
 #include "reforge_sky.h"
+#include "import_page.h"
+#include "save_import.h"
 #include "system/atmos.h"
+#include "options_layout.h"
+#include "screen_sync.h"
+#include "frame_limit.h"
+#include "background_mode.h"
+#include "monitor_choice.h"
+#include "render_scale.h"
+#include "locale/format_sig.h"
+#include "confirm_box.h"
+#include "text_wrap.h"
+
+bool yw_ShowFps();               // Options > Show frame rate (yw_game_ui.cpp)
+void yw_SetShowFps(bool on);
+#include "aituning.h"
+#if defined(_WIN32)
+#include <direct.h>
+#else
+#include <unistd.h>
+#endif
 #ifdef UA_VR_ENABLED
 // VR controls rows (yw.cpp): labels + values restored by Cancel.
 std::string VRControlLabel(int id);
@@ -489,6 +528,53 @@ void NC_STACK_ypaworld::LoadKeyNames()
     Input::Engine.KeyTitle[Input::KC_JOYB5]      = Locale::Text::KeyName(Locale::KEYNAME_JOYB5);
     Input::Engine.KeyTitle[Input::KC_JOYB6]      = Locale::Text::KeyName(Locale::KEYNAME_JOYB6);
     Input::Engine.KeyTitle[Input::KC_JOYB7]      = Locale::Text::KeyName(Locale::KEYNAME_JOYB7);
+
+#ifndef __ANDROID__
+    // Character keys by position: show what the player's keyboard has there (AZERTY, QWERTZ, Dvorak
+    // punctuation ...), so the key list and the hints name the key the player actually presses
+    // (src/key_layout.h KeyLabel: one printable character the game font has, else the locale's name).
+    struct Pos { SDL_Scancode sc; int kc; const char *us; };
+    std::vector<Pos> keys;
+    for (int i = 0; i < 26; i++)
+    {
+        static const char *const az[] = {"A","B","C","D","E","F","G","H","I","J","K","L","M","N","O","P","Q","R","S","T","U","V","W","X","Y","Z"};
+        keys.push_back({(SDL_Scancode)(SDL_SCANCODE_A + i), Input::KC_A + i, az[i]});
+    }
+    const Pos punct[] = {
+        {SDL_SCANCODE_COMMA, Input::KC_EXTRA1, ","}, {SDL_SCANCODE_PERIOD, Input::KC_EXTRA2, "."},
+        {SDL_SCANCODE_MINUS, Input::KC_EXTRA3, "-"}, {SDL_SCANCODE_SEMICOLON, Input::KC_EXTRA5, ";"},
+        {SDL_SCANCODE_EQUALS, Input::KC_EXTRA6, "="}, {SDL_SCANCODE_GRAVE, Input::KC_EXTRA7, "`"},
+        {SDL_SCANCODE_APOSTROPHE, Input::KC_EXTRA8, "'"}, {SDL_SCANCODE_SLASH, Input::KC_EXTRA9, "/"},
+        {SDL_SCANCODE_RIGHTBRACKET, Input::KC_EXTRA10, "]"}, {SDL_SCANCODE_BACKSLASH, Input::KC_EXTRA11, "\\"},
+        {SDL_SCANCODE_LEFTBRACKET, Input::KC_EXTRA12, "["},
+    };
+    for (const Pos &p : punct)
+        keys.push_back(p);
+    for (const Pos &p : keys)
+    {
+        std::string &title = Input::Engine.KeyTitle[p.kc];
+        if ( title.empty() )
+            continue; // a key the game does not name stays unnamed
+        std::string sdlName = SDL_GetKeyName(SDL_GetKeyFromScancode(p.sc));
+#ifdef UA_TEST_HOOKS
+        // test aid (test builds only): UA_TEST_KEYLAYOUT=azerty names the letter keys as a French AZERTY keyboard
+        // does (A<->Q, Z<->W), for hidden runs on a machine with another layout
+        if ( const char *tl = getenv("UA_TEST_KEYLAYOUT") )
+            if ( !strcmp(tl, "azerty") && strlen(p.us) == 1 )
+            {
+                static const char *const from = "AQZW", *const to = "QAWZ";
+                if ( const char *f = strchr(from, p.us[0]) )
+                    sdlName = std::string(1, to[f - from]);
+            }
+#endif
+        const std::string named = KeyLayout::KeyLabel(p.us, sdlName.c_str(), title);
+        if ( named != title )
+        {
+            printf("key names: the %s position is %s on this keyboard\n", p.us, named.c_str());
+            title = named;
+        }
+    }
+#endif
 }
 
 
@@ -540,7 +626,9 @@ void NC_STACK_ypaworld::listSaveDir(const std::string &saveDir)
         {
             if ( dirNode->getType() == FSMgr::iNode::NTYPE_DIR )
             {
-                if ( StriCmp(dirNode->getName(), ".") && StriCmp(dirNode->getName(), "..") )
+                // (never the hidden work folder of an import that was cut off: SaveImport::IsWorkFolderName)
+                if ( StriCmp(dirNode->getName(), ".") && StriCmp(dirNode->getName(), "..") &&
+                     !SaveImport::IsWorkFolderName(dirNode->getName()) )
                 {
                     _GameShell->profiles.emplace_back();
                     ProfilesNode &profile = _GameShell->profiles.back();
@@ -709,22 +797,20 @@ void UserData::GameShellUiOpenNetwork()
 
 void sb_0x46ca74__sub0(const std::string &a1, const std::string &a2)
 {
+    // copy a save file in one step: the target is only replaced by a complete copy
     FSMgr::FileHandle *f1 = uaOpenFileAlloc(a1, "r");
     if ( f1 )
     {
-        FSMgr::FileHandle *f2 = uaOpenFileAlloc(a2, "w");
+        std::string data;
+        char v9[300];
 
-        if ( f2 )
-        {
-            char v9[300];
-
-            while ( f1->gets(v9, 299) )
-                f2->puts(v9);
-
-            delete f2;
-        }
+        while ( f1->gets(v9, 299) )
+            data += v9;
 
         delete f1;
+
+        if ( !data.empty() && !uaReplaceFile(a2, data) )
+            SaveSafety::NoteFailure(a2, SDL_GetTicks());
     }
 }
 
@@ -755,7 +841,8 @@ void  UserData::sb_0x46ca74()
         diskListActiveElement = disk_listvw.numEntries;
     }
 
-    if ( ! p_YW->SaveSettings(this, fmt::sprintf("%s/user.txt", userNameDir), World::SDF_ALL) )
+    const bool profileSaved = p_YW->SaveSettings(this, fmt::sprintf("%s/user.txt", userNameDir), World::SDF_ALL);
+    if ( !profileSaved )
         ypa_log_out("Warning! Error while saving user data for %s\n", userNameDir.c_str());
 
     oldsave = fmt::sprintf("save:%s", UserName);
@@ -769,15 +856,10 @@ void  UserData::sb_0x46ca74()
             while ( dir.getNext(&a2a) )
             {
                 std::string tmp = a2a->getName();
-                if ( a2a->getType() == FSMgr::iNode::NTYPE_FILE
-                        && (tmp.rfind(".sgm") != std::string::npos
-                            || tmp.rfind(".SGM") != std::string::npos
-                            || tmp.rfind(".rst") != std::string::npos
-                            || tmp.rfind(".RST") != std::string::npos
-                            || tmp.rfind(".fin") != std::string::npos
-                            || tmp.rfind(".FIN") != std::string::npos
-                            || tmp.rfind(".def") != std::string::npos
-                            || tmp.rfind(".DEF") != std::string::npos) )
+                // real save files only (a name ending in the extension; never a
+                // leftover "0.sgm.tmpXXXX" from an interrupted write)
+                // (and the start-up resolution answer, SAVE/<profile>/resfit.txt)
+                if ( a2a->getType() == FSMgr::iNode::NTYPE_FILE && (SaveSafety::IsSaveFileName(tmp) || !StriCmp(tmp, "resfit.txt") || !StriCmp(tmp, KeysAnswer::kFile)) )
                 {
                     std::string v11 = fmt::sprintf("%s/%s", oldsave, tmp);
                     std::string v12 = fmt::sprintf("save:%s/%s", userNameDir, tmp);
@@ -786,6 +868,18 @@ void  UserData::sb_0x46ca74()
             }
         }
     }
+
+    // Send Feedback's name to credit and reports list go along with "Save as" (the same player), only when the new
+    // profile itself was saved: a failed save publishes nothing new
+    if ( StriCmp(userNameDir, UserName) )
+    {
+        const std::string copied = profileSaved ? ReportBox::CopyProfileFiles(UserName, userNameDir) : "nothing copied";
+        printf("save as: profile %s %s; Send Feedback files: %s\n", userNameDir.c_str(), profileSaved ? "saved" : "NOT saved",
+               copied.c_str());
+    }
+
+    if ( _resFitAsked )
+        NoteResFitAnswered(userNameDir); // the answer goes with the copy (also when it was only in user.txt)
 
     diskScreenMode = 0;
     UserName = userNameDir;
@@ -855,6 +949,8 @@ void sub_44A1FC(NC_STACK_ypaworld *yw)
         yw->_globalMapRegions.MapRegions[27].Status = TMapRegionInfo::STATUS_ENABLED;
     }
 }
+
+static void yw_KeysAskRowsOff(UserData *u); // the keys question's extra rows go when any box closes or opens
 
 void UserData::sb_0x46cdf8()
 {
@@ -940,6 +1036,22 @@ void UserData::sub_46D960()
     confirm_button->HideScreen();
 
     confirmMode = 0;
+    yw_KeysAskRowsOff(this);
+}
+
+// Sector count -> the stock proportions scaled with the window radius (9 = classic 1998 "Far view").
+static int ClampFarSectors(int sectors)
+{
+    if ( sectors < YW_RENDER_SECTORS_FAR )
+        sectors = YW_RENDER_SECTORS_FAR;
+    else if ( sectors > YW_RENDER_SECTORS_MAX )
+        sectors = YW_RENDER_SECTORS_MAX;
+    return sectors | 1; // the render window is a diamond centered on the viewer
+}
+
+static float FarScale(int sectors)
+{
+    return ((sectors - 1) / 2) / ((YW_RENDER_SECTORS_FAR - 1) / 2.0);
 }
 
 void NC_STACK_ypaworld::SetFarView(bool farvw)
@@ -949,28 +1061,27 @@ void NC_STACK_ypaworld::SetFarView(bool farvw)
     // compound.
     static const int32_t baseSkyDistance = System::IniConf::GfxSkyDistance.Get<int>();
     static const int32_t baseSkyLength = System::IniConf::GfxSkyLength.Get<int>();
+    const int ini = System::IniConf::GfxViewSectors.Get<int>();
 
-    if ( farvw )
+    // SIMULATION (collision / terrain avoidance eligibility, build effects, 3D picking range):
+    // exactly what 0.8.5 used for the same settings, whatever is drawn. Far view on: the DRAWDIST
+    // level's count (MAX simulates as FAR); off: the 1998 near window.
+    const int simSectors = farvw ? ClampFarSectors(GfxSettings::ViewSectorsSim(ini)) : YW_RENDER_SECTORS_DEF;
+    setYW_visSectors(simSectors);
+    _simVizLimit = farvw ? (int32_t)(2100 * FarScale(simSectors)) : 1400;
+
+    // DRAWN (rendering only): an own Draw distance (0.8.6+) applies on its own; without one the
+    // Far view switch decides as before. Gfx.view_sectors (UA_VIEW_SECTORS) is GAME's count; the
+    // vis limit, fog fade and sky falloff scale with the window radius (stock proportions, farther out).
+    const int own = GfxSettings::ViewSectorsChosen(ini);
+    if ( farvw || own > 0 )
     {
-        // Extended far view: gfx.view_sectors in nucleus.ini picks the sector
-        // count per side (UA_VIEW_SECTORS in the environment overrides it).
-        // 9 = classic 1998 "Far view"; the vis limit, fog fade and sky falloff
-        // are scaled with the window radius so the whole horizon treatment
-        // keeps the stock proportions, just farther out.
-        // Graphics settings: DRAWDIST level picks the count (0 = this ini value);
-        // UA_VIEW_SECTORS still overrides both.
-        int sectors = GfxSettings::ViewSectors( System::IniConf::GfxViewSectors.Get<int>() );
+        const int sectors = ClampFarSectors(own > 0 ? own : GfxSettings::ViewSectors(ini));
+        const float scale = FarScale(sectors);
 
-        if ( sectors < YW_RENDER_SECTORS_FAR )
-            sectors = YW_RENDER_SECTORS_FAR;
-        else if ( sectors > YW_RENDER_SECTORS_MAX )
-            sectors = YW_RENDER_SECTORS_MAX;
-
-        sectors |= 1; // the render window is a diamond centered on the viewer
-
-        float scale = ((sectors - 1) / 2) / ((YW_RENDER_SECTORS_FAR - 1) / 2.0);
-
-        setYW_visSectors(sectors);
+        _drawSectors = sectors;
+        printf("gfx: draw distance %d sectors (%s), simulation %d\n", sectors,
+               own > 0 ? (farvw ? "own choice" : "own choice, far view off") : "far view", simSectors);
         setYW_normVisLimit(2100 * scale);
         setYW_fadeLength(900 * scale);
 
@@ -979,7 +1090,8 @@ void NC_STACK_ypaworld::SetFarView(bool farvw)
     }
     else
     {
-        setYW_visSectors(5);
+        _drawSectors = YW_RENDER_SECTORS_DEF;
+        printf("gfx: draw distance 5 sectors (far view off), simulation %d\n", simSectors);
         setYW_normVisLimit(1400);
         setYW_fadeLength(600);
 
@@ -988,10 +1100,61 @@ void NC_STACK_ypaworld::SetFarView(bool farvw)
     }
 }
 
+#if UA_SYNC_ROW
+// SCREEN SYNC: asks for req (src/screen_sync.h values) at once, then the frame cap; Options OK and the in-mission
+// Settings page (yw_game_ui.cpp). A request the driver refuses stores nothing (false: what was in effect stays).
+bool yw_ApplyScreenSync(int req, const char *who)
+{
+    const int eff = GFX::Engine.SetScreenSync(req);
+    const int ini = System::IniConf::GfxVsync.Get<int>();
+    bool ok = true;
+    if ( ScreenSync::OkStore(ini, req, eff) == ScreenSync::STORE_KEEP )
+    {
+        printf("display: screen sync %s refused, %s stays in effect; nothing stored (%s)\n", ScreenSync::Key(req),
+               ScreenSync::Key(eff), who);
+        ok = false;
+    }
+    else
+        System::SetVsyncSetting(req, who);
+    GFX::Engine.ApplyFrameCap();
+    return ok;
+}
+#endif
+
 //Options OK
+// High-DPI as it was when the game started (it is read before the window opens): a change is a restart change
+static int s_highDpiAtStart = -1;
+static int s_highDpiShown = -1;   // the HIGH-DPI row as Options last showed it (ON also for the native choice)
+static int s_syncShown = -1;      // the SCREEN SYNC row as Options last showed it (what was in effect)
+static int s_fpsLimitShown = FrameLimit::NONE; // the FRAME RATE LIMIT row as Options last showed it
+static int s_monitorShown = -1;   // the MONITOR row as Options last showed it (the display the window was on)
+static std::vector<std::string> s_monitorNames; // the displays as Options last listed them (the row: two or more)
+
+// The native entry of the resolution list (display_modes.h): a row the player chose in Options (also the
+// row already in use) stores or clears the native choice for the display the window is on; opening and
+// closing the list touches nothing.
+static void yw_ApplyNativeChoice(bool chosen, const GFX::GfxMode &m)
+{
+    const int idx = GFX::GFXEngine::Instance.GetGfxModeIndex(Common::Point(m.w, m.h));
+    const bool native = idx >= 0 && GFX::GFXEngine::Instance.GetAvailableModes().at(idx).native;
+    const int disp = System::WindowDisplay();
+    switch ( DisplayModes::NativeAfterOk(chosen, native, GFX::Engine.NativeNeedsPixels(), System::DisplayScaled(disp)) )
+    {
+    case DisplayModes::NATIVE_SET:
+        System::SetNativeChoice(Common::Point(m.w, m.h), disp);
+        break;
+    case DisplayModes::NATIVE_CLEAR:
+        System::SetNativeChoice(Common::Point(), -1);
+        break;
+    default:
+        break;
+    }
+}
+
 void UserData::sb_0x46aa8c()
 {
     NC_STACK_ypaworld *yw = p_YW;
+    _gfxSaveFailed = false;   // a graphics save below that fails: no restart offer (the saving-failed notice is up)
 
     bool forceChange = false;
     Common::Point resolution;
@@ -1112,8 +1275,18 @@ void UserData::sb_0x46aa8c()
 
     if ( _settingsChangeOptions & 1 )
     {
-        if ( _gfxMode != p_YW->_gfxMode && _gfxMode)
+        const bool sizeChanged = _gfxMode != p_YW->_gfxMode && _gfxMode;
+        const bool chosen = sizeChanged || _resRowPicked;   // an explicit row choice counts even at the same size
+        if ( chosen )
+            _resChosenThisSession = true;
+        if ( sizeChanged )
+        {
+            _gfxModeLastGood = Common::Point(p_YW->_gfxMode.w, p_YW->_gfxMode.h);
             p_YW->_gfxMode = _gfxMode;
+        }
+        NoteResFitAnswered(UserName); // a size chosen in Options: the start-up question is never asked
+        if ( p_YW->_gfxMode )
+            yw_ApplyNativeChoice(chosen, p_YW->_gfxMode);
     }
 #ifdef UA_VR_ENABLED
     // RESTORE VR DEFAULTS also resets "videomode" (_gameDefaultRes),
@@ -1175,7 +1348,15 @@ void UserData::sb_0x46aa8c()
         else
             yw->_preferences &= ~World::PREF_MOVIEHD;
 
-        System::TMovie::SetHDEnabled(confMovieHDEnabled);
+#ifndef __ANDROID__
+        // under the look rules the tick box is the cutscenes' own choice (ADVANCED shows it as On / Off)
+        if ( GfxSettings::LookMode() )
+        {
+            confVideos = confMovieHDEnabled ? GfxSettings::VIDEOS_HD : GfxSettings::VIDEOS_1998;
+            _settingsChangeOptions |= 0x10000;
+        }
+#endif
+        System::TMovie::SetHDEnabled(GfxSettings::VideosHd(confMovieHDEnabled));
     }
 
     if ( _settingsChangeOptions & 0x4000 )
@@ -1204,19 +1385,122 @@ void UserData::sb_0x46aa8c()
         HDTex::SetSignaturesEnabled(confWallSigEnabled);
     }
 
+    if ( _settingsChangeOptions & 0x80000 )
+        yw_SetShowFps(confShowFps);   // Show frame rate: shown from the next mission frame, no restart
+    if ( _settingsChangeOptions & 0x100000 )
+        Newcomer::SetTipsOn(p_YW, confTips); // Beginner tips: this profile, from the next mission
+
+    if ( _settingsChangeOptions & 0x40000 )
+    {
+        // View shape: applies at once (a shader value), saved with the graphics settings.
+        if ( confViewShape != GfxSettings::GetViewShape() )
+        {
+            GfxSettings::SetViewShape(confViewShape);
+            if ( !GfxSettings::Save() )
+                _gfxSaveFailed = true;
+            printf("gfx: view shape %s (Options)\n", confViewShape == GfxSettings::VIEWSHAPE_WIDE ? "wide" : "round (1998)");
+        }
+    }
+
     if ( _settingsChangeOptions & 0x10000 )
     {
         // Graphics preset / per-feature levels: saved now, applied at the next
         // level load (V2 + draw distance directly, models via a set reload).
-        if ( confGfxPreset >= 0 )
+        // LOOK + QUALITY first (they reset the per-feature rows), then the per-feature rows as set.
         {
-            GfxSettings::SetPreset(confGfxPreset);
+#ifdef __ANDROID__
+            // the Quest app keeps the preset rules (its own LOOK row; gfx_look.h is desktop)
+            GfxSettings::SetPreset(confGfxPreset >= 0 ? confGfxPreset : GfxLook::PresetFor(confLook, confQuality));
+#else
+            GfxSettings::SetLookQuality(confLook, confQuality);
+#endif
+            // a device row (render scale) keeps its level through SetLookQuality: set (or clear) it as shown
             for (int f = 0; f < std::min(GfxSettings::FeatureCount(), 32); f++)
-                if ( confGfxOverride[f] >= 0 )
+                if ( confGfxOverride[f] >= 0 || GfxSettings::DeviceRow(f) )
                     GfxSettings::SetOverride(f, confGfxOverride[f]);
             GfxSettings::SetSkies(confGfxSkies);
-            GfxSettings::Save();
+            GfxSettings::SetDrawOwn(confDrawOwn);
+            GfxSettings::SetVideos(confVideos);
+            if ( !GfxSettings::Save() )
+                _gfxSaveFailed = true;
+            // cutscenes follow the look (or the own choice)
+            System::TMovie::SetHDEnabled(GfxSettings::VideosHd((yw->_preferences & World::PREF_MOVIEHD) != 0));
         }
+    }
+
+    if ( _settingsChangeOptions & 0x20000 )
+    {
+        // Screen fit: the menus' box changes at once, a mission's logical size at its start;
+        // saved with the profile (video section). High-DPI: stored, applies at the next start.
+        if ( confAspect != GFX::Engine.PlayerAspect() || confUiSize != GFX::Engine.PlayerUiSize() )
+        {
+            GFX::Engine.SetDisplayLayout(confAspect, confUiSize);
+            printf("screen fit: aspect %s, interface %s (Options)\n", DisplayLayout::AspectKey(confAspect),
+                   DisplayLayout::UiSizeKey(confUiSize));
+        }
+        // the row as shown (ON also while the native choice gives the high-DPI drawable): turning it
+        // OFF clears the native choice too, so the two never disagree
+        if ( confHighDpi != (s_highDpiShown > 0) )
+        {
+            if ( DisplayModes::NativeAfterHighDpiRow(s_highDpiShown > 0, confHighDpi) == DisplayModes::NATIVE_CLEAR )
+                System::SetNativeChoice(Common::Point(), -1);
+            if ( confHighDpi != System::HighDpiSetting() )
+                System::SetHighDpiSetting(confHighDpi);
+        }
+        if ( confTvMode != GFX::Engine.PlayerTvMode() )
+        {
+            GFX::Engine.SetTvMode(confTvMode);
+            printf("screen fit: tv mode %s (Options)\n", DisplayLayout::TvModeKey(confTvMode));
+        }
+#if UA_SYNC_ROW
+        // Screen sync: only a switched row asks for a change (an adaptive 2 stays 2 while the row stays ON),
+        // applied at once with the frame cap, no restart. A request the driver refuses stores nothing and the
+        // row shows what is in effect again.
+        const int req = ScreenSync::OkRequest(s_syncShown > 0, confScreenSync, System::VsyncSetting());
+        if ( req >= 0 )
+        {
+            if ( !yw_ApplyScreenSync(req, "Options") )
+                confScreenSync = ScreenSync::RowOn(GFX::Engine.SyncInEffect());
+            s_syncShown = confScreenSync ? 1 : 0;
+        }
+#endif
+#if UA_FPSLIMIT_ROW
+        // Frame rate limit: only a changed row asks for a change (a hand-set gfx.maxfps the row does not list stays
+        // as it is while the row shows it); stored beside the other display choices, applied at once
+        const int fpsReq = FrameLimit::OkRequest(s_fpsLimitShown, confFpsLimit);
+        if ( fpsReq != FrameLimit::NONE )
+        {
+            System::SetFrameLimitSetting(fpsReq);
+            s_fpsLimitShown = fpsReq;
+            GFX::Engine.ApplyFrameCap();
+        }
+#endif
+#if UA_MONITOR_ROW
+        // Monitor: a changed row stores the display it showed (by its name, found in a fresh list) for the next start
+        // (the restart is offered below); a display unplugged while the page was open is not replaced by another one
+        if ( MonitorChoice::OkStores(s_monitorShown, confMonitor) )
+        {
+            const std::vector<std::string> fresh = System::DisplayNames();
+            const int target = MonitorChoice::OkTarget(confMonitor, s_monitorNames, fresh);
+            if ( target >= 0 )
+            {
+                System::SetMonitorSetting(target, fresh[target]);
+                confMonitor = s_monitorShown = target;
+            }
+            else
+            {
+                printf("options: monitor %s is no longer connected: nothing stored\n",
+                       MonitorChoice::Caption(confMonitor, s_monitorNames[confMonitor]).c_str());
+                confMonitor = s_monitorShown = MonitorChoice::RowAtOpen(System::MonitorSetting(), System::WindowDisplay(), (int)fresh.size());
+            }
+            s_monitorNames = fresh;
+        }
+#endif
+#if UA_BACKGROUND_ROW
+        // In background: stored and in force from the window's next change (a window in front now has nothing to undo)
+        if ( BackgroundMode::Normalize(confBackground) != System::BackgroundSetting() )
+            System::SetBackgroundSetting(confBackground);
+#endif
     }
 
     if ( forceChange )
@@ -1238,9 +1522,21 @@ void UserData::sb_0x46aa8c()
         }
     }
 
+    if ( confCommanderChanged && confCommander != AITune::Choice() )
+    {
+        // ENEMY COMMANDERS: from the next mission start (src/aituning.h); saved with the profile
+        AITune::SetChoice(confCommander);
+        printf("options: enemy commanders %s from the next mission\n", AITune::ChoiceKey(confCommander));
+    }
+    confCommanderChanged = false;
+
     _settingsChangeOptions = 0;
+    _resRowPicked = false;
     EnvMode = ENVMODE_TITLE;
 
+    confGfxAdvanced = false;
+    if ( gfxadv_button )
+        gfxadv_button->HideScreen();
     video_button->HideScreen();
 
     if ( video_listvw.IsOpen() )
@@ -1259,6 +1555,310 @@ void UserData::sb_0x46aa8c()
     video_button->SetState(&v38);
 
     titel_button->ShowScreen();
+
+    // a change that only a new start shows (the interface pack / style, High-DPI): offer the restart
+    // (asked from GameShellUiHandleInput: a confirm box that called this one closes after it)
+    // a save that failed (now, or earlier and not fixed since: GfxSettings::UnsavedChanges) means the settings in force
+    // are not on disk: never a restart then
+    if ( _gfxSaveFailed || GfxSettings::UnsavedChanges() )
+        printf("gfx: graphics settings not saved: no restart offered\n");
+    else if ( HDTex::UiRestartPending() || (s_highDpiAtStart >= 0 && (System::HighDpiSetting() ? 1 : 0) != s_highDpiAtStart) ||
+              System::DisplayRestartDue() || System::MonitorRestartDue() )
+        _restartPromptDue = true;
+}
+
+// confirm box captions and widths for the two-button modes (7 restart, 8 look choice); ShowConfirmDialog
+// puts the 1998 OK / CANCEL back for every other mode
+static void yw_ConfirmButtons(NC_STACK_ypaworld *yw, NC_STACK_button *b, const std::string &left, int leftId,
+                              const std::string &right, int rightId)
+{
+    NC_STACK_button::button_arg76 xy;
+    // two wider buttons, inside the box (the 1998 OK / CANCEL are an eighth of the screen)
+    xy.ypos = -1;
+    xy.width = yw->_screenSize.x * 0.22;
+    xy.butID = leftId;
+    xy.xpos = yw->_screenSize.x * 0.26;
+    b->setXYWidth(&xy);
+    xy.butID = rightId;
+    xy.xpos = yw->_screenSize.x * 0.52;
+    b->setXYWidth(&xy);
+    b->SetText(leftId, left);
+    b->SetText(rightId, right);
+}
+
+// the restart / look-choice boxes sit over the title menu: its buttons go while the box is up (their captions are
+// drawn on the text layer, over the box), and come back when it closes (GameShellUiHandleInput)
+static bool s_titleHiddenForBox = false;
+static void yw_HideTitleForBox(UserData *u)
+{
+    if ( u->EnvMode == ENVMODE_TITLE && u->titel_button )
+    {
+        u->titel_button->HideScreen();
+        s_titleHiddenForBox = true;
+    }
+}
+
+void UserData::ShowRestartPrompt()
+{
+    yw_HideTitleForBox(this);
+    ShowConfirmDialog(7, Locale::Text::Advanced(Locale::ADV_RESTART_NOTE), "", 0);
+    yw_ConfirmButtons(p_YW, confirm_button, Locale::Text::Advanced(Locale::ADV_RESTART_NOW), 1300,
+                      Locale::Text::Advanced(Locale::ADV_RESTART_LATER), 1301);
+    printf("shell: restart prompt shown\n");
+}
+
+void UserData::ShowLookChoice()
+{
+    // 1998 on the left, REFORGED on the right; Enter / OK (and Esc) = REFORGED, the default
+    yw_HideTitleForBox(this);
+    ShowConfirmDialog(8, Locale::Text::Advanced(Locale::ADV_CHOOSE_TITLE), Locale::Text::Advanced(Locale::ADV_CHOOSE_LINE), 0);
+    yw_ConfirmButtons(p_YW, confirm_button, Locale::Text::Advanced(Locale::ADV_LOOK_1998), 1301,
+                      "> " + Locale::Text::Advanced(Locale::ADV_LOOK_REFORGED) + " <", 1300);
+    printf("shell: first-start look choice shown\n");
+}
+
+// "New to Urban Assault? Start here:" (src/newcomer.h): START HERE (Enter / OK) on the left, NO THANKS (Esc) on the right
+static void yw_ShowNewcomerCard(UserData *u)
+{
+    yw_HideTitleForBox(u);
+    u->ShowConfirmDialog(ConfirmBox::NEWCOMER, Locale::Text::Advanced(Locale::ADV_NEW_TITLE1), Locale::Text::Advanced(Locale::ADV_NEW_TITLE2), 0);
+    yw_ConfirmButtons(u->p_YW, u->confirm_button, "> " + Locale::Text::Advanced(Locale::ADV_NEW_START) + " <", 1300,
+                      Locale::Text::Advanced(Locale::ADV_NEW_NOTHANKS), 1301);
+    Newcomer::TitleCardShown(u->p_YW);
+}
+static bool s_newcomerChecked = false;   // the title card was considered on this title visit
+
+// "640 x 480" as the Options list writes it
+static std::string yw_SizeText(const Common::Point &p)
+{
+    return GFX::GfxMode::GenName(p.x, p.y);
+}
+
+static void yw_FillSize(std::string *s, const std::string &v)
+{
+    size_t at = s->find("%s");
+    if ( at != std::string::npos )
+        s->replace(at, 2, v);
+}
+
+// The game resolution (missions) to mode m: the profile's "videomode" and ";#!gfxmode" and the Options
+// page's pending choice (as yw_VRResetResolution); it applies at the next mission start, the menus keep theirs.
+static void yw_SetGameResolution(UserData *u, const GFX::GfxMode &m)
+{
+    NC_STACK_ypaworld *yw = u->p_YW;
+    yw->_gfxMode = m;
+    yw->_gameDefaultRes = Common::Point(m.w, m.h);
+    u->_gfxMode = m;
+    const int idx = GFX::GFXEngine::Instance.GetGfxModeIndex(Common::Point(m.w, m.h));
+    u->_gfxModeIndex = idx < 0 ? 0 : idx;
+    u->video_listvw.selectedEntry = u->_gfxModeIndex;
+    u->game_default_res = (m.w << 12) | m.h;
+}
+
+// the mode-list entry of the screen's own size, if offered (false: keep what the profile has)
+static bool yw_DesktopMode(GFX::GfxMode *out, Common::Point *desk)
+{
+    Common::Point d;
+    if ( !System::DesktopSize(&d) )
+        return false;
+    *desk = d;
+    for (const GFX::GfxMode &m : GFX::GFXEngine::Instance.GetAvailableModes())
+        if ( m.w == d.x && m.h == d.y )
+        {
+            *out = m;
+            return true;
+        }
+    return false;
+}
+
+// the screen's own size: borderless at the desktop's size always works, so the 1998 "not all resolutions ...
+// black screen" warning is not shown for it
+static bool yw_IsDesktopSize(const GFX::GfxMode &m)
+{
+    Common::Point d;
+    return System::DesktopSize(&d) && m.w == d.x && m.h == d.y;
+}
+
+// Not in test harnesses (their profiles and screenshots stay as they are) unless UA_RES_FIT=1;
+// UA_RES_FIT=0 turns it off. Never in VR (the VR layer plays at its own 2D size) or on the Quest.
+static bool yw_ResFitAllowed()
+{
+#ifdef __ANDROID__
+    return false;
+#else
+#ifdef UA_VR_ENABLED
+    if ( VR::Active() )
+        return false;
+#endif
+    if ( GFX::Engine.VRMode() )
+        return false;
+    if ( const char *e = getenv("UA_RES_FIT") )
+        return e[0] && e[0] != '0';
+    return !GfxSettings::HarnessRun();
+#endif
+}
+
+// SAVE/<profile>/resfit.txt: the start-up question was answered for this profile. A file of its own because
+// 0.8.5 and older rewrite user.txt without lines they do not know (";#!resfit" is written too, for reading).
+static std::string yw_ResFitFile(const std::string &profile)
+{
+    return fmt::sprintf("save:%s/resfit.txt", profile);
+}
+
+// The side file is there and says "resfit = 1" (an empty or partial file is not an answer).
+static bool yw_ResFitFileSeen(const std::string &profile)
+{
+    if ( profile.empty() )
+        return false;
+    FSMgr::FileHandle *f = uaOpenFileAlloc(yw_ResFitFile(profile), "r");
+    if ( !f )
+        return false;
+    bool yes = false;
+    std::string line;
+    while ( f->ReadLine(&line) )
+        if ( line.compare(0, 6, "resfit") == 0 && line.find('1') != std::string::npos )
+            yes = true;
+    delete f;
+    return yes;
+}
+
+void UserData::NoteResFitAnswered(const std::string &profile)
+{
+    _resFitAsked = true;
+    if ( profile.empty() || yw_ResFitFileSeen(profile) )
+        return;
+    const std::string data = "; the start-up resolution question was answered for this profile (never asked again)\nresfit = 1\n";
+    if ( !uaReplaceFile(yw_ResFitFile(profile), data) )
+        printf("display: could not write %s (the question may come back)\n", yw_ResFitFile(profile).c_str());
+}
+
+void UserData::ResetProfileVideo()
+{
+    // a profile without resolution lines means the 1998 default (640 x 480, full screen), never the size or
+    // window flag of the profile that was open before
+    _savedMode = Common::Point();
+    _resFitAsked = false;
+    _resFitPromptDue = false;
+    GFXFlags &= ~World::GFX_FLAG_WINDOWED;
+    const GFX::GfxMode d = GFX::GFXEngine::Instance.sub_41F68C();
+    _resChosenThisSession = false;
+    p_YW->_gfxMode = d;
+    p_YW->_gameDefaultRes = Common::Point(d.w, d.h);
+    _gfxMode = d;
+    const int idx = GFX::GFXEngine::Instance.GetGfxModeIndex(Common::Point(d.w, d.h));
+    _gfxModeIndex = idx < 0 ? 0 : idx;
+}
+
+// progress: what the parser saw in this profile (a completed level, player statistics or play time; reset before
+// each profile is read) or a mission / restart save in its folder (*.sgm, *.rst, *.fin)
+static bool yw_ProfileHasProgress(UserData *u, const std::string &profile)
+{
+    if ( u->_profileProgress )
+        return true;
+    if ( profile.empty() )
+        return false;
+    FSMgr::DirIter dir = uaOpenDir(fmt::sprintf("save:%s", profile));
+    if ( dir )
+    {
+        FSMgr::iNode *n;
+        while ( dir.getNext(&n) )
+        {
+            const std::string name = n->getName();
+            if ( n->getType() == FSMgr::iNode::NTYPE_FILE && name.size() > 4 && name[name.size() - 4] == '.' &&
+                 (!StriCmp(name.substr(name.size() - 3), "sgm") || !StriCmp(name.substr(name.size() - 3), "rst") ||
+                  !StriCmp(name.substr(name.size() - 3), "fin")) )
+                return true;
+        }
+    }
+    return false;
+}
+
+// for the beginner tips (src/newcomer.cpp): this profile's progress, and mission saves in any other profile folder
+bool yw_ProfileHasProgressNow(UserData *u, const std::string &profile)
+{
+    return yw_ProfileHasProgress(u, profile);
+}
+
+bool yw_OtherProfileHasSaves(const std::string &profile)
+{
+    FSMgr::DirIter save = uaOpenDir("save:");
+    if ( !save )
+        return false;
+    FSMgr::iNode *d;
+    while ( save.getNext(&d) )
+    {
+        if ( d->getType() != FSMgr::iNode::NTYPE_DIR || d->getName() == "." || d->getName() == ".." ||
+             !StriCmp(d->getName(), profile) )
+            continue;
+        FSMgr::DirIter dir = uaOpenDir(fmt::sprintf("save:%s", d->getName()));
+        if ( !dir )
+            continue;
+        FSMgr::iNode *n;
+        while ( dir.getNext(&n) )
+        {
+            const std::string name = n->getName();
+            if ( n->getType() == FSMgr::iNode::NTYPE_FILE && name.size() > 4 && name[name.size() - 4] == '.' &&
+                 (!StriCmp(name.substr(name.size() - 3), "sgm") || !StriCmp(name.substr(name.size() - 3), "rst") ||
+                  !StriCmp(name.substr(name.size() - 3), "fin")) )
+                return true;
+        }
+    }
+    return false;
+}
+
+void UserData::FitResolutionAfterLoad(const std::string &profile)
+{
+    _resFitPromptDue = false;
+    if ( yw_ResFitFileSeen(profile) )
+        _resFitAsked = true;
+    DisplayFit::Profile p;
+    p.firstSetup = GfxSettings::NewPlayerStart();
+    p.saved = DisplayLayout::Size(_savedMode.x, _savedMode.y);
+    p.windowed = IsWindowedFlag();
+    p.hasProgress = yw_ProfileHasProgress(this, profile);
+    p.asked = _resFitAsked;
+    GFX::GfxMode m;
+    Common::Point desk;
+    const bool offered = yw_DesktopMode(&m, &desk);
+    const DisplayFit::Action a = DisplayFit::Decide(p, DisplayLayout::Size(desk.x, desk.y), offered, yw_ResFitAllowed());
+    printf("display: profile %s: saved %dx%d%s, %s, %s%s -> %s\n", profile.c_str(), _savedMode.x, _savedMode.y,
+           p.windowed ? " windowed" : "", p.hasProgress ? "progress" : "no progress", p.asked ? "answered" : "not asked",
+           p.firstSetup ? ", new player's first start" : "",
+           a == DisplayFit::FIT_APPLY ? "screen size" : (a == DisplayFit::FIT_ASK ? "ask" : "as saved"));
+    if ( a == DisplayFit::FIT_APPLY )
+    {
+        // a new player (first start after the setup) or a brand-new profile: 640 x 480 is the default, not a choice
+        _gfxModeLastGood = Common::Point(p_YW->_gfxMode.w, p_YW->_gfxMode.h);
+        yw_SetGameResolution(this, m);
+        NoteResFitAnswered(profile); // recorded: never asked, never changed again
+        printf("display: %s at 640 x 480: game resolution %d x %d (the screen's own size)\n",
+               p.firstSetup ? "new player's first start" : "new profile", m.w, m.h);
+    }
+    else if ( a == DisplayFit::FIT_ASK )
+    {
+        _resFitDesk = desk;
+        _resFitProfile = profile;
+        _resFitPromptDue = true;
+        printf("display: profile at 640 x 480: the title screen offers %d x %d once\n", desk.x, desk.y);
+    }
+}
+
+void UserData::ShowResFitPrompt()
+{
+    _resFitPromptDue = false;
+    const std::string cur = yw_SizeText(Common::Point(p_YW->_gfxMode.w, p_YW->_gfxMode.h));
+    const std::string own = yw_SizeText(_resFitDesk);
+    std::string l1 = Locale::Text::Advanced(Locale::ADV_RESFIT_NOW), l2 = Locale::Text::Advanced(Locale::ADV_RESFIT_ASK);
+    std::string use = Locale::Text::Advanced(Locale::ADV_RESFIT_USE), keep = Locale::Text::Advanced(Locale::ADV_RESFIT_KEEP);
+    yw_FillSize(&l1, cur);
+    yw_FillSize(&l2, own);
+    yw_FillSize(&use, own);
+    yw_FillSize(&keep, cur);
+    // USE (the default: Enter / OK) on the left, KEEP (Esc) on the right
+    yw_HideTitleForBox(this);
+    ShowConfirmDialog(9, l1, l2, 0);
+    yw_ConfirmButtons(p_YW, confirm_button, "> " + use + " <", 1300, keep, 1301);
+    printf("shell: resolution prompt shown (%s -> %s)\n", cur.c_str(), own.c_str());
 }
 
 
@@ -1617,19 +2217,269 @@ void UserData::ShowToolTip(int id)
     case 1252:
         p_YW->SetShowingTooltip(Locale::TIP_MENU_HELP);
         break;
+
+    case 1290:
+        p_YW->SetShowingTooltipText(Locale::Text::Advanced(Locale::ADV_TV_HINT));
+        break;
+
+#if UA_SYNC_ROW
+    case OptionsLayout::ID_SYNC:
+        p_YW->SetShowingTooltipText(Locale::Text::Advanced(Locale::ADV_SCREEN_SYNC_HINT));
+        break;
+#endif
+#if UA_FPSLIMIT_ROW
+    case OptionsLayout::ID_FPSLIMIT:
+        p_YW->SetShowingTooltipText(Locale::Text::Advanced(Locale::ADV_FPSLIMIT_HINT));
+        break;
+#endif
+#if UA_MONITOR_ROW
+    case OptionsLayout::ID_MONITOR:
+        p_YW->SetShowingTooltipText(Locale::Text::Advanced(Locale::ADV_MONITOR_HINT));
+        break;
+#endif
+#if UA_BACKGROUND_ROW
+    case OptionsLayout::ID_BACKGROUND:
+        p_YW->SetShowingTooltipText(Locale::Text::Advanced(Locale::ADV_BACKGROUND_HINT));
+        break;
+#endif
+
+    case 1243:
+        // Interface size sizes the mission screen only (DisplayLayout::Logical: the menus keep the chosen mode),
+        // so a change shows nothing on this page; the hint says where and when it does. Not in VR (the VR layer
+        // owns the panel's size there and the setting does not apply).
+#ifdef UA_VR_ENABLED
+        if ( VR::Active() )
+            break;
+#endif
+        p_YW->SetShowingTooltipText(Locale::Text::Advanced(Locale::ADV_UISIZE_HINT));
+        break;
     }
 }
+
+// The mouse / controller-steering invert rows exist in desktop play only (VR: not shown,
+// clicks ignored, the profile's values kept as they are).
+static bool yw_DesktopInverts()
+{
+#ifdef UA_VR_ENABLED
+    return !VR::Active();
+#else
+    return true;
+#endif
+}
+
+// Screen-fit captions ("ASPECT: KEEP 4:3", "INTERFACE: 2X"); words from the locale.
+std::string yw_AspectCaption(int a)
+{
+    const Locale::ADV v = a == DisplayLayout::ASPECT_KEEP43 ? Locale::ADV_ASPECT_KEEP43
+                        : (a == DisplayLayout::ASPECT_FILL ? Locale::ADV_ASPECT_FILL
+                        : (a == DisplayLayout::ASPECT_STRETCH ? Locale::ADV_ASPECT_STRETCH : Locale::ADV_UISIZE_AUTO));
+    return Locale::Text::Advanced(Locale::ADV_ASPECT) + ": " + Locale::Text::Advanced(v);
+}
+
+std::string yw_UiSizeCaption(int s)
+{
+    const std::string v = s == DisplayLayout::UISIZE_AUTO ? Locale::Text::Advanced(Locale::ADV_UISIZE_AUTO)
+                        : std::string(DisplayLayout::UiSizeKey(s)) + "X";
+#ifdef __ANDROID__
+    return Locale::Text::Advanced(Locale::ADV_UISIZE) + ": " + v;   // the Quest / phone page keeps its 1998-era words
+#else
+    return Locale::Text::Advanced(Locale::ADV_UISIZE2) + ": " + v;
+#endif
+}
+
+std::string yw_TvModeCaption(bool on)
+{
+    return Locale::Text::Advanced(Locale::ADV_TV_MODE) + ": " +
+           Locale::Text::Advanced(on ? Locale::ADV_STATE_ON : Locale::ADV_STATE_OFF);
+}
+
+// "LOOK: %s" style captions from the locale: plain substitution of the first %s (no printf of text)
+static std::string yw_FillText(const std::string &fmtStr, const std::string &a)
+{
+    std::string f = fmtStr;
+    const size_t at = f.find("%s");
+    if ( at == std::string::npos )
+        return f + " " + a;
+    f.replace(at, 2, a);
+    return f;
+}
+
+// a caption that fits its button, else the short form (a long translation: "Quality: Automatic" -> "Automatic"),
+// measured in the font the button text is drawn with (the TTF menu font; the bitmap font when there is none) against
+// the button less its border pieces ('a' / 'c' of its tileset: enabled 18, greyed 30) and a little room
+static std::string yw_Fit(int tileset, const std::string &full, const std::string &shortText, int width)
+{
+    TileMap *t = GFX::Engine.GetTileset(tileset);
+    int w = GFX::Engine.TextWidth(full);
+    if ( w < 0 && t )
+        w = t->GetWidth(full);
+    const int room = width - (t ? t->map['a'].w + t->map['c'].w : 0) - 2;
+    if ( width <= 0 || w <= room )
+        return full;
+    return shortText;
+}
+
+static std::string yw_LookName(int look)
+{
+    return Locale::Text::Advanced(look == GfxLook::LOOK_1998 ? Locale::ADV_VAL_1998 : Locale::ADV_VAL_REFORGED);
+}
+
+static std::string yw_QualityName(int q)
+{
+    switch ( q )
+    {
+    case GfxLook::P_LOW:    return Locale::Text::Advanced(Locale::ADV_GFX_Q_LOW);
+    case GfxLook::P_MEDIUM: return Locale::Text::Advanced(Locale::ADV_GFX_Q_MEDIUM);
+    case GfxLook::P_HIGH:   return Locale::Text::Advanced(Locale::ADV_GFX_Q_HIGH);
+    case GfxLook::P_ULTRA:  return Locale::Text::Advanced(Locale::ADV_GFX_Q_ULTRA);
+    default:                return Locale::Text::Advanced(Locale::ADV_GFX_Q_AUTO);
+    }
+}
+
+// A row's level without an override in the conf copy: the preset column, the interface rows from the look
+static int yw_ConfPresetLevel(int preset, int look, int f)
+{
+    return GfxSettings::RowLevel(preset, look, f);
+}
+
+// Options > Graphics > ADVANCED: the rows of the page (button 1401 + index, label 1421 + index), two columns.
+// SKY and SKY3D are one row (Sky: 1998 / Reforged / Reforged + 3D, the Skies choice); FOG is View shape (shader
+// renderer only); VIDEOS the cutscenes (as the look / on / off).
+enum { ADV_FEATURE, ADV_SKY, ADV_FOG, ADV_VIDEOS };
+struct GfxAdvRow { int kind; const char *feature; Locale::ADV label; };
+static const GfxAdvRow kGfxAdvRows[] = {
+    {ADV_FEATURE, "HDMODELS",  Locale::ADV_ROW_UNITS},
+    {ADV_FEATURE, "BUILDINGS", Locale::ADV_ROW_BUILDINGS},
+    {ADV_FEATURE, "HDTEX",     Locale::ADV_ROW_HDTEX},
+    {ADV_FEATURE, "V2",        Locale::ADV_ROW_LIGHTING},
+    {ADV_FEATURE, "FX",        Locale::ADV_ROW_FX},
+    {ADV_FEATURE, "FLOOR",     Locale::ADV_ROW_GROUND},
+    {ADV_FEATURE, "DRAWDIST",  Locale::ADV_ROW_VIEWDIST},
+    {ADV_SKY,     "SKY",       Locale::ADV_ROW_SKY},
+    {ADV_FEATURE, "ATMOS",     Locale::ADV_ROW_WEATHER},
+    {ADV_FEATURE, "SHADOWS",   Locale::ADV_ROW_SHADOWS},
+    {ADV_FEATURE, "GLOW",      Locale::ADV_ROW_GLOW},
+    {ADV_FEATURE, "MARKS",     Locale::ADV_ROW_MARKS},
+    {ADV_FEATURE, "TRAILS",    Locale::ADV_ROW_TRAILS},
+    {ADV_FOG,     "",          Locale::ADV_ROW_FOG},
+    {ADV_FEATURE, "UI",        Locale::ADV_ROW_SHARPUI},
+    {ADV_FEATURE, "UISTYLE",   Locale::ADV_ROW_MENUSTYLE},
+    {ADV_VIDEOS,  "",          Locale::ADV_ROW_VIDEOS},
+#if UA_RSCALE_ROW
+    {ADV_FEATURE, "RSCALE",    Locale::ADV_ROW_RSCALE},   // render scale: desktop flat builds (src/render_scale.h)
+#endif
+};
+static const int kGfxAdvRowCount = sizeof(kGfxAdvRows) / sizeof(kGfxAdvRows[0]);
+static const int kGfxAdvSlots = 18;  // button slots built in yw.cpp
+
+// rows that only switch on / off (any level above 0 = on: off <-> the quality's own level)
+static bool yw_GfxOnOff(const char *n)
+{
+    return !strcmp(n, "HDMODELS") || !strcmp(n, "HDTEX") || !strcmp(n, "FLOOR");
+}
+
+// the value of a feature row at a level, in plain words
+static std::string yw_GfxValue(const char *n, int lv)
+{
+    using namespace Locale;
+    auto t = [](ADV id) { return Text::Advanced(id); };
+    if ( yw_GfxOnOff(n) )
+        return t(lv > 0 ? ADV_VAL_ON : ADV_VAL_OFF);
+    if ( !strcmp(n, "V2") )
+        return t(lv <= 0 ? ADV_VAL_1998 : lv == 1 ? ADV_VAL_SOFT : lv == 2 ? ADV_VAL_FULL : ADV_VAL_MAX);
+    if ( !strcmp(n, "DRAWDIST") )
+        return t(lv <= 0 ? ADV_VAL_1998 : lv == 1 ? ADV_VAL_SHORT : lv == 2 ? ADV_GFX_Q_MEDIUM : lv == 3 ? ADV_VAL_FAR : ADV_VAL_MAXIMUM);
+    if ( !strcmp(n, "UI") )
+        return t(lv <= 0 ? ADV_VAL_OFF : lv == 1 ? ADV_VAL_ICONS : lv == 2 ? ADV_VAL_ON : ADV_VAL_4K);
+    if ( !strcmp(n, "UISTYLE") )
+        return t(lv <= 0 ? ADV_VAL_1998 : ADV_VAL_REFORGED);
+    if ( !strcmp(n, "RSCALE") )
+    {
+        // "75 %" (the language's own form: "75%" in Japanese)
+        std::string out;
+        const std::string pct = std::to_string(RenderScale::Percent(lv));
+        return FormatSig::FillOne(t(ADV_VAL_PERCENT), pct, &out) ? out : pct + "%";
+    }
+    return t(lv <= 0 ? ADV_VAL_OFF : lv == 1 ? ADV_GFX_Q_LOW : lv == 2 ? ADV_GFX_Q_MEDIUM : ADV_GFX_Q_HIGH);
+}
+
 
 // Graphics rows: conf copy from the live settings.
 void UserData::GfxMenuLoad()
 {
+    if ( s_highDpiAtStart < 0 )
+        s_highDpiAtStart = System::HighDpiSetting() ? 1 : 0;
+    confLook = GfxSettings::EffectiveLook();
+    confQuality = GfxSettings::GetQuality();
+    if ( !GfxSettings::LookMode() )
+    {
+        // the preset rules (no saved file yet, a VR preset): show the look and quality that preset means
+        const int p = GfxSettings::GetPreset();
+        confLook = (p == GfxSettings::PRESET_NONE || p == GfxSettings::PRESET_ORIGINAL || p == GfxSettings::PRESET_VRCLASSIC)
+                 ? GfxLook::LOOK_1998 : GfxLook::LOOK_REFORGED;
+        confQuality = GfxLook::IsQuality(p) ? p : GfxLook::QUALITY_UNSET;
+    }
     confGfxPreset = GfxSettings::GetPreset();
+    if ( confGfxPreset < 0 )
+        confGfxPreset = GfxLook::PresetFor(confLook, confQuality);
     for (int f = 0; f < 32; f++)
         confGfxOverride[f] = f < GfxSettings::FeatureCount() ? GfxSettings::GetOverride(f) : -1;
     confGfxSkies = GfxSettings::GetSkies();
-    if ( confGfxRow < 0 || confGfxRow >= GfxSettings::FeatureCount() )
-        confGfxRow = 0;
+    confViewShape = GfxSettings::GetViewShape();
+    confDrawOwn = GfxSettings::GetDrawOwn();
+    confVideos = GfxSettings::GetVideos();
+    confAspect = GFX::Engine.PlayerAspect();
+    confUiSize = GFX::Engine.PlayerUiSize();
+    confHighDpi = System::HighDpiSetting() || (System::NativeApplied() && System::HighDpiActive());
+    s_highDpiShown = confHighDpi ? 1 : 0;
+    confTvMode = GFX::Engine.PlayerTvMode();
+    System::VsyncSetting();   // checks a stored choice against gfx.vsync (logs a change)
+    confScreenSync = ScreenSync::RowOn(GFX::Engine.SyncInEffect());
+    s_syncShown = confScreenSync ? 1 : 0;
+#if UA_FPSLIMIT_ROW
+    confFpsLimit = System::FrameLimitSetting();   // checks a stored choice against gfx.maxfps (logs a change)
+    s_fpsLimitShown = confFpsLimit;
+#endif
+#if UA_BACKGROUND_ROW
+    confBackground = System::BackgroundSetting();
+#endif
+#if UA_MONITOR_ROW
+    // the displays now (one can be plugged in or out while the game runs); the row shows a choice waiting for the next
+    // start (OK, then Later), so it can be changed back, else the window's own display
+    s_monitorNames = System::DisplayNames();
+    {
+        const int pending = System::MonitorSetting();
+        const int win = System::WindowDisplay();
+        confMonitor = MonitorChoice::RowAtOpen(pending != win ? pending : -1, win, (int)s_monitorNames.size());
+        s_monitorShown = confMonitor;
+        if ( MonitorChoice::RowShown((int)s_monitorNames.size()) )
+            printf("options: monitor row: %d displays, the window is on %d, the row shows %s%s\n", (int)s_monitorNames.size(), win + 1,
+                   MonitorChoice::Caption(confMonitor, s_monitorNames[confMonitor]).c_str(),
+                   confMonitor != win ? " (chosen for the next start)" : "");
+    }
+#endif
     GfxMenuRefresh();
+}
+
+// the conf copy's level of a feature row (what OK would apply)
+static int yw_ConfLevel(UserData *u, int f)
+{
+    if ( f < 0 )
+        return 0;
+    if ( GfxSettings::EnvLocked(f) )
+        return GfxSettings::EffectiveLevel(f);
+    if ( f == GfxSettings::FeatureIndex("DRAWDIST") && u->confDrawOwn >= 0 )
+        return u->confDrawOwn;
+    return u->confGfxOverride[f] >= 0 ? u->confGfxOverride[f] : yw_ConfPresetLevel(u->confGfxPreset, u->confLook, f);
+}
+
+// a change in the conf copy that only a restart shows (the interface pack / style, High-DPI)
+static bool yw_ConfNeedsRestart(UserData *u)
+{
+    const int ui = yw_ConfLevel(u, GfxSettings::FeatureIndex("UI")), st = yw_ConfLevel(u, GfxSettings::FeatureIndex("UISTYLE"));
+    return HDTex::UiRestartPendingFor(ui, st) ||
+           (s_highDpiShown >= 0 && (u->confHighDpi ? 1 : 0) != s_highDpiShown) ||
+           MonitorChoice::OkStores(s_monitorShown, u->confMonitor);
 }
 
 void UserData::GfxMenuRefresh()
@@ -1640,105 +2490,558 @@ void UserData::GfxMenuRefresh()
     if ( VR::Active() )
         return; // in VR the page's right half holds the VR rows (ids 1176-1180 are theirs); LOOK is a pause-panel row
 #endif
-    const int f = confGfxRow;
-    std::string p = confGfxPreset < 0 ? std::string("LAUNCHER") : GfxSettings::PresetName(confGfxPreset);
-    bool custom = false;
+    bool custom = confDrawOwn >= 0;
     for (int i = 0; i < std::min(GfxSettings::FeatureCount(), 32); i++)
         custom = custom || confGfxOverride[i] >= 0;
-    video_button->SetText(1176, "GRAPHICS: " + p + (custom ? "*" : ""));
-    video_button->SetText(1177, GfxSettings::FeatureLabel(f));
-    std::string lv;
-    if ( GfxSettings::EnvLocked(f) )
-        lv = std::string("ENV ") + GfxSettings::LevelLabel(f, GfxSettings::EffectiveLevel(f));
-    else if ( confGfxPreset < 0 )
-        lv = GfxSettings::LevelLabel(f, GfxSettings::EffectiveLevel(f));
-    else if ( confGfxOverride[f] >= 0 )
-        lv = std::string(GfxSettings::LevelLabel(f, confGfxOverride[f])) + "*";
-    else
-        lv = GfxSettings::LevelLabel(f, GfxSettings::PresetLevel(confGfxPreset, f));
-    // Skies: Original / New. The SKY row shows what the sky choice makes of it.
+
+    // Look | Quality (QUALITY greyed under 1998 by OptionsApplyPage: the 1998 game has nothing to scale)
+    video_button->SetText(1176, yw_Fit(18, yw_FillText(Locale::Text::Advanced(Locale::ADV_GFX_LOOK), yw_LookName(confLook)),
+                                       yw_LookName(confLook), gfxRowW * 45 / 100 - 3));
+    {
+        // greyed under 1998 (the 1998 game has nothing to scale): "Quality: -" when the kept value does not fit
+        const int ts = confLook == GfxLook::LOOK_1998 ? 30 : 18, w = gfxRowW - gfxRowW * 45 / 100;
+        const std::string q = yw_FillText(Locale::Text::Advanced(Locale::ADV_GFX_QUALITY), yw_QualityName(confQuality));
+        std::string shortQ = yw_QualityName(confQuality);
+        if ( confLook == GfxLook::LOOK_1998 )
+            shortQ = yw_Fit(ts, yw_FillText(Locale::Text::Advanced(Locale::ADV_GFX_QUALITY), "-"), "-", w);
+        video_button->SetText(1245, yw_Fit(ts, q, shortQ, w));
+    }
+    // ADVANCED: the whole width (opens its page)
+    if ( gfxRowW > 0 )
+    {
+        NC_STACK_button::button_arg76 xy;
+        xy.ypos = -1;
+        xy.butID = 1177;
+        xy.xpos = gfxRowX;
+        xy.width = gfxRowW;
+        video_button->setXYWidth(&xy);
+    }
+#ifdef __ANDROID__
+    video_button->SetText(1177, Locale::Text::Advanced(Locale::ADV_GFX_ADVANCED) + (custom ? "*" : ""));
+#else
+    video_button->SetText(1177, Locale::Text::Advanced(Locale::ADV_OPT_ADVANCED) + (custom ? "*" : ""));
+#endif
+    video_button->SetText(1242, yw_AspectCaption(confAspect));
+    {
+        // Interface size: with TV mode on, AUTO is TV mode's size ("INTERFACE SIZE: TV MODE"); a size picked
+        // by hand stays a choice. A caption that does not fit its button with a little air (a wide font:
+        // Russian, Japanese) uses the short form. uiBtnW / tvBtnW 0 = not the flat page: full captions.
+        const bool tvAuto = confTvMode && confUiSize == DisplayLayout::UISIZE_AUTO;
+        const std::string val = tvAuto ? Locale::Text::Advanced(Locale::ADV_TV_MODE)
+                              : (confUiSize == DisplayLayout::UISIZE_AUTO ? Locale::Text::Advanced(Locale::ADV_UISIZE_AUTO)
+                                                                          : std::string(DisplayLayout::UiSizeKey(confUiSize)) + "X");
+        std::string full = yw_UiSizeCaption(confUiSize);
+        if ( tvAuto )
+            full = full.substr(0, full.rfind(": ") + 2) + val;
+        video_button->SetText(1243, yw_Fit(18, full, "UI: " + val, uiBtnW > 0 ? uiBtnW - 6 : 0));
+    }
+#if UA_HIGHDPI_ROW
+    video_button->SetText(1244, Locale::Text::Advanced(Locale::ADV_HIGHDPI) + ": " +
+                                Locale::Text::Advanced(confHighDpi ? Locale::ADV_STATE_ON : Locale::ADV_STATE_OFF));
+#endif
+#if UA_TV_ROW
+    video_button->SetText(1290, yw_Fit(18, yw_TvModeCaption(confTvMode),
+                                       "TV: " + Locale::Text::Advanced(confTvMode ? Locale::ADV_STATE_ON : Locale::ADV_STATE_OFF),
+                                       tvBtnW > 0 ? tvBtnW - 6 : 0));
+#endif
+#if UA_SYNC_ROW
+    {
+        // "SCREEN SYNC: ON" from the catalogue; where a translation does not fit the half-width button,
+        // "SCREEN SYNC:ON", then the state alone
+        const std::string label = Locale::Text::Advanced(Locale::ADV_SCREEN_SYNC);
+        const std::string state = Locale::Text::Advanced(confScreenSync ? Locale::ADV_STATE_ON : Locale::ADV_STATE_OFF);
+        const int w = syncBtnW > 0 ? syncBtnW - 6 : 0;
+        video_button->SetText(OptionsLayout::ID_SYNC, yw_Fit(18, label + ": " + state, yw_Fit(18, label + ":" + state, state, w), w));
+    }
+#endif
+#if UA_FPSLIMIT_ROW
+    {
+        // "FRAME RATE LIMIT: SCREEN"; a number the row does not list (a hand-set gfx.maxfps) shows as itself
+        const int v = FrameLimit::Normalize(confFpsLimit);
+        const std::string state = v == FrameLimit::SCREEN ? Locale::Text::Advanced(Locale::ADV_FPSLIMIT_SCREEN)
+                                : v == FrameLimit::UNLIMITED ? Locale::Text::Advanced(Locale::ADV_FPSLIMIT_UNLIMITED)
+                                : std::to_string(v);
+        const std::string label = Locale::Text::Advanced(Locale::ADV_FPSLIMIT);
+        const int w = gfxRowW > 0 ? gfxRowW - 6 : 0;
+        video_button->SetText(OptionsLayout::ID_FPSLIMIT, yw_Fit(18, label + ": " + state, state, w));
+    }
+#endif
+#if UA_MONITOR_ROW
+    if ( confMonitor >= 0 && confMonitor < (int)s_monitorNames.size() )
+    {
+        // "MONITOR: 2: Screen B"; a name too long for the row is cut by the fit
+        const std::string state = MonitorChoice::Caption(confMonitor, s_monitorNames[confMonitor]);
+        const int w = gfxRowW > 0 ? gfxRowW - 6 : 0;
+        video_button->SetText(OptionsLayout::ID_MONITOR, yw_Fit(18, Locale::Text::Advanced(Locale::ADV_MONITOR) + ": " + state,
+                                                              std::to_string(confMonitor + 1), w));
+    }
+#endif
+#if UA_BACKGROUND_ROW
+    {
+        // "IN BACKGROUND: PAUSE AND MUTE"
+        static const Locale::ADV vals[] = {Locale::ADV_BACKGROUND_KEEP, Locale::ADV_BACKGROUND_MUTE, Locale::ADV_BACKGROUND_PAUSE};
+        const std::string state = Locale::Text::Advanced(vals[BackgroundMode::Normalize(confBackground)]);
+        const int w = gfxRowW > 0 ? gfxRowW - 6 : 0;
+        video_button->SetText(OptionsLayout::ID_BACKGROUND, yw_Fit(18, Locale::Text::Advanced(Locale::ADV_BACKGROUND) + ": " + state, state, w));
+    }
+#endif
+
+    // which controls the open page shows (Options or Display and compatibility); greys QUALITY under 1998
+    OptionsApplyPage();
+
+    // the ADVANCED page
+    NC_STACK_button *ab = gfxadv_button;
+    if ( !ab )
+        return;
+    ab->SetText(1450, Locale::Text::Advanced(Locale::ADV_ADV_TITLE));
+#ifndef __ANDROID__
+    {
+        const int w = gfxRowW > 0 ? gfxRowW - gfxRowW * 60 / 100 : 0;
+        ab->SetText(OptionsLayout::ID_ADV_TODISPLAY, yw_Fit(18, Locale::Text::Advanced(Locale::ADV_OPT_DISPLAY),
+                                                             Locale::Text::Advanced(Locale::ADV_OPT_DISPLAY), w));
+    }
+#endif
     const int skyF = GfxSettings::FeatureIndex("SKY");
-    const int skyOv = skyF >= 0 ? confGfxOverride[skyF] : -1;
-    const int skyLv = skyF < 0 ? 0 : (GfxSettings::EnvLocked(skyF) || confGfxPreset < 0)
-                    ? GfxSettings::EffectiveLevel(skyF) : GfxSettings::SkiesFor(confGfxPreset, skyOv, confGfxSkies);
-    // SKY3D (3D cloud towers) belongs to the same choice: ORIGINAL / NEW / NEW + 3D CLOUDS.
     const int s3F = GfxSettings::FeatureIndex("SKY3D");
-    const int s3Ov = s3F >= 0 ? confGfxOverride[s3F] : -1;
-    const int s3Lv = s3F < 0 || skyLv <= 0 ? 0 : (GfxSettings::EnvLocked(s3F) || confGfxPreset < 0)
-                   ? GfxSettings::EffectiveLevel(s3F) : GfxSettings::Sky3dFor(confGfxPreset, s3Ov, confGfxSkies);
-    if ( (f == skyF || f == s3F) && !GfxSettings::EnvLocked(f) && confGfxPreset >= 0
-         && confGfxSkies != GfxSettings::SKIES_FOLLOW )
-        lv = std::string(GfxSettings::LevelLabel(f, f == skyF ? skyLv : s3Lv)) + "*";
-    video_button->SetText(1178, lv);
-    video_button->SetText(1180, skyLv <= 0 ? "SKIES: ORIGINAL" : (s3Lv > 0 ? "SKIES: NEW + 3D" : "SKIES: NEW"));
+    for (int i = 0; i < kGfxAdvSlots; i++)
+    {
+        NC_STACK_button::button_66arg b;
+        b.field_4 = 0;
+        const bool used = i < kGfxAdvRowCount && (kGfxAdvRows[i].kind != ADV_FOG || GFX::Engine.ShaderRenderer());
+        for (int id : {1401 + i, 1421 + i})
+        {
+            b.butID = id;
+            if ( used )
+                ab->Enable(&b);
+            else
+                ab->Disable(&b);
+        }
+        if ( !used )
+            continue;
+        const GfxAdvRow &r = kGfxAdvRows[i];
+        std::string v;
+        if ( r.kind == ADV_FEATURE )
+        {
+            const int f = GfxSettings::FeatureIndex(r.feature);
+            // render scale on a context without framebuffer objects (legacy GL): always drawn at 100 %, shown so
+            const bool rsOff = !strcmp(r.feature, "RSCALE") && !GFX::Engine.RenderScaleAvailable();
+            v = yw_GfxValue(r.feature, rsOff ? 0 : yw_ConfLevel(this, f));
+        }
+        else if ( r.kind == ADV_SKY )
+        {
+            const int sk = GfxSettings::EnvLocked(skyF) ? GfxSettings::EffectiveLevel(skyF)
+                         : GfxSettings::SkiesFor(confGfxPreset, confGfxOverride[skyF], confGfxSkies);
+            const int s3 = sk <= 0 ? 0 : GfxSettings::EnvLocked(s3F) ? GfxSettings::EffectiveLevel(s3F)
+                         : GfxSettings::Sky3dFor(confGfxPreset, confGfxOverride[s3F], confGfxSkies, confLook);
+            v = Locale::Text::Advanced(sk <= 0 ? Locale::ADV_VAL_1998 : (s3 > 0 ? Locale::ADV_VAL_SKY3D : Locale::ADV_VAL_REFORGED));
+        }
+        else if ( r.kind == ADV_FOG )
+            v = Locale::Text::Advanced(confViewShape == GfxSettings::VIEWSHAPE_WIDE ? Locale::ADV_VAL_WIDE : Locale::ADV_VAL_ROUND);
+        else
+#ifdef __ANDROID__
+            v = Locale::Text::Advanced(confVideos == GfxSettings::VIDEOS_LOOK ? Locale::ADV_VAL_ASLOOK
+                                       : (confVideos == GfxSettings::VIDEOS_HD ? Locale::ADV_VAL_ON : Locale::ADV_VAL_OFF));
+#else
+            v = Locale::Text::Advanced(confVideos == GfxSettings::VIDEOS_LOOK ? Locale::ADV_VAL_MATCHLOOK
+                                       : (confVideos == GfxSettings::VIDEOS_HD ? Locale::ADV_VAL_SHARPER : Locale::ADV_VAL_1998));
+#endif
+        Locale::ADV label = r.label;
+#ifndef __ANDROID__
+        if ( r.kind == ADV_VIDEOS )
+            label = Locale::ADV_ROW_CUTSCENES;   // "Cutscenes: Match look / Sharper / 1998"
+#endif
+        ab->SetText(1421 + i, Locale::Text::Advanced(label));
+        ab->SetText(1401 + i, v);
+    }
+    // the restart note + RESTART NOW while a change on these pages needs a new start
+    const bool restart = yw_ConfNeedsRestart(this) && !GfxSettings::UnsavedChanges();
+    NC_STACK_button::button_66arg b;
+    b.field_4 = 0;
+    for (int id : {1451, 1452})
+    {
+        b.butID = id;
+        if ( restart )
+            ab->Enable(&b);
+        else
+            ab->Disable(&b);
+    }
+    ab->SetText(1451, Locale::Text::Advanced(Locale::ADV_RESTART_NOTE));
+    ab->SetText(1452, Locale::Text::Advanced(Locale::ADV_RESTART_NOW));
+    ab->SetText(1453, Locale::Text::Advanced(Locale::ADV_ADV_RESET));
+    ab->SetText(1454, Locale::Text::Advanced(Locale::ADV_GFX_BASIC));
 }
 
-// Graphics rows: one click (1142 preset, 1143 feature, 1144 level, 1145 Original, 1146 Skies Original/New/New+3D).
+// The flat Options button set holds two pages (src/options_layout.h): show the open page's controls, hide the
+// others. QUALITY stays greyed under the 1998 look; the old Graphics-row buttons 1178-1180 stay hidden.
+void UserData::OptionsApplyPage()
+{
+    if ( !video_button )
+        return;
+#ifdef UA_VR_ENABLED
+    if ( VR::Active() )
+        return;
+#endif
+#ifdef __ANDROID__
+    // the Quest / phone page keeps its 22868e5 controls and places: QUALITY greyed under 1998, ADVANCED shown,
+    // the old Graphics-row buttons hidden
+    {
+        NC_STACK_button::button_66arg en;
+        en.butID = 1245;
+        en.field_4 = 1;
+        if ( confLook == GfxLook::LOOK_1998 )
+            video_button->Disable(&en);
+        else
+            video_button->Enable(&en);
+        en.field_4 = 0;
+        for (int id : {1178, 1179, 1180})
+        {
+            en.butID = id;
+            video_button->Disable(&en);
+        }
+        en.butID = 1177;
+        video_button->Enable(&en);
+        return;
+    }
+#endif
+    for (size_t i = 0; i < OptionsLayout::kItemCount; i++)
+    {
+        const OptionsLayout::Item &it = OptionsLayout::kItems[i];
+        NC_STACK_button::button_66arg b;
+        b.butID = it.id;
+        b.field_4 = 0;
+        if ( it.page != optionsPage )
+            video_button->Disable(&b);
+#if UA_MONITOR_ROW
+        else if ( it.id == OptionsLayout::ID_MONITOR && !MonitorChoice::RowShown((int)s_monitorNames.size()) )
+            video_button->Disable(&b);   // one display: no row
+#endif
+        else if ( (it.id == OptionsLayout::ID_QUALITY && confLook == GfxLook::LOOK_1998) ||
+                  (it.id == OptionsLayout::ID_CMDR && p_YW->_isNetGame) )
+        {
+            // greyed, still drawn (QUALITY: the 1998 game has nothing to scale; the value is kept. Enemy commanders
+            // in a network game: every player plays 1998 there, see its help line). Enable first: a page that
+            // hid it cleared its draw flag, and a greying Disable keeps the flag as it finds it
+            video_button->Enable(&b);
+            b.field_4 = 1;
+            video_button->Disable(&b);
+        }
+        else
+            video_button->Enable(&b);
+    }
+    // the page titles' buttons: the other page's name, shortened where the column is narrow
+    if ( gfxRowW > 0 )
+    {
+        const int w = gfxRowW - gfxRowW * 60 / 100;
+        video_button->SetText(OptionsLayout::ID_TOGFX, yw_Fit(18, Locale::Text::Advanced(Locale::ADV_ADV_TITLE),
+                                                              Locale::Text::Advanced(Locale::ADV_GFX_ADVANCED), w));
+    }
+}
+
+// a resolution picked in the list and not yet applied that needs its confirm (Options OK / Enter ask the same)
+static bool yw_ResChangePending(UserData *u)
+{
+    return (u->_settingsChangeOptions & 1) && u->_gfxMode != u->p_YW->_gfxMode && u->_gfxMode &&
+           !yw_IsDesktopSize(u->_gfxMode);
+}
+
+// close the Options page's drop-down lists when a page change takes them off the screen, and lift their opener
+// buttons as the lists' own close does (else the next click on the opener only lifts it)
+static void yw_CloseOptionLists(UserData *u)
+{
+    NC_STACK_button::button_66arg st;
+    st.field_4 = 2;
+    if ( u->video_listvw.IsOpen() )
+    {
+        u->p_YW->GuiWinClose( &u->video_listvw );
+        st.butID = 1156;
+        u->video_button->SetState(&st);
+    }
+    if ( u->d3d_listvw.IsOpen() )
+    {
+        u->p_YW->GuiWinClose( &u->d3d_listvw );
+        st.butID = 1172;
+        u->video_button->SetState(&st);
+    }
+}
+
+// open / close the ADVANCED page (the Options page hides while it is open)
+static void yw_GfxAdvShow(UserData *u, bool open)
+{
+    u->confGfxAdvanced = open && u->gfxadv_button;
+    if ( !u->gfxadv_button )
+        return;
+    if ( u->confGfxAdvanced )
+    {
+        u->video_button->HideScreen();
+        u->gfxadv_button->ShowScreen();
+    }
+    else
+    {
+        u->gfxadv_button->HideScreen();
+        if ( u->EnvMode == ENVMODE_SETTINGS )
+            u->video_button->ShowScreen();
+    }
+}
+
+// one step of a feature row: off <-> the quality's own level for on/off rows, else the next level
+static void yw_GfxStepFeature(UserData *u, int f)
+{
+    if ( f < 0 || GfxSettings::EnvLocked(f) )
+        return;
+    const char *n = GfxSettings::FeatureName(f);
+    if ( !strcmp(n, "RSCALE") && !GFX::Engine.RenderScaleAvailable() )
+        return;   // no framebuffer objects on this OpenGL: render scale stays at 100 %
+    const int skyF = GfxSettings::FeatureIndex("SKY");
+    const int s3F = GfxSettings::FeatureIndex("SKY3D");
+    (void)skyF;
+    (void)s3F;
+    if ( !strcmp(n, "DRAWDIST") )
+    {
+        // the quality's -> 1998 -> Short -> Medium -> Far -> Maximum -> the quality's (any own level)
+        u->confDrawOwn = u->confDrawOwn >= GfxSettings::MaxLevel(f) ? -1 : u->confDrawOwn + 1;
+        u->confGfxOverride[f] = (u->confDrawOwn < 0 || u->confDrawOwn == GfxSettings::PresetLevel(u->confGfxPreset, f)) ? -1 : u->confDrawOwn;
+        return;
+    }
+    const int base = yw_ConfPresetLevel(u->confGfxPreset, u->confLook, f);
+    const int cur = u->confGfxOverride[f] >= 0 ? u->confGfxOverride[f] : base;
+    int nxt;
+    if ( yw_GfxOnOff(n) )
+        nxt = cur > 0 ? 0 : std::max(base, 1);
+    else if ( !strcmp(n, "UISTYLE") )
+        nxt = cur > 0 ? 0 : 1;
+    else
+        nxt = (cur + 1) % (GfxSettings::MaxLevel(f) + 1);
+    u->confGfxOverride[f] = (nxt == base) ? -1 : nxt;
+}
+
+// Graphics rows: one click. Options page: 1142 LOOK, 1245 QUALITY, 1143 ADVANCED (opens its page); 1147 Aspect,
+// 1148 Interface size, 1149 High-DPI. ADVANCED page: 1401.. a row's value, 1452 RESTART NOW, 1453 reset to the
+// quality's, 1454 / 1145 BACK. 1144 / 1146 (older click scripts): the first row's level / the Sky row.
 void UserData::GfxMenuCode(int code)
 {
     // Graphics rows: edit the conf copy; OK applies.
-    const int nf = std::min(GfxSettings::FeatureCount(), 32);
-    if ( code == 1142 )
+    if ( code >= 1147 && code <= 1149 )
     {
-        // ORIGINAL..ULTRA (the VR column is for the Quest line).
-        confGfxPreset = confGfxPreset < 0 ? GfxSettings::PRESET_ORIGINAL
-                      : (confGfxPreset + 1) % (GfxSettings::PRESET_ULTRA + 1);
+        // Screen fit (ASPECT / INTERFACE / HIGH-DPI): next value; OK applies it on its own
+        // (0x20000), never as a graphics-preset write.
+        if ( code == 1147 )
+            confAspect = DisplayLayout::NextAspect(confAspect);
+        else if ( code == 1148 )
+            confUiSize = DisplayLayout::NextUiSize(confUiSize);
+        else
+            confHighDpi = !confHighDpi;
+        _settingsChangeOptions |= 0x20000;
+        GfxMenuRefresh();
+        return;
+    }
+#if UA_MONITOR_ROW
+    if ( code == OptionsLayout::CODE_MONITOR )
+    {
+        // MONITOR: the next display; OK stores it for the next start and offers the restart (0x20000)
+        confMonitor = MonitorChoice::Next(confMonitor, (int)s_monitorNames.size());
+        _settingsChangeOptions |= 0x20000;
+        GfxMenuRefresh();
+        return;
+    }
+#endif
+#if UA_BACKGROUND_ROW
+    if ( code == OptionsLayout::CODE_BACKGROUND )
+    {
+        // IN BACKGROUND: the next value; OK applies it with the other display settings (0x20000)
+        confBackground = BackgroundMode::Next(confBackground);
+        _settingsChangeOptions |= 0x20000;
+        GfxMenuRefresh();
+        return;
+    }
+#endif
+#if UA_FPSLIMIT_ROW
+    if ( code == OptionsLayout::CODE_FPSLIMIT )
+    {
+        // FRAME RATE LIMIT: the next step; OK applies it with the other display settings (0x20000)
+        confFpsLimit = FrameLimit::Next(confFpsLimit, System::IniConf::GfxMaxFps.Get<int>());
+        _settingsChangeOptions |= 0x20000;
+        GfxMenuRefresh();
+        return;
+    }
+#endif
+#if UA_SYNC_ROW
+    if ( code == OptionsLayout::CODE_SYNC )
+    {
+        // SCREEN SYNC: on / off; OK applies it with the other display settings (0x20000)
+        confScreenSync = !confScreenSync;
+        _settingsChangeOptions |= 0x20000;
+        GfxMenuRefresh();
+        return;
+    }
+#endif
+    if ( code == 1290 )
+    {
+        // TV MODE: on / off; OK applies it with the other screen-fit settings. Turning it on
+        // puts Interface size back to AUTO (TV mode's size), so the switch always shows its
+        // effect; a size picked afterwards is kept.
+        confTvMode = !confTvMode;
+        if ( confTvMode )
+            confUiSize = DisplayLayout::UISIZE_AUTO;
+        _settingsChangeOptions |= 0x20000;
+        GfxMenuRefresh();
+        return;
+    }
+    if ( code == 1142 || code == 1245 )
+    {
+        // LOOK: 1998 <-> REFORGED (everything together: per-feature rows, own draw distance and skies back to the
+        // look's own). QUALITY: LOW -> MEDIUM -> HIGH -> ULTRA (REFORGED only; per-feature rows and the own draw
+        // distance back to the quality's, the skies choice stays).
+        if ( code == 1142 )
+        {
+            confLook = confLook == GfxLook::LOOK_1998 ? GfxLook::LOOK_REFORGED : GfxLook::LOOK_1998;
+            confGfxSkies = GfxSettings::SKIES_FOLLOW;
+        }
+        else
+        {
+            if ( confLook == GfxLook::LOOK_1998 )
+                return;
+            confQuality = GfxLook::NextQuality(confQuality);
+        }
+        confGfxPreset = GfxLook::PresetFor(confLook, confQuality);
         for (int f = 0; f < 32; f++)
-            confGfxOverride[f] = -1;
+            if ( !GfxSettings::DeviceRow(f) )   // render scale: a device choice, kept
+                confGfxOverride[f] = -1;
+        confDrawOwn = -1;
     }
     else if ( code == 1143 )
-        confGfxRow = (confGfxRow + 1) % nf;
-    else if ( code == 1144 )
     {
-        if ( confGfxPreset < 0 )
-            confGfxPreset = GfxSettings::PRESET_ORIGINAL;
-        const int f = confGfxRow;
-        const int skyF = GfxSettings::FeatureIndex("SKY");
-        const int s3F = GfxSettings::FeatureIndex("SKY3D");
-        if ( (f == skyF || f == s3F) && skyF >= 0 && s3F >= 0 && confGfxSkies != GfxSettings::SKIES_FOLLOW )
-        {
-            // Editing a sky row leaves the Skies choice, so first freeze what the choice shows
-            // into both rows (the step below starts from the displayed level; the other sky row keeps its look).
-            const int sk = GfxSettings::SkiesFor(confGfxPreset, confGfxOverride[skyF], confGfxSkies);
-            const int s3 = GfxSettings::Sky3dFor(confGfxPreset, confGfxOverride[s3F], confGfxSkies);
-            confGfxOverride[skyF] = (sk == GfxSettings::PresetLevel(confGfxPreset, skyF)) ? -1 : sk;
-            confGfxOverride[s3F] = (s3 == GfxSettings::PresetLevel(confGfxPreset, s3F)) ? -1 : s3;
-            confGfxSkies = GfxSettings::SKIES_FOLLOW; // picking a sky level = new skies at that level
-        }
-        const int cur = confGfxOverride[f] >= 0 ? confGfxOverride[f]
-                      : GfxSettings::PresetLevel(confGfxPreset, f);
-        const bool onOff = f == s3F; // OFF / ON only
-        const int nxt = onOff ? (cur > 0 ? 0 : 1) : (cur + 1) % 4;
-        confGfxOverride[f] = (nxt == GfxSettings::PresetLevel(confGfxPreset, f)) ? -1 : nxt;
+#ifndef __ANDROID__
+        yw_CloseOptionLists(this);   // the resolution list belongs to the Options page
+#endif
+        yw_GfxAdvShow(this, true);   // only a view change: nothing to apply
+        GfxMenuRefresh();
+        return;
     }
-    else if ( code == 1146 )
+    else if ( code == 1145 || code == 1454 )
     {
-        // Skies: Original -> New -> New + 3D clouds -> Original, independent of the preset (kept when the
-        // preset changes). The step starts from what the button shows (preset rows when following).
-        if ( confGfxPreset < 0 )
-            confGfxPreset = GfxSettings::PRESET_ORIGINAL;
+        optionsPage = OptionsLayout::PAGE_MAIN;
+        yw_GfxAdvShow(this, false);  // BACK: the rows keep what was set; OK on the Options page applies
+        GfxMenuRefresh();
+        return;
+    }
+    else if ( code == OptionsLayout::ID_ADV_TODISPLAY || code == OptionsLayout::CODE_TOGFX || code == OptionsLayout::CODE_BACK )
+    {
+        // only a view change, nothing to apply: ADVANCED -> Display and compatibility, its "Advanced graphics" back
+        // to ADVANCED, its Back to Options (OK there applies everything, as from the ADVANCED page)
+        yw_CloseOptionLists(this);
+        if ( code == OptionsLayout::ID_ADV_TODISPLAY )
+        {
+            optionsPage = OptionsLayout::PAGE_DISPLAY;
+            yw_GfxAdvShow(this, false);
+        }
+        else if ( code == OptionsLayout::CODE_TOGFX )
+        {
+            optionsPage = OptionsLayout::PAGE_MAIN;
+            yw_GfxAdvShow(this, true);
+        }
+        else
+            optionsPage = OptionsLayout::PAGE_MAIN;
+        printf("options: page %s\n", confGfxAdvanced ? "advanced graphics" : optionsPage ? "display" : "options");
+        GfxMenuRefresh();
+        return;
+    }
+    else if ( code == 1453 )
+    {
+        // reset to the quality's: every row back to what LOOK + QUALITY give (own choices too)
+        for (int f = 0; f < 32; f++)
+            confGfxOverride[f] = -1;
+        confDrawOwn = -1;
+        confGfxSkies = GfxSettings::SKIES_FOLLOW;
+        confViewShape = GfxSettings::VIEWSHAPE_ROUND;
+        confVideos = GfxSettings::VIDEOS_LOOK;
+        _settingsChangeOptions |= 0x40000;
+    }
+    else if ( code == 1452 )
+    {
+        // RESTART NOW from the ADVANCED page: apply everything as OK does, then start again. A resolution picked on
+        // the Options page and not yet confirmed goes through its confirm first, as with OK: nothing is applied here
+        // then; the box's OK applies everything, and the title offers the restart a change still needs.
+        optionsPage = OptionsLayout::PAGE_MAIN;
+        yw_GfxAdvShow(this, false);
+        if ( yw_ResChangePending(this) )
+        {
+            printf("options: restart now: the new resolution is confirmed first\n");
+            GfxMenuRefresh();
+            ShowConfirmDialog(5, Locale::Text::Dialogs(Locale::DLG_S_RESCHANGE), Locale::Text::Dialogs(Locale::DLG_S_RESWARN), 0);
+            return;
+        }
+        sb_0x46aa8c();
+        _restartPromptDue = false;
+        if ( _gfxSaveFailed || GfxSettings::UnsavedChanges() )
+            return;   // not saved: a new start would bring the old settings back (the notice says why)
+        AppRestart::Request("options (advanced)");
+        envAction.action = EnvAction::ACTION_QUIT;
+        return;
+    }
+    else if ( code == 1146 || (code >= 1401 && code < 1401 + kGfxAdvRowCount && kGfxAdvRows[code - 1401].kind == ADV_SKY) )
+    {
+        // Sky: 1998 -> Reforged -> Reforged + 3D clouds -> 1998 (the Skies choice, kept when the quality changes).
+        // The step starts from what the row shows.
         const int skyF = GfxSettings::FeatureIndex("SKY");
         const int s3F = GfxSettings::FeatureIndex("SKY3D");
         const int cur = GfxSettings::SkiesFor(confGfxPreset, skyF >= 0 ? confGfxOverride[skyF] : -1, confGfxSkies);
-        const int cur3 = GfxSettings::Sky3dFor(confGfxPreset, s3F >= 0 ? confGfxOverride[s3F] : -1, confGfxSkies);
+        const int cur3 = GfxSettings::Sky3dFor(confGfxPreset, s3F >= 0 ? confGfxOverride[s3F] : -1, confGfxSkies, confLook);
         confGfxSkies = cur <= 0 ? GfxSettings::SKIES_NEW
                      : (cur3 <= 0 ? GfxSettings::SKIES_NEW3D : GfxSettings::SKIES_ORIGINAL);
+        if ( skyF >= 0 )
+            confGfxOverride[skyF] = -1;   // the choice decides both sky rows
+        if ( s3F >= 0 )
+            confGfxOverride[s3F] = -1;
+    }
+    else if ( code == 1144 || (code >= 1401 && code < 1401 + kGfxAdvRowCount) )
+    {
+        const GfxAdvRow &r = kGfxAdvRows[code == 1144 ? 0 : code - 1401];
+        if ( r.kind == ADV_FOG )
+        {
+            confViewShape = confViewShape == GfxSettings::VIEWSHAPE_WIDE ? GfxSettings::VIEWSHAPE_ROUND
+                                                                        : GfxSettings::VIEWSHAPE_WIDE;
+            _settingsChangeOptions |= 0x40000;   // own choice: no preset write
+            GfxMenuRefresh();
+            return;
+        }
+        if ( r.kind == ADV_VIDEOS )
+            confVideos = confVideos == GfxSettings::VIDEOS_LOOK ? GfxSettings::VIDEOS_HD
+                       : (confVideos == GfxSettings::VIDEOS_HD ? GfxSettings::VIDEOS_1998 : GfxSettings::VIDEOS_LOOK);
+        else
+            yw_GfxStepFeature(this, GfxSettings::FeatureIndex(r.feature));
     }
     else
-    {
-        confGfxPreset = GfxSettings::PRESET_ORIGINAL;
-        for (int f = 0; f < 32; f++)
-            confGfxOverride[f] = -1;
-        confGfxSkies = GfxSettings::SKIES_FOLLOW; // one step back to the whole original game
-    }
+        return;
     _settingsChangeOptions |= 0x10000;
     GfxMenuRefresh();
 }
 
 // Go to options menu
+void yw_UrlOpenFailed(NC_STACK_ypaworld *yw, const std::string &url)
+{
+    if ( !yw )
+        return;
+    const std::string l1 = Locale::Text::Advanced(Locale::ADV_OPEN_FAIL);
+    const int st = yw->_levelInfo.State;
+    if ( st == TLevelInfo::STATE_PLAYING || st == TLevelInfo::STATE_PAUSED )
+    {
+        // in a mission: one message line (the menu may be open over the battle)
+        yw_arg159 m;
+        m.txt = l1 + " " + url;
+        m.unit = NULL;
+        m.Priority = 100;
+        m.MsgID = 0;
+        yw->ypaworld_func159(&m);
+        yw_MenuNotice(yw, l1, url); // the message log is hidden under the open menu: a box under it too
+    }
+    else if ( yw->_GameShell )
+        yw->_GameShell->ShowConfirmDialog(ConfirmBox::URL_FAILED, l1, url, 1); // title / Options: a box with OK (its own mode: OK runs nothing)
+    printf("open url: told the player to type %s\n", url.c_str());
+}
+
 std::string yw_UsageStatsCaption()
 {
-    return UsageStats::Enabled() ? "SEND ANONYMOUS USAGE STATS: ON" : "SEND ANONYMOUS USAGE STATS: OFF";
+    return Locale::Text::Advanced(UsageStats::Enabled() ? Locale::ADV_STATS_ON : Locale::ADV_STATS_OFF);
 }
 
 void yw_UsageStatsToggle()
@@ -1747,15 +3050,190 @@ void yw_UsageStatsToggle()
     printf("usage stats: %s (Options)\n", UsageStats::Enabled() ? "on" : "off");
 }
 
+// ---- Options: ENEMY COMMANDERS + Edit tuning file (src/aituning.h) ----
+
+#if !defined(__ANDROID__)
+bool yw_OpenSystem(const std::string &target); // main.cpp: the system opener (UA_OPEN_URL_LOG notes it in test runs)
+
+// the tuning file's full path, for the box that names it
+static std::string yw_TuningAbsPath(const std::string &path)
+{
+    const bool absolute = (!path.empty() && (path[0] == '/' || path[0] == '\\')) || (path.size() > 1 && path[1] == ':');
+    if ( absolute )
+        return path;
+    char cwd[4096];
+    if ( !getcwd(cwd, sizeof(cwd)) )
+        return path;
+    std::string d(cwd);
+#if defined(_WIN32)
+    const char sep = '\\';
+#else
+    const char sep = '/';
+#endif
+    if ( !d.empty() && d.back() != '/' && d.back() != '\\' )
+        d += sep;
+    return d + path;
+}
+
+// what the system opener gets for a file or folder: macOS opens by file:// address, Windows and Linux by path
+static std::string yw_OpenTarget(const std::string &abs)
+{
+#if defined(__APPLE__)
+    return AITune::FileUrl(abs);
+#else
+    return abs;
+#endif
+}
+
+// The box's lines hold 46 characters in both looks (the 1998 look's face is wider than the modern one the box
+// measures with), so the box texts are kept to that and a path loses leading folders ("...") until it fits: the
+// file's own name and the folders just above it always show (the full path is in the log).
+static const size_t kBoxChars = 46;
+static std::string yw_FitPath(const std::string &path)
+{
+    std::string p = path;
+    for (int guard = 0; guard < 64 && p.size() > kBoxChars; guard++)
+    {
+        const size_t from = p.compare(0, 3, "...") == 0 ? 4 : 1;
+        const size_t cut = p.find_first_of("/\\", from);
+        if ( cut == std::string::npos )
+            break;
+        p = "..." + p.substr(cut);
+    }
+    return p;
+}
+
+// an information box with OK (ConfirmBox::TUNING_INFO; the Options page stays under it)
+static void yw_TuningBox(UserData *u, Locale::ADV l1, const std::string &l2)
+{
+    u->ShowConfirmDialog(ConfirmBox::TUNING_INFO, Locale::Text::Advanced(l1), yw_FitPath(l2), 1);
+}
+#endif
+
+void UserData::CommanderRefresh()
+{
+    if ( !video_button )
+        return;
+    const bool file = AITune::FileExists(AITune::FilePath());
+    // a network game plays 1998 whatever is chosen: the button says so (greyed by OptionsApplyPage)
+    const Locale::ADV v = p_YW->_isNetGame ? Locale::ADV_VAL_1998 : file ? Locale::ADV_CMDR_CUSTOM
+                        : (confCommander == AITune::CHOICE_SMARTER ? Locale::ADV_CMDR_SMARTER : Locale::ADV_VAL_1998);
+    video_button->SetText(OptionsLayout::ID_CMDR, Locale::Text::Advanced(v));
+}
+
+void UserData::CommanderCode(int code)
+{
+#if defined(__ANDROID__)
+    (void)code;
+#else
+    const std::string path = AITune::FilePath();
+    if ( code == OptionsLayout::ID_CMDR )
+    {
+        if ( p_YW->_isNetGame )
+        {
+            printf("options: enemy commanders: a network game plays 1998 (switch not used)\n");
+            return;
+        }
+        if ( AITune::FileExists(path) )
+        {
+            // the file wins over the switch: offer to put it aside (OK = use the switch, CANCEL = keep the file)
+            ShowConfirmDialog(ConfirmBox::TUNING_FILE, Locale::Text::Advanced(Locale::ADV_CMDR_FILE_L1), Locale::Text::Advanced(Locale::ADV_CMDR_FILE_L2), 0);
+            printf("options: enemy commanders: the tuning file decides; asked whether to use the switch instead\n");
+            return;
+        }
+        confCommander = confCommander == AITune::CHOICE_SMARTER ? AITune::CHOICE_1998 : AITune::CHOICE_SMARTER;
+        confCommanderChanged = true;
+        printf("options: enemy commanders: %s (applies with OK, from the next mission)\n", AITune::ChoiceKey(confCommander));
+        CommanderRefresh();
+    }
+    else if ( code == OptionsLayout::ID_TUNING_EDIT )
+    {
+        // Edit tuning file: make it if there is none (the player's own put-aside file first, else the shipped
+        // example, else the built-in values), open it in the text editor, else its folder, else name it in a box
+        std::string base;
+        if ( char *b = SDL_GetBasePath() )
+        {
+            base = b;
+            SDL_free(b);
+        }
+        const AITune::EEnsure e = AITune::EnsureFile(path, AITune::ExampleCandidates(base));
+        const std::string abs = yw_TuningAbsPath(path);
+        static const char *what[] = {"already there", "put-aside file restored", "made from the shipped example",
+                                     "made from the built-in values (no example found)", "could not be made"};
+        printf("tuning file: %s: %s\n", abs.c_str(), what[e]);
+        if ( e == AITune::ENSURE_FAILED )
+        {
+            yw_TuningBox(this, Locale::ADV_TUNING_FAILED, abs);
+            return;
+        }
+        Locale::ADV l1 = Locale::ADV_TUNING_OPENED;
+        if ( !yw_OpenSystem(yw_OpenTarget(abs)) )
+        {
+            std::string dir = abs;
+            const size_t slash = dir.find_last_of("/\\");
+            dir = slash == std::string::npos ? std::string(".") : dir.substr(0, slash + 1);
+            l1 = yw_OpenSystem(yw_OpenTarget(dir)) ? Locale::ADV_TUNING_FOLDER : Locale::ADV_TUNING_OPENIT;
+            printf("tuning file: %s\n", l1 == Locale::ADV_TUNING_FOLDER ? "the editor could not be opened; its folder is open"
+                                                                        : "neither the editor nor the folder could be opened");
+        }
+        yw_TuningBox(this, l1, abs);
+        CommanderRefresh();
+    }
+#endif
+}
+
+void UserData::CommanderTurnOffFile()
+{
+#if !defined(__ANDROID__)
+    const std::string path = AITune::FilePath();
+    const std::string off = AITune::TurnOff(path);
+    if ( !off.empty() )
+        printf("options: tuning file renamed to %s: the switch decides again\n", off.c_str());
+    else
+    {
+        printf("options: the tuning file %s could not be renamed\n", path.c_str());
+        yw_TuningBox(this, Locale::ADV_CMDR_FILE_L1, yw_TuningAbsPath(path));
+    }
+    CommanderRefresh();
+#endif
+}
+
 void UserData::ShowOptionsMenu()
 {
+    printf("shell: Options page opened\n");
     titel_button->HideScreen();
 
+    confGfxAdvanced = false;
+    optionsPage = OptionsLayout::PAGE_MAIN;
+    if ( gfxadv_button )
+        gfxadv_button->HideScreen();
+#ifndef __ANDROID__
+    {
+        confShowFps = yw_ShowFps();
+        NC_STACK_button::button_66arg fb;
+        fb.butID = OptionsLayout::ID_SHOWFPS;
+        fb.field_4 = confShowFps ? 1 : 2;   // 1 = ticked, 2 = clear
+        video_button->SetState(&fb);
+        confTips = Newcomer::TipsOn(p_YW);   // Beginner tips (this profile)
+        fb.butID = OptionsLayout::ID_TIPS;
+        fb.field_4 = confTips ? 1 : 2;
+        video_button->SetState(&fb);
+        video_button->SetText(OptionsLayout::ID_TIPSRESET, Locale::Text::Advanced(Locale::ADV_TIPS_RESET));
+    }
+#endif
     GfxMenuLoad();
 #ifdef UA_VR_ENABLED
     if ( !VR::Active() )
 #endif
+    {
         video_button->SetText(1240, yw_UsageStatsCaption()); // may have changed in VR / at start-up
+        // REPORT A BUG opens the in-game box: the button names its key as bound now (Input Settings)
+        const std::string k = ReportBox::KeyName(p_YW);
+        video_button->SetText(1241, Locale::Text::Advanced(Locale::ADV_REPORT_BUG) + (k.empty() ? std::string() : " (" + k + ")"));
+    }
+    confCommander = AITune::Choice();
+    confCommanderChanged = false;
+    CommanderRefresh();
 
     video_button->ShowScreen();
 
@@ -1767,7 +3245,47 @@ void UserData::ShowOptionsMenu()
         p_YW->GuiWinOpen( &video_listvw );
     }
 
-    video_listvw.selectedEntry = _gfxModeIndex;
+    SyncModeList();
+}
+
+// The resolution list is built here, when Options (or its dropdown) opens, for the
+// window's current display and pixel scale, and never while the dropdown is open (a
+// display or scale change closes it; the next open rebuilds). The choice is kept by its
+// dimensions (_gfxMode); list indices are recomputed on every build.
+void UserData::SyncModeList()
+{
+    GFX::GFXEngine::Instance.RebuildModeList();
+    const int n = (int)GFX::GFXEngine::Instance.GetAvailableModes().size();
+    int idx = -1;
+    if ( _gfxMode.w > 0 && _gfxMode.h > 0 )
+        idx = GFX::GFXEngine::Instance.GetGfxModeIndex(Common::Point(_gfxMode.w, _gfxMode.h));
+    _gfxModeIndex = idx;                      // -1: the chosen size is not offered on this display
+    if ( idx < 0 && _gfxMode.native )
+    {
+        // the size is not listed here (kept by the profile, or the window on another display): no native mark
+        _gfxMode.native = false;
+        if ( video_button )
+            video_button->SetText(1156, yw_ShellResCaption(_gfxMode));
+    }
+    if ( idx >= 0 )
+    {
+        // this display's entry (its native mark), the closed row's caption with it
+        const bool win = _gfxMode.windowed;
+        _gfxMode = GFX::GFXEngine::Instance.GetAvailableModes().at(idx);
+        _gfxMode.windowed = win;
+        if ( video_button )
+            video_button->SetText(1156, yw_ShellResCaption(_gfxMode));
+    }
+    video_listvw.numEntries = n;
+    video_listvw.selectedEntry = idx < 0 ? 0 : idx;
+    int first = video_listvw.firstShownEntries;
+    if ( video_listvw.selectedEntry < first || video_listvw.selectedEntry >= first + video_listvw.shownEntries )
+        first = video_listvw.selectedEntry;
+    if ( first > n - video_listvw.shownEntries )
+        first = n - video_listvw.shownEntries;
+    video_listvw.firstShownEntries = first < 0 ? 0 : first;
+    _resListOpenSel = video_listvw.selectedEntry;
+    printf("options: %d resolutions, selected %dx%d at index %d\n", n, _gfxMode.w, _gfxMode.h, idx);
 }
 
 void UserData::ShowSaveLoadMenu()
@@ -1797,6 +3315,9 @@ void UserData::ShowInputSettings()
     button_input_button->ShowScreen();
 
     EnvMode = ENVMODE_INPUT;
+    // the layout and route settings start from the profile each time the page opens
+    confRouteAppend = (p_YW->_preferences & World::PREF_ROUTE_APPEND) != 0;
+    RefreshInputControls();
     p_YW->GuiWinClose( &input_listview );
     p_YW->GuiWinOpen( &input_listview );
 }
@@ -1938,7 +3459,26 @@ void UserData::ShowMenuMsgBox(int code, const std::string &txt1, const std::stri
 
 void UserData::ShowConfirmDialog( int a2, const std::string &txt1, const std::string &txt2, int a5)
 {
+    yw_KeysAskRowsOff(this); // every box but the keys question has the 1998 two caption rows
     confirmMode = a2;
+
+    // the 1998 captions and width (modes 7 / 8 relabel them after this call)
+    confirm_button->SetText(1300, Locale::Text::Common(Locale::CMN_OK));
+    confirm_button->SetText(1301, Locale::Text::Common(Locale::CMN_CANCEL));
+    {
+        NC_STACK_button::button_arg76 w;
+        w.xpos = -1;
+        w.ypos = -1;
+        w.width = p_YW->_screenSize.x * 0.125;
+        w.butID = 1300;
+        confirm_button->setXYWidth(&w);
+        w.butID = 1301;
+        confirm_button->setXYWidth(&w);
+        NC_STACK_button::button_66arg off;
+        off.butID = 1301;
+        off.field_4 = 0;
+        confirm_button->Disable(&off); // setXYWidth made it clickable; enabled below only for two buttons
+    }
 
     NC_STACK_button::button_66arg v12;
     v12.butID = 1300;
@@ -1973,10 +3513,28 @@ void UserData::ShowConfirmDialog( int a2, const std::string &txt1, const std::st
         confirm_button->setXYWidth(&v10);
     }
 
-    confirm_button->SetText(1302, txt1);
+    // the two lines as the .lng has them, unless one is wider than the box in this font (the 1998 look's
+    // bitmap font is wider): then split again where both fit (src/text_wrap.h)
+    TileMap *capFont = GFX::Engine.GetTileset(16);
+    auto measure = [capFont](const std::string &t) {
+        const int w = GFX::Engine.TextWidth(t);
+        return (w >= 0 || !capFont) ? w : capFont->GetWidth(t);
+    };
+    const int room = p_YW->_screenSize.x * 0.5 - (capFont ? capFont->map['a'].w : 8);
+#ifdef __ANDROID__
+    const std::pair<std::string, std::string> lines(txt1, txt2);   // the Quest / phone boxes as they were
+    (void)measure;
+    (void)room;
+#else
+    const std::pair<std::string, std::string> lines = TextWrap::WrapTwoLines(txt1, txt2, measure, room);
+#endif
+    if ( lines.first != txt1 )
+        printf("confirm box: text re-wrapped to fit (%d px)\n", room);
 
-    if ( !txt2.empty() )
-        confirm_button->SetText(1303, txt2);
+    confirm_button->SetText(1302, lines.first);
+
+    if ( !lines.second.empty() )
+        confirm_button->SetText(1303, lines.second);
     else
         confirm_button->SetText(1303, " ");
 
@@ -2029,6 +3587,8 @@ void UserData::InputPageCancel()
     titel_button->ShowScreen();
 }
 
+static int s_keysShown = -1; // the caption on the keys page's KEYS button (-1: set it again)
+
 void UserData::RefreshInputControls()
 {
     if ( !button_input_button )
@@ -2044,14 +3604,560 @@ void UserData::RefreshInputControls()
         { 1065, (p & World::PREF_ENGINERUMBLE) != 0 },
         { 1067, (p & World::PREF_INVERTAIM_TANK) != 0 },
         { 1068, (p & World::PREF_INVERTAIM_AIR) != 0 },
+        { 1075, (p & World::PREF_INVERT_PAD_X) != 0 },
+        { 1076, (p & World::PREF_INVERT_MOUSE_Y) != 0 },
+        { 1077, (p & World::PREF_INVERT_MOUSE_X) != 0 },
+        { 1085, (p & World::PREF_ROUTE_APPEND) != 0 },
     };
     for (const auto &b : boxes)
     {
+        if ( ((b.id >= 1075 && b.id <= 1077) || b.id == 1085) && !yw_DesktopInverts() )
+            continue; // not on the VR shell's page
         v6.butID = b.id;
         v6.field_4 = b.on ? 1 : 2;
         button_input_button->SetState(&v6);
     }
     button_input_button->SetText(1066, Locale::Text::Advanced(altJoystickEnabled ? Locale::ADV_TANKSTICK_AIM : Locale::ADV_TANKSTICK_DRIVE));
+    if ( EnvMode != ENVMODE_INPUT )
+        confRouteAppend = (p & World::PREF_ROUTE_APPEND) != 0;
+    s_keysShown = -1;
+    RefreshKeyLayoutButton();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Keyboard layouts on the keys page (src/key_layout.h). The layout shown is worked out from the
+// keys themselves (1998 / WASD / CUSTOM), never from a stored setting. A switch changes only the
+// keys the two layouts set differently; Reset Defaults gives the factory keys of the layout in
+// effect (asking which when it is CUSTOM). Both change key codes only: no profile file is read,
+// so no other setting (joystick, inverts, VR, video ...) can change. OK keeps the keys, Cancel
+// puts the old ones back.
+// ---------------------------------------------------------------------------------------------
+
+// the page's keys, named as input.def names them (the engine's own key names)
+static std::vector<KeyLayout::Binding> yw_PageBinds(const UserData *u)
+{
+    std::vector<KeyLayout::Binding> out;
+    auto name = [](int16_t c) { return c > 0 ? Input::Engine.KeyNamesTable.at(c).Name : std::string(); };
+    for (size_t i = 1; i < u->InputConfig.size(); i++)
+    {
+        const UserData::TInputConf &k = u->InputConfig[i];
+        const int t = k.Type == World::INPUT_BIND_TYPE_SLIDER ? KeyLayout::BIND_SLIDER
+                    : (k.Type == World::INPUT_BIND_TYPE_BUTTON ? KeyLayout::BIND_BUTTON
+                    : (k.Type == World::INPUT_BIND_TYPE_HOTKEY ? KeyLayout::BIND_HOTKEY : 0));
+        if ( t )
+            out.push_back({t, k.KeyID, t == KeyLayout::BIND_SLIDER ? name(k.NKeyCode) : std::string(), name(k.PKeyCode)});
+    }
+    return out;
+}
+
+static int yw_ConfIndex(int type, int slot)
+{
+    const uint32_t t = type == KeyLayout::BIND_SLIDER ? World::INPUT_BIND_TYPE_SLIDER
+                     : (type == KeyLayout::BIND_BUTTON ? World::INPUT_BIND_TYPE_BUTTON : World::INPUT_BIND_TYPE_HOTKEY);
+    return UserData::InputIndexFromConfig(t, slot);
+}
+
+// write bindings back to the page's keys (only the ones named; "" = no key)
+static void yw_SetPageBinds(UserData *u, const std::vector<KeyLayout::Binding> &binds)
+{
+    for (const KeyLayout::Binding &b : binds)
+    {
+        const int idx = yw_ConfIndex(b.type, b.slot);
+        const int16_t pos = b.pos.empty() ? (int16_t)Input::KC_NONE : Input::Engine.GetKeyIDByName(b.pos);
+        const int16_t neg = b.neg.empty() ? (int16_t)Input::KC_NONE : Input::Engine.GetKeyIDByName(b.neg);
+        if ( idx < 0 || pos < 0 || neg < 0 )
+        {
+            ypa_log_out("input page: key %s / %s for slot %d not known, left as it was\n", b.neg.c_str(), b.pos.c_str(), b.slot);
+            continue;
+        }
+        UserData::TInputConf &k = u->InputConfig[idx];
+        k.PKeyCode = pos;
+        if ( b.type == KeyLayout::BIND_SLIDER )
+            k.NKeyCode = neg;
+    }
+}
+
+static KeyLayout::Layout s_keysTarget = KeyLayout::LAYOUT_WASD;
+static KeyLayout::Plan s_keysPlan;
+static std::vector<std::string> s_keysAsk;       // conflicting keys, asked one by one
+static size_t s_keysAt = 0;
+static std::set<std::string> s_keysKeep;         // ... the ones the player keeps
+
+// "KEYS: 1998" / "KEYS: MODERN (WASD)" / "KEYS: CUSTOM", from the page's keys
+void UserData::RefreshKeyLayoutButton()
+{
+    if ( !button_input_button )
+        return;
+    const int l = KeyLayout::Detect(yw_PageBinds(this));
+    if ( l == s_keysShown )
+        return;
+    s_keysShown = l;
+    button_input_button->SetText(1084, Locale::Text::Advanced(l == KeyLayout::LAYOUT_WASD ? Locale::ADV_KEYS_WASD
+                                 : (l == KeyLayout::LAYOUT_1998 ? Locale::ADV_KEYS_1998 : Locale::ADV_KEYS_CUSTOM)));
+}
+
+static std::string yw_Fill1(std::string s, const std::string &v)
+{
+    const size_t at = s.find("%s");
+    if ( at != std::string::npos )
+        s.replace(at, 2, v);
+    return s;
+}
+
+// "1998 or WASD?" (switch from CUSTOM: KEYS_WHICH; Reset Defaults from CUSTOM: KEYS_RESET; src/confirm_box.h)
+void UserData::KeysAskWhich(int mode)
+{
+    ShowConfirmDialog(mode, Locale::Text::Advanced(Locale::ADV_KEYS_WHICH), std::string(), 0);
+    yw_ConfirmButtons(p_YW, confirm_button, Locale::Text::Advanced(Locale::ADV_KEYS_1998), 1300,
+                      Locale::Text::Advanced(Locale::ADV_KEYS_WASD), 1301);
+}
+
+// a key as the game shows it (the key list's own name: the player's keyboard for character keys,
+// LoadKeyNames), for the WASD layout's key names ("W", "A" ...)
+static std::string yw_KeyShownName(const std::string &key)
+{
+    const int16_t code = Input::Engine.GetKeyIDByName(key);
+    if ( code > 0 && !Input::Engine.KeyTitle.at(code).empty() )
+        return Input::Engine.KeyTitle.at(code);
+    std::string up = key;
+    for (char &c : up)
+        c = (char)toupper((unsigned char)c);
+    return up;
+}
+
+// the KEYS button
+void UserData::KeysButton()
+{
+    const KeyLayout::Layout l = KeyLayout::Detect(yw_PageBinds(this));
+    if ( l == KeyLayout::LAYOUT_CUSTOM )
+    {
+        KeysAskWhich(ConfirmBox::KEYS_WHICH);
+        return;
+    }
+    s_keysTarget = l == KeyLayout::LAYOUT_1998 ? KeyLayout::LAYOUT_WASD : KeyLayout::LAYOUT_1998;
+    // the four driving keys by the names this keyboard has (Z Q S D on AZERTY), as the first-start question
+    const std::string ask = s_keysTarget == KeyLayout::LAYOUT_WASD
+        ? KeysAsk::WithDriveKeys(Locale::Text::Advanced(Locale::ADV_KEYS_ASK_WASD), KeysAsk::DriveKeys(yw_KeyShownName))
+        : Locale::Text::Advanced(Locale::ADV_KEYS_ASK_1998);
+    printf("keys: KEYS confirmation: %s\n", ask.c_str());
+    ShowConfirmDialog(ConfirmBox::KEYS_SWITCH, ask, Locale::Text::Advanced(Locale::ADV_KEYS_OTHERS), 0);
+}
+
+// Reset Defaults
+void UserData::KeysResetButton()
+{
+    const KeyLayout::Layout l = KeyLayout::Detect(yw_PageBinds(this));
+    if ( l == KeyLayout::LAYOUT_CUSTOM )
+        KeysAskWhich(ConfirmBox::KEYS_RESET);
+    else
+        KeysReset(l);
+}
+
+// the next conflicting key (KEYS_CONFLICT: KEEP MINE / REPLACE), or carry the switch out
+void UserData::KeysNextConflict()
+{
+    if ( s_keysAt < s_keysAsk.size() )
+    {
+        const std::string &key = s_keysAsk[s_keysAt];
+        std::string holder;
+        for (const KeyLayout::Conflict &k : s_keysPlan.conflicts)
+            if ( k.key == key && holder.empty() )
+            {
+                const int idx = yw_ConfIndex(k.type, k.slot);
+                holder = idx > 0 ? InputConfigTitle[idx] : std::string("?");
+            }
+        const int16_t code = Input::Engine.GetKeyIDByName(key);
+        const std::string label = code > 0 && !Input::Engine.KeyTitle.at(code).empty() ? Input::Engine.KeyTitle.at(code) : key;
+        ShowConfirmDialog(ConfirmBox::KEYS_CONFLICT, yw_Fill1(Locale::Text::Advanced(Locale::ADV_KEYS_YOURS), label), holder, 0);
+        yw_ConfirmButtons(p_YW, confirm_button, Locale::Text::Advanced(Locale::ADV_KEYS_KEEP), 1300,
+                          Locale::Text::Advanced(Locale::ADV_KEYS_TAKE), 1301);
+        printf("input page: key %s is the player's own key for \"%s\": asked\n", key.c_str(), holder.c_str());
+        return;
+    }
+    std::vector<KeyLayout::Binding> binds = yw_PageBinds(this);
+    const std::vector<KeyLayout::Conflict> lost = KeyLayout::ApplyPlan(binds, s_keysPlan, s_keysKeep);
+    yw_SetPageBinds(this, binds);
+    printf("input page: key layout %s applied (%d keys changed, %d kept by the player, %d taken from other actions)\n",
+           s_keysPlan.target == KeyLayout::LAYOUT_WASD ? "WASD" : "1998", (int)s_keysPlan.changes.size(),
+           (int)s_keysKeep.size(), (int)lost.size());
+    RefreshKeyLayoutButton();
+}
+
+void UserData::KeysSwitch(int target)
+{
+    s_keysPlan = KeyLayout::PlanSwitch(yw_PageBinds(this), (KeyLayout::Layout)target);
+    s_keysAsk.clear();
+    for (const KeyLayout::Conflict &k : s_keysPlan.conflicts)
+        if ( std::find(s_keysAsk.begin(), s_keysAsk.end(), k.key) == s_keysAsk.end() )
+            s_keysAsk.push_back(k.key);
+    s_keysAt = 0;
+    s_keysKeep.clear();
+    KeysNextConflict();
+}
+
+// Reset Defaults: the factory keys of a layout (src/key_layout.h, the same in every language);
+// actions the 1998 file does not have keep the engine's own default
+void UserData::KeysReset(int layout)
+{
+    static bool checked = false;
+    if ( !checked )
+    {
+        // the built-in table is the 1998 factory file: say so (or what differs) once, when the file is there
+        checked = true;
+        if ( FSMgr::FileHandle *f = uaOpenFileAlloc("data:settings/language/input.def", "r") )
+        {
+            std::string text, line;
+            while ( f->ReadLine(&line) )
+                text += line + "\n";
+            delete f;
+            const std::vector<std::string> d = KeyLayout::Diff(KeyLayout::Factory1998(), KeyLayout::ParseFactory(text));
+            if ( d.empty() )
+                printf("input page: factory keys: the built-in 1998 table matches DATA/SETTINGS/LANGUAGE/input.def\n");
+            for (const std::string &s : d)
+                printf("input page: factory keys: input.def differs: %s\n", s.c_str());
+        }
+    }
+    for (TInputConf &konf : InputConfig)
+    {
+        konf.PKeyCode = konf.PKeyCodeDef;
+        konf.NKeyCode = konf.NKeyCodeDef;
+    }
+    yw_SetPageBinds(this, KeyLayout::Factory((KeyLayout::Layout)layout));
+    printf("input page: Reset Defaults: the %s factory keys\n", layout == KeyLayout::LAYOUT_WASD ? "WASD" : "1998");
+    RefreshKeyLayoutButton();
+}
+
+// an answer to one of the keys page's questions: 0 = the left button / Enter, 1 = the right button, 2 = Esc
+void UserData::KeysAnswer(int mode, int answer)
+{
+    if ( mode == ConfirmBox::KEYS_SWITCH )
+    {
+        if ( answer == 0 )
+            KeysSwitch(s_keysTarget);
+        else
+            printf("input page: key layout kept\n");
+    }
+    else if ( mode == ConfirmBox::KEYS_WHICH || mode == ConfirmBox::KEYS_RESET )
+    {
+        if ( answer == 2 )
+            printf("input page: key layout kept\n");
+        else if ( mode == ConfirmBox::KEYS_WHICH )
+            KeysSwitch(answer == 0 ? KeyLayout::LAYOUT_1998 : KeyLayout::LAYOUT_WASD);
+        else
+            KeysReset(answer == 0 ? KeyLayout::LAYOUT_1998 : KeyLayout::LAYOUT_WASD);
+    }
+    else if ( mode == ConfirmBox::KEYS_CONFLICT )
+    {
+        if ( answer == 2 )
+        {
+            printf("input page: key layout switch left (Esc), nothing changed\n");
+            return;
+        }
+        if ( answer == 0 )
+            s_keysKeep.insert(s_keysAsk[s_keysAt]);
+        printf("input page: key %s: %s\n", s_keysAsk[s_keysAt].c_str(), answer == 0 ? "kept for the player's own action" : "replaced");
+        s_keysAt++;
+        KeysNextConflict();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The keys question on the title (src/keys_ask.h): a new player chooses the 1998 keys or the modern
+// WASD layout once, and sees what the modern layout moves. The box is the confirm box with more caption
+// rows (ids 1304.., added while it is up and removed when any box opens or closes), wider rows, the
+// buttons one row under the last, and a panel that grows with the rows (yw_KeysAskPanel). Its answer is
+// kept in SAVE/<profile>/keysask.txt (src/keys_answer.h).
+// ---------------------------------------------------------------------------------------------
+static const int kKeysAskFirstRow = 1304;
+static int s_keysAskExtraRows = 0;        // caption rows added (0 = the 1998 box as it is)
+static int s_keysAskRowCount = 0;         // the rows of the box shown
+static bool s_keysAskChecked = false;     // shown or found not due on this title visit
+static int s_keysAskCandidate = -1;       // this title visit: could be due (1), cannot (0), not looked yet (-1)
+
+static void yw_KeysAskRowsOff(UserData *u)
+{
+    if ( !s_keysAskRowCount || !u->confirm_button )
+        return;
+    for (int i = 0; i < s_keysAskExtraRows; i++)
+        u->confirm_button->Remove(kKeysAskFirstRow + i);
+    s_keysAskExtraRows = 0;
+    s_keysAskRowCount = 0;
+    // the two caption rows and the buttons back where CreateConfirmControls put them
+    const Common::Point &sz = u->p_YW->_screenSize;
+    NC_STACK_button::button_arg76 w;
+    w.xpos = sz.x * 0.25;
+    w.width = sz.x * 0.5;
+    w.butID = 1302;
+    w.ypos = sz.y * 0.4375;
+    u->confirm_button->setXYWidth(&w);
+    w.butID = 1303;
+    w.ypos = sz.y * 0.46875;
+    u->confirm_button->setXYWidth(&w);
+    w.xpos = -1;
+    w.width = -1;
+    w.ypos = sz.y * 0.53125;
+    w.butID = 1300;
+    u->confirm_button->setXYWidth(&w);
+    w.butID = 1301;
+    u->confirm_button->setXYWidth(&w);
+}
+
+// the panel behind the keys question: from above its first row to under its buttons, as wide as the rows with the
+// 1998 box's margins (ypaworld_func158__confirm_draw); false (nothing changed) for every other box
+bool yw_KeysAskPanel(UserData *u, int *x, int *y, int *w, int *h)
+{
+    if ( !s_keysAskRowCount || u->confirmMode != ConfirmBox::KEYS_ASK )
+        return false;
+    const Common::Point &sz = u->p_YW->_screenSize;
+    *x = sz.x * 0.13;
+    *w = sz.x * 0.74;
+    *y = sz.y * KeysAsk::PanelTop();
+    *h = sz.y * (KeysAsk::PanelBottom((size_t)s_keysAskRowCount) - KeysAsk::PanelTop());
+    return true;
+}
+
+static std::string yw_KeysAnswerFile(const std::string &profile)
+{
+    return fmt::sprintf("save:%s/%s", profile, KeysAnswer::kFile);
+}
+
+static KeysAnswer::Value yw_KeysAnswerRead(const std::string &profile)
+{
+    if ( profile.empty() )
+        return KeysAnswer::NONE;
+    FSMgr::FileHandle *f = uaOpenFileAlloc(yw_KeysAnswerFile(profile), "r");
+    if ( !f )
+        return KeysAnswer::NONE;
+    std::string text, line;
+    while ( f->ReadLine(&line) && text.size() < 4096 )
+        text += line + "\n";
+    delete f;
+    return KeysAnswer::Parse(text);
+}
+
+// the profile's facts for the keys question (src/keys_ask.h), from the profile itself
+static bool yw_KeysAskFacts(UserData *u, KeysAsk::Facts *f)
+{
+    NewcomerLogic::Facts p;
+    if ( !Newcomer::ProfileFacts(u->p_YW, &p) )
+        return false;
+    f->desktop = p.desktop;
+    f->netGame = p.netGame;
+    f->scripted = p.scripted;
+    // progress: the profile's statistics and won levels, and its mission saves except the benchmark's restart file
+    // (NewcomerLogic's hasProgress counts that file, which the first-start benchmark itself writes)
+    std::vector<std::string> files;
+    if ( FSMgr::DirIter dir = uaOpenDir(fmt::sprintf("save:%s", u->UserName)) )
+    {
+        FSMgr::iNode *n;
+        while ( dir.getNext(&n) )
+            if ( n->getType() == FSMgr::iNode::NTYPE_FILE )
+                files.push_back(n->getName());
+    }
+    f->hasProgress = u->_profileProgress || KeysAsk::SavesAreProgress(files, GfxSettings::BenchLevel());
+    f->otherProfileProgress = p.otherProfileProgress;
+    f->training1Won = p.training1Won;
+    f->answer = yw_KeysAnswerRead(u->UserName);
+    f->keys = yw_PageBinds(u);
+    f->env = getenv("UA_KEYS_ASK");
+    return true;
+}
+
+// the profile is asked now (log = say why or why not). The first time a profile is found due (no marker yet), it is
+// recorded as "keys = pending": a mission started before the question came (e.g. Training 1 clicked into before the
+// first-start benchmark) then does not cancel it; the answer replaces the marker.
+static bool yw_KeysAskDue(UserData *u, bool log)
+{
+    KeysAsk::Facts f;
+    if ( !yw_KeysAskFacts(u, &f) )
+        return false;
+    if ( KeysAsk::MarkPending(f) )
+    {
+        const bool ok = uaReplaceFile(yw_KeysAnswerFile(u->UserName), KeysAnswer::Serialize(KeysAnswer::PENDING));
+        printf("keys: profile %s is a new player's: question pending%s\n", u->UserName.c_str(), ok ? "" : " (could not be written)");
+        if ( ok )
+            f.answer = KeysAnswer::PENDING;
+    }
+    const char *why = KeysAsk::WhyNot(f);
+    if ( log )
+    {
+        printf("keys: question for profile %s: %s%s%s\n", u->UserName.c_str(), *why ? "not asked: " : "due", why,
+               !*why && f.answer == KeysAnswer::PENDING ? " (pending)" : "");
+        if ( !KeysAsk::Untouched(f.keys) )
+        {
+            int shown = 0; // which keys are the player's own (the first few)
+            for (const std::string &d : KeyLayout::Diff(KeyLayout::Factory1998(), f.keys))
+                if ( shown++ < 4 )
+                    printf("keys: profile key not the factory one: %s\n", d.c_str());
+        }
+    }
+    return !*why;
+}
+
+#ifdef UA_TEST_HOOKS
+// test aid UA_KEYS_ASK_TEXT=long: every text of the box (and the action names) about 1.7 times as long, as a
+// translation might be, to see the rows wrap in the font the box draws (test builds only)
+static bool yw_KeysAskLongTexts()
+{
+    const char *v = getenv("UA_KEYS_ASK_TEXT");
+    return v && (!strcmp(v, "long") || !strcmp(v, "huge"));
+}
+// UA_KEYS_ASK_TEXT=huge: about 4 times English (the short form must take over)
+static bool yw_KeysAskHugeTexts()
+{
+    const char *v = getenv("UA_KEYS_ASK_TEXT");
+    return v && !strcmp(v, "huge");
+}
+#endif
+
+static void yw_ShowKeysAsk(UserData *u)
+{
+    NC_STACK_ypaworld *yw = u->p_YW;
+    const std::vector<KeyLayout::Binding> binds = yw_PageBinds(u);
+    bool longTexts = false;
+#ifdef UA_TEST_HOOKS
+    longTexts = yw_KeysAskLongTexts();
+#endif
+    auto name = [](const std::string &key) { return yw_KeyShownName(key); };
+    auto title = [u, longTexts](int type, int slot) {
+        const int idx = yw_ConfIndex(type, slot);
+        const std::string t = idx > 0 ? u->InputConfigTitle[idx] : std::string("?");
+        return longTexts ? t + " (Tastenbelegung)" : t;
+    };
+    // measured in the font the caption rows are drawn with (tileset 16; the Reforged look's own text width when it
+    // has one), in the shell's own units, at the rows' real width (the same measure ShowConfirmDialog wraps with)
+    TileMap *capFont = GFX::Engine.GetTileset(16);
+    auto measure = [capFont](const std::string &t) {
+        const int w = GFX::Engine.TextWidth(t);
+        return (w >= 0 || !capFont) ? w : capFont->GetWidth(t);
+    };
+    const int rowX = yw->_screenSize.x * 0.15, rowW = yw->_screenSize.x * 0.70;
+    const int room = rowW - (capFont ? capFont->map['a'].w * 2 : 16);
+    KeysAsk::Texts t;
+    t.title = Locale::Text::Advanced(Locale::ADV_KEYASK_TITLE);
+    t.line1998 = Locale::Text::Advanced(Locale::ADV_KEYASK_1998);
+    t.lineModern = Locale::Text::Advanced(Locale::ADV_KEYASK_MODERN);
+    t.item = Locale::Text::Advanced(Locale::ADV_KEYASK_ITEM);
+    t.later = Locale::Text::Advanced(Locale::ADV_KEYASK_LATER);
+    t.shortModern = Locale::Text::Advanced(Locale::ADV_KEYASK_SHORT);
+    if ( longTexts )
+    {
+        t.title = "Mit welchen Tasten moechtest du spielen? Bitte waehle jetzt.";
+        t.line1998 = "1998: Die Pfeiltasten steuern Fahrzeuge und Flugzeuge wie im Original.";
+        t.lineModern = "MODERN: %s steuern Fahrzeuge und Flugzeuge. Diese Tasten aendern sich:";
+        t.item = "%s: jetzt %s (vorher %s)";
+        t.later = "Du kannst es jederzeit aendern: Eingabe > TASTEN.";
+#ifdef UA_TEST_HOOKS
+        if ( yw_KeysAskHugeTexts() )
+        {
+            const std::string more = " Diese Zeile ist absichtlich sehr lang, damit sie in mehrere Zeilen umbrochen werden muss.";
+            t.title += more;
+            t.line1998 += more;
+            t.lineModern += more;
+            t.item += more;
+            t.later += more;
+        }
+#endif
+        t.shortModern = "MODERN: %s steuern Fahrzeuge und Flugzeuge; einige Tasten von 1998 wandern. Alles: Eingabe > TASTEN.";
+    }
+    const KeysAsk::Layout l = KeysAsk::Rows(t, KeysAsk::DriveKeys(name), KeysAsk::Moves(binds, name, title),
+                                            measure, room, KeysAsk::kMaxRows);
+    const std::vector<std::string> &rows = l.rows;
+    const size_t n = rows.size();
+
+    yw_HideTitleForBox(u);
+    u->ShowConfirmDialog(ConfirmBox::KEYS_ASK, " ", " ", 0);
+    yw_ConfirmButtons(yw, u->confirm_button, "> " + Locale::Text::Advanced(Locale::ADV_KEYASK_BTN_1998) + " <", 1300,
+                      Locale::Text::Advanced(Locale::ADV_KEYASK_BTN_MODERN), 1301);
+    const Common::Point &sz = yw->_screenSize;
+    // the last two rows are the 1998 box's own caption rows (1302 / 1303), moved and widened; the others are added
+    NC_STACK_button::button_arg76 w;
+    for (int id = 1302; id <= 1303; id++)
+    {
+        const size_t i = n - 2 + (id - 1302);
+        w.xpos = rowX;
+        w.width = rowW;
+        w.ypos = sz.y * KeysAsk::RowY(i);
+        w.butID = id;
+        u->confirm_button->setXYWidth(&w);
+        u->confirm_button->SetText(id, rows[i].empty() ? std::string(" ") : rows[i]);
+    }
+    w.xpos = -1;
+    w.width = -1;
+    w.ypos = sz.y * KeysAsk::ButtonY(n);
+    w.butID = 1300;
+    u->confirm_button->setXYWidth(&w);
+    w.butID = 1301;
+    u->confirm_button->setXYWidth(&w);
+    s_keysAskExtraRows = 0;
+    for (size_t i = 0; i + 2 < n; i++)
+    {
+        NC_STACK_button::button_64_arg a;
+        a.tileset_up = 16;
+        a.tileset_down = 16;
+        a.field_3A = 16;
+        a.button_type = NC_STACK_button::TYPE_CAPTION;
+        a.xpos = rowX;
+        a.ypos = sz.y * KeysAsk::RowY(i);
+        a.width = rowW;
+        a.caption = rows[i].empty() ? std::string(" ") : rows[i];
+        a.caption2.clear();
+        a.downCode = 0;
+        a.upCode = 0;
+        a.pressedCode = 0;
+        a.flags = NC_STACK_button::FLAG_CENTER | NC_STACK_button::FLAG_TEXT;
+        a.button_id = kKeysAskFirstRow + (int)i;
+        a.txt_r = yw->_iniColors[60].r;
+        a.txt_g = yw->_iniColors[60].g;
+        a.txt_b = yw->_iniColors[60].b;
+        if ( u->confirm_button->Add(&a) )
+            s_keysAskExtraRows++;
+    }
+    s_keysAskRowCount = (int)n;
+    int widest = 0;
+    for (const std::string &r : rows)
+        widest = std::max(widest, measure(r));
+    printf("keys: question shown (%d rows, widest %d of %d px%s%s%s%s, buttons at %.0f of %d)\n", (int)n, widest, room,
+           l.wrapped ? ", wrapped" : "", l.dropped1998 ? ", without the 1998 row" : "", l.compact ? ", short form" : "",
+           l.fits ? "" : ", a word wider than the box", sz.y * KeysAsk::ButtonY(n), sz.y);
+    for (const std::string &r : rows)
+        printf("keys: row \"%s\" (%d px)\n", r.c_str(), measure(r));
+#ifdef UA_TEST_HOOKS
+    Newcomer::RequestShotFor("keys_question"); // test builds: UA_TIPS_SHOT=1 takes its picture
+#endif
+}
+
+// the answer: MODERN = the Input page's WASD switch (no key of the player's own is in the way: KeysAsk::Due), made
+// live as Input OK does and saved; it is recorded only when that save worked (KeysAsk::RecordAnswer): a profile
+// that could not be saved still has the 1998 keys on disk and is asked again. 1998 = nothing changes, recorded.
+static void yw_KeysAskAnswer(UserData *u, bool modern)
+{
+    bool saved = true;
+    if ( modern )
+    {
+        std::vector<KeyLayout::Binding> binds = yw_PageBinds(u);
+        const KeyLayout::Plan plan = KeyLayout::PlanSwitch(binds, KeyLayout::LAYOUT_WASD);
+        KeyLayout::ApplyPlan(binds, plan, {});
+        yw_SetPageBinds(u, binds);
+        u->sub_46D2B4();
+        u->InputConfCopyToBackup();
+        s_keysShown = -1;
+        u->RefreshKeyLayoutButton();
+        saved = u->p_YW->SaveSettings(u, fmt::sprintf("%s/user.txt", u->UserName), World::SDF_ALL);
+        printf("keys: modern (WASD) layout applied (%d keys changed)%s\n", (int)plan.changes.size(),
+               saved ? ", profile saved" : ", the profile could NOT be saved: the 1998 keys are still on disk");
+    }
+    else
+        printf("keys: 1998 keys kept\n");
+    if ( !KeysAsk::RecordAnswer(modern, saved) )
+    {
+        printf("keys: answer not recorded for profile %s: the question comes again at the next start\n", u->UserName.c_str());
+        return;
+    }
+    const std::string file = yw_KeysAnswerFile(u->UserName);
+    const bool ok = uaReplaceFile(file, KeysAnswer::Serialize(modern ? KeysAnswer::MODERN : KeysAnswer::KEPT_1998));
+    printf("keys: question answered for profile %s: %s%s\n", u->UserName.c_str(), modern ? "modern (WASD)" : "1998",
+           ok ? "" : " (the answer could not be written: asked again next start unless the keys changed)");
 }
 
 void UserData::InputConfCopyToBackup()
@@ -2075,35 +4181,17 @@ int NC_STACK_ypaworld::InputConfigLoadDefault()
     return ScriptParser::ParseFile(file, hndls, 0);
 }
 
-void UserData::InputConfigRestoreDefault()
-{
-    // input.def's new_input resets the controller buttons too; the keys page's
-    // "Reset to defaults" is about keys (the CONTROLLER BUTTONS page has its own)
-    const PadRemap::Bindings padKeep = PadRemap::Active();
-    const bool loaded = p_YW->InputConfigLoadDefault();
-    PadRemap::Active() = padKeep;
-    if ( loaded )
-    {
-        for(TInputConf &konf : InputConfig)
-        {
-            konf.PKeyCodeDef = konf.PKeyCode;
-            konf.NKeyCodeDef = konf.NKeyCode;
-        }
-    }
-    for(TInputConf &konf : InputConfig)
-    {
-        konf.PKeyCode = konf.PKeyCodeDef;
-        konf.NKeyCode = konf.NKeyCodeDef;
-    }
-}
-
 void UserData::sub_46C5F0()
 {
-    if ( video_listvw.selectedEntry != _gfxModeIndex)
+    const std::vector<GFX::GfxMode> &modes = GFX::GFXEngine::Instance.GetAvailableModes();
+    const int sel = video_listvw.selectedEntry;
+    if ( sel < 0 || sel >= (int)modes.size() )
+        return; // out of range (never trust a row index across list changes)
+    if ( sel != _gfxModeIndex )
     {
-        _gfxModeIndex = video_listvw.selectedEntry;
+        _gfxModeIndex = sel;
 
-        _gfxMode = GFX::GFXEngine::Instance.GetAvailableModes().at(_gfxModeIndex);
+        _gfxMode = modes[sel];
         video_button->SetText(1156, yw_ShellResCaption(_gfxMode));
     }
 }
@@ -2111,9 +4199,11 @@ void UserData::sub_46C5F0()
 //Options Cancel
 void UserData::sub_46A3C0()
 {
+    yw_GfxAdvShow(this, false);
     GfxMenuLoad();
 
     _settingsChangeOptions = 0;
+    _resRowPicked = false;
     EnvMode = ENVMODE_TITLE;
 
     int gfxId = GFX::GFXEngine::Instance.GetGfxModeIndex(p_YW->_gfxMode);
@@ -2158,7 +4248,8 @@ void UserData::sub_46A3C0()
     video_button->SetState(&v10);
 
     v10.butID = 1173;
-    v10.field_4 = ((p_YW->_preferences & World::PREF_MOVIEHD) == 0) + 1;
+    // under the look rules the tick box shows what plays (the look, or the own choice)
+    v10.field_4 = (!GfxSettings::VideosHd((p_YW->_preferences & World::PREF_MOVIEHD) != 0)) + 1;
     video_button->SetState(&v10);
 
     v10.butID = 1174;
@@ -2346,7 +4437,15 @@ void UserData::sub_46C748()
 
             sub_46D0F8(a1);
 
-            uaDeleteDir(a1);
+            if ( !uaDeleteDir(a1) )
+            {
+                // the folder is still there (a file the game could not remove): the profile stays in the list,
+                // and the save notice says the save folder cannot be written
+                ypa_log_out("profile %s: its folder could not be removed; kept in the list\n", it->name.c_str());
+                SaveSafety::NoteFailure(a1, SDL_GetTicks());
+                return;
+            }
+            printf("profile %s deleted (folder removed)\n", it->name.c_str());
 
             profiles.erase(it);
 
@@ -2677,17 +4776,345 @@ void UserData::MpAutoDrive()
 }
 
 
+// The first-start look choice was answered: saved; when the interface already loaded is not the chosen look's
+// art (1998 sheets / the Reforged pack), the game starts again at once (the player does not need to know: it is
+// part of the first start). A sharper pack alone (the benchmark chose Ultra) waits for the next start.
+static void yw_LookChosen(UserData *u, int look)
+{
+    Newcomer::NewPlayerLookChosen(u->p_YW); // a new player's profile gets the "New to Urban Assault?" card (recorded now)
+    const bool saved = GfxSettings::ChooseLook(look);
+    System::TMovie::SetHDEnabled(GfxSettings::VideosHd((u->p_YW->_preferences & World::PREF_MOVIEHD) != 0));
+    if ( !saved )
+    {
+        // not written (the saving-failed notice is up): the look holds for this run, no restart (a new start would
+        // ask again); the interface stays as loaded until a start that can save
+        printf("shell: look choice not saved: no restart\n");
+        return;
+    }
+    if ( HDTex::UiRestartPending(true) )
+    {
+        AppRestart::Request("first-start look choice: the interface follows the look");
+        u->envAction.action = EnvAction::ACTION_QUIT;
+    }
+}
+
+// What closing a confirm box does (src/confirm_box.h: the action for its mode and the button or key)
+static void yw_ConfirmDo(UserData *u, int mode, ConfirmBox::Action act)
+{
+    // one mode per box (src/confirm_box.h): the answer belongs to the box that was shown
+    const bool ok = act == ConfirmBox::ACT_RESTART_NOW || act == ConfirmBox::ACT_LOOK_REFORGED ||
+                    act == ConfirmBox::ACT_RESFIT_USE || act == ConfirmBox::ACT_TUNING_TURN_OFF;
+    switch ( act )
+    {
+    case ConfirmBox::ACT_RESTART_NOW:
+        AppRestart::Request("options");
+        u->envAction.action = EnvAction::ACTION_QUIT;
+        break;
+    case ConfirmBox::ACT_RESTART_LATER:
+        printf("shell: restart later\n");
+        break;
+    case ConfirmBox::ACT_LOOK_REFORGED:
+    case ConfirmBox::ACT_LOOK_1998:
+        yw_LookChosen(u, ok ? GfxLook::LOOK_REFORGED : GfxLook::LOOK_1998);
+        break;
+    case ConfirmBox::ACT_NEWCOMER_START:
+    case ConfirmBox::ACT_NEWCOMER_NO:
+        // the newcomer card: START HERE opens the campaign map as Single-Player does, and Training Mission 1's
+        // briefing a few frames later (Newcomer::ShellFrame); NO THANKS / Esc: not shown again (Help brings it back)
+        Newcomer::TitleCardAnswered(u->p_YW, act == ConfirmBox::ACT_NEWCOMER_START);
+        if ( act == ConfirmBox::ACT_NEWCOMER_START && u->EnvMode == ENVMODE_TITLE )
+        {
+            u->sub_bar_button->ShowScreen();
+            u->titel_button->HideScreen();
+            u->EnvMode = ENVMODE_SINGLEPLAY;
+        }
+        break;
+    case ConfirmBox::ACT_KEYSASK_1998:
+    case ConfirmBox::ACT_KEYSASK_MODERN:
+        yw_KeysAskAnswer(u, act == ConfirmBox::ACT_KEYSASK_MODERN);
+        break;
+    case ConfirmBox::ACT_TUNING_TURN_OFF:
+        // Enemy commanders with a tuning file: OK = rename it and use the switch; CANCEL / Esc = keep the file
+        u->CommanderTurnOffFile();
+        break;
+    case ConfirmBox::ACT_TUNING_KEEP:
+        printf("options: tuning file kept\n");
+        break;
+    case ConfirmBox::ACT_KEYS_LEFT:
+    case ConfirmBox::ACT_KEYS_RIGHT:
+    case ConfirmBox::ACT_KEYS_ESC:
+        // the keys page's questions (KEYS_*): 0 = the left button / Enter, 1 = the right one, 2 = Esc
+        u->KeysAnswer(mode, act == ConfirmBox::ACT_KEYS_LEFT ? 0 : (act == ConfirmBox::ACT_KEYS_RIGHT ? 1 : 2));
+        break;
+    case ConfirmBox::ACT_RESFIT_USE:
+    case ConfirmBox::ACT_RESFIT_KEEP:
+    {
+        // the start-up resolution question: either answer is kept for the profile, never asked again. USE applies
+        // exactly the size on the button (if the display changed meanwhile and no longer offers it: kept, said so).
+        // The mode itself is tried at the next mission start; a size that fails there falls back (yw_game.cpp).
+        const int idx = GFX::GFXEngine::Instance.GetGfxModeIndex(u->_resFitDesk);
+        if ( ok && idx >= 0 )
+        {
+            const GFX::GfxMode m = GFX::GFXEngine::Instance.GetAvailableModes().at(idx);
+            u->_gfxModeLastGood = Common::Point(u->p_YW->_gfxMode.w, u->p_YW->_gfxMode.h);
+            yw_SetGameResolution(u, m);
+            u->_resChosenThisSession = true;
+            printf("shell: resolution prompt: use %d x %d\n", m.w, m.h);
+        }
+        else if ( ok )
+            printf("shell: resolution prompt: %d x %d is no longer offered on this display; keeping %d x %d\n",
+                   u->_resFitDesk.x, u->_resFitDesk.y, u->p_YW->_gfxMode.w, u->p_YW->_gfxMode.h);
+        else
+            printf("shell: resolution prompt: keep %d x %d\n", u->p_YW->_gfxMode.w, u->p_YW->_gfxMode.h);
+        u->NoteResFitAnswered(u->_resFitProfile.empty() ? u->UserName : u->_resFitProfile);
+        if ( !u->SaveSettings() )
+            printf("shell: resolution answer: the profile could not be saved (the answer itself is kept)\n");
+        break;
+    }
+    default:
+        if ( ConfirmBox::InfoOnly(mode) )
+            printf("shell: information box %d closed\n", mode);
+        break;
+    }
+}
+
+// OK / Enter (ok) or the right button (!ok) of the box in mode `mode`
+static void yw_ConfirmLookRestart(UserData *u, int mode, bool ok)
+{
+    yw_ConfirmDo(u, mode, ConfirmBox::Answer(mode, ok));
+}
+
+// Esc on the box in mode `mode` (the restart offer = LATER, the look choice = REFORGED, the keys page = leave)
+static void yw_ConfirmEsc(UserData *u, int mode)
+{
+    yw_ConfirmDo(u, mode, ConfirmBox::Escape(mode));
+}
+
 void UserData::GameShellUiHandleInput()
 {
     int v3 = 0;
 
+    // the restart offer after OK in Options, and the first-start look choice once the title menu is up
+    Newcomer::ShellFrame(p_YW); // START HERE: Training Mission 1's briefing once the campaign map is up
+    if ( s_titleHiddenForBox && confirmMode != 7 && confirmMode != 8 && confirmMode != 9 && confirmMode != ConfirmBox::NEWCOMER &&
+         confirmMode != ConfirmBox::KEYS_ASK )
+    {
+        s_titleHiddenForBox = false;
+        if ( EnvMode == ENVMODE_TITLE && titel_button )
+            titel_button->ShowScreen();
+    }
+    {
+        static int titleFrames = 0;
+        titleFrames = EnvMode == ENVMODE_TITLE ? titleFrames + 1 : 0;
+        // the title's own boxes, one at a time and in order (src/title_boxes.h)
+        TitleBoxes::State tb;
+        tb.boxOpen = confirmMode != 0;
+        tb.onTitle = EnvMode == ENVMODE_TITLE;
+        tb.titleFrames = titleFrames;
+        tb.restartDue = _restartPromptDue;
+        tb.lookDue = GfxSettings::LookChoiceDue();
+        tb.benchPending = GfxSettings::BenchPending();
+        tb.benchStuck = GfxSettings::BenchStuck();
+        tb.appRestart = AppRestart::Requested();
+        tb.keysChecked = s_keysAskChecked;
+        tb.resFitDue = _resFitPromptDue;
+        tb.newcomerChecked = s_newcomerChecked;
+        tb.feedbackOpen = ReportBox::IsOpen();
+        if ( s_keysAskCandidate < 0 && titleFrames >= 30 && EnvMode == ENVMODE_TITLE && !confirmMode )
+            s_keysAskCandidate = yw_KeysAskDue(this, true) ? 1 : 0; // once per title visit (logged): wait for it only if it can come
+        tb.keysCandidate = s_keysAskCandidate != 0;
+        switch ( TitleBoxes::Next(tb) )
+        {
+        case TitleBoxes::BOX_RESTART:
+            _restartPromptDue = false;
+            ShowRestartPrompt();
+            break;
+        case TitleBoxes::BOX_LOOK:
+            ShowLookChoice();
+            break;
+        case TitleBoxes::BOX_KEYS:
+            // a new player's keys question (src/keys_ask.h): after the look choice and the first-start benchmark,
+            // before the resolution question and "New to Urban Assault?"; considered once per title visit
+            s_keysAskChecked = true;
+            if ( yw_KeysAskDue(this, false) )   // still due after the benchmark (said why above)
+                yw_ShowKeysAsk(this);
+            else
+                yw_KeysAskDue(this, true);      // no longer due: says why
+            break;
+        case TitleBoxes::BOX_RESFIT:
+            ShowResFitPrompt();
+            break;
+        case TitleBoxes::BOX_NEWCOMER:
+            // once per title visit (a new player's profile only; src/newcomer.h)
+            s_newcomerChecked = true;
+            if ( Newcomer::TitleCardDue(p_YW) )
+                yw_ShowNewcomerCard(this);
+            break;
+        default:
+            break;
+        }
+        if ( titleFrames == 0 )
+        {
+            s_newcomerChecked = false;
+            s_keysAskChecked = false;
+            s_keysAskCandidate = -1;
+        }
+#ifdef UA_TEST_HOOKS
+        // test aid (test builds only): UA_KEYS_EARLY_PLAY=<frames>: as a player who clicks into the campaign that many
+        // title frames after the look choice, before the first-start benchmark: the campaign map and Training Mission 1
+        // (as START HERE: UA_NEWCOMER_PLAY starts its briefing), and back to the title once the mission is over
+        {
+            static int stage = 0, frames = 0;
+            static uint32_t lastTick = 0;
+            const char *ep = getenv("UA_KEYS_EARLY_PLAY");
+            const uint32_t now = SDL_GetTicks();
+            if ( ep && ep[0] )
+            {
+                if ( stage == 0 && EnvMode == ENVMODE_TITLE && !confirmMode && !GfxSettings::LookChoiceDue() &&
+                     GfxSettings::BenchPending() && ++frames >= atoi(ep) )
+                {
+                    printf("[SEQ] test aid: into the campaign before the benchmark (Training Mission 1)\n");
+                    Newcomer::TitleCardAnswered(p_YW, true);
+                    sub_bar_button->ShowScreen();
+                    titel_button->HideScreen();
+                    EnvMode = ENVMODE_SINGLEPLAY;
+                    stage = 1;
+                }
+                else if ( stage == 1 && lastTick && now - lastTick > 3000 )
+                    stage = 2;          // a mission ran in between (the shell was not called for a while)
+                else if ( stage >= 2 && EnvMode == ENVMODE_SINGLEPLAY && ++stage > 62 )
+                {
+                    printf("[SEQ] test aid: back to the title after the mission\n");
+                    sub_bar_button->HideScreen();
+                    titel_button->ShowScreen();
+                    EnvMode = ENVMODE_TITLE;
+                    stage = -1;
+                }
+            }
+            lastTick = now;
+        }
+        // test aid (test builds only): UA_KEYS_ASK_ANSWER=1998|modern|esc[:<frames>] answers the keys question after
+        // that many frames (60) on screen
+        {
+            static int keysAskFrames = 0;
+            keysAskFrames = confirmMode == ConfirmBox::KEYS_ASK ? keysAskFrames + 1 : 0;
+            const char *ka = getenv("UA_KEYS_ASK_ANSWER");
+            int wait = ka && strchr(ka, ':') ? atoi(strchr(ka, ':') + 1) : 60;
+            if ( wait < 1 )
+                wait = 1;   // never with no box on screen
+            if ( ka && ka[0] && confirmMode == ConfirmBox::KEYS_ASK && keysAskFrames >= wait )
+            {
+                const bool esc = !strncmp(ka, "esc", 3), modern = !strncmp(ka, "modern", 6);
+                printf("[SEQ] test aid: keys question answered %s\n", esc ? "esc" : (modern ? "modern" : "1998"));
+                sub_46D960();
+                if ( esc )
+                    yw_ConfirmEsc(this, ConfirmBox::KEYS_ASK);
+                else
+                    yw_ConfirmLookRestart(this, ConfirmBox::KEYS_ASK, !modern);
+                keysAskFrames = 0;
+            }
+        }
+#endif
+        // dev aid: UA_LOOK_ANSWER=1998|reforged[:<frames>] / UA_RESTART_ANSWER=now|later[:<frames>] answer the
+        // look choice / the restart offer after that many frames (60) on screen. Inert unless set.
+        static int askedFrames = 0;
+        // UA_COMMANDER_ANSWER=use|keep[:<frames>] answers the tuning file box the same way; UA_INFO_ANSWER=ok[:<frames>]
+        // presses OK on an information box (Edit tuning file, browser could not be opened).
+        const bool info = confirmMode == ConfirmBox::TUNING_INFO || confirmMode == ConfirmBox::URL_FAILED;
+        askedFrames = (confirmMode == 7 || confirmMode == 8 || confirmMode == 9 || confirmMode == 10 || confirmMode == ConfirmBox::NEWCOMER || info) ? askedFrames + 1 : 0;
+        const char *ans = getenv(info ? "UA_INFO_ANSWER" : confirmMode == 8 ? "UA_LOOK_ANSWER" : (confirmMode == 9 ? "UA_RES_ANSWER"
+                                 : (confirmMode == 10 ? "UA_COMMANDER_ANSWER"
+                                 : (confirmMode == ConfirmBox::NEWCOMER ? "UA_NEWCOMER_ANSWER" : "UA_RESTART_ANSWER"))));
+        // UA_KEYS_ANSWER=<answer>,<answer>...[:<frames>] answers the keys page's questions in turn, each after that
+        // many frames (60) on screen: ok / keep / 1998 = the left button, cancel / replace / wasd = the right one, esc
+        {
+            static int keysFrames = 0;
+            static size_t keysNext = 0;
+            const char *ka = getenv("UA_KEYS_ANSWER");
+            keysFrames = ConfirmBox::Keys(confirmMode) ? keysFrames + 1 : 0;
+            if ( ka && ka[0] && keysFrames > 0 )
+            {
+                std::string all(ka);
+                int wait = 60;
+                const size_t colon = all.find(':');
+                if ( colon != std::string::npos )
+                {
+                    wait = atoi(all.c_str() + colon + 1);
+                    all.erase(colon);
+                }
+                std::vector<std::string> tok;
+                for (size_t at = 0; at <= all.size(); )
+                {
+                    const size_t comma = all.find(',', at);
+                    tok.push_back(all.substr(at, comma == std::string::npos ? std::string::npos : comma - at));
+                    if ( comma == std::string::npos )
+                        break;
+                    at = comma + 1;
+                }
+                if ( keysFrames >= wait && keysNext < tok.size() )
+                {
+                    const std::string &w = tok[keysNext++];
+                    const int answer = (w == "esc") ? 2 : ((w == "cancel" || w == "replace" || w == "wasd") ? 1 : 0);
+                    const int mode = confirmMode;
+                    printf("[SEQ] dev aid: keys question %d answered %s\n", mode, w.c_str());
+                    sub_46D960();
+                    KeysAnswer(mode, answer);
+                    keysFrames = 0;
+                }
+            }
+        }
+        if ( askedFrames > 0 && ans && ans[0] )
+        {
+            const char *c = strchr(ans, ':');
+            if ( askedFrames >= (c ? atoi(c + 1) : 60) )
+            {
+                const bool ok = info ? true : confirmMode == 8 ? strncmp(ans, "1998", 4) != 0
+                              : ((confirmMode == 9 || confirmMode == 10) ? strncmp(ans, "use", 3) == 0
+                              : (confirmMode == ConfirmBox::NEWCOMER ? strncmp(ans, "start", 5) == 0 : strncmp(ans, "now", 3) == 0));
+                const int mode = confirmMode;
+                printf("[SEQ] dev aid: confirm mode %d answered %s\n", mode, ok ? "ok" : "cancel");
+                sub_46D960();
+                yw_ConfirmLookRestart(this, mode, ok);
+                askedFrames = 0;
+            }
+        }
+    }
+
+    // the keyboard layout changed (system settings): the key names follow (desktop)
+    if ( NC_STACK_winp::TakeKeymapChanged() )
+    {
+        p_YW->LoadKeyNames();
+        printf("key names: keyboard layout changed, names read again\n");
+    }
+
     // the CONTROLLER BUTTONS page takes all input while it is open (src/pad_page.h)
-    if ( PadPage::IsOpen() )
+    // (not while the report box is open over it: nothing it reads may be taken as a binding)
+    if ( PadPage::IsOpen() && !ReportBox::IsOpen() )
     {
         if ( EnvMode == ENVMODE_INPUT )
             PadPage::Handle(p_YW, Input);
         else
             PadPage::Close(p_YW);
+    }
+
+#ifndef __ANDROID__
+    // the STICK AND THROTTLE page likewise (src/stick_page.h)
+    if ( StickPage::IsOpen() && !ReportBox::IsOpen() )
+    {
+        if ( EnvMode == ENVMODE_INPUT )
+            StickPage::Handle(p_YW, Input);
+        else
+            StickPage::Close(p_YW);
+    }
+#endif
+
+    // the CINEMA page (title screen) likewise (src/cinema_page.h)
+    if ( CinemaPage::IsOpen() && !ReportBox::IsOpen() )
+    {
+        if ( EnvMode == ENVMODE_TITLE )
+            CinemaPage::Handle(p_YW, Input);
+        else
+            CinemaPage::Close(p_YW);
     }
 
     if ( Input->ClickInf.flag & TClickBoxInf::FLAG_BTN_DOWN )
@@ -2746,6 +5173,8 @@ void UserData::GameShellUiHandleInput()
     v410.butID = UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_SINGLE_PLAYER;
     titel_button->Disable(&v410);
     v410.butID = UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_HELP;
+    titel_button->Disable(&v410);
+    v410.butID = UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_CINEMA;
     titel_button->Disable(&v410);
     v410.butID = UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_MULTIPLAYER;
     titel_button->Disable(&v410);
@@ -2836,6 +5265,9 @@ void UserData::GameShellUiHandleInput()
         v410.butID = UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_HELP;
         titel_button->Enable(&v410);
 
+        v410.butID = UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_CINEMA;
+        titel_button->Enable(&v410);
+
         v410.butID = UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_SINGLE_PLAYER;
         titel_button->Enable(&v410);
 
@@ -2909,14 +5341,18 @@ void UserData::GameShellUiHandleInput()
             default:
                 break;
             }
+            const int mode = confirmMode;
             sub_46D960();
+            yw_ConfirmLookRestart(this, mode, true);
         }
         else if ( r.code == 1351 ) // Cancel
         {
             if ( confirmMode == 3 || confirmMode == 6 )
                 diskScreenMode = 0;
 
+            const int mode = confirmMode;
             sub_46D960();
+            yw_ConfirmLookRestart(this, mode, false);
         }
     }
 
@@ -2926,7 +5362,10 @@ void UserData::GameShellUiHandleInput()
         {
             if ( confirmMode == 3 || confirmMode == 6 )
                 diskScreenMode = 0;
+            const int mode = confirmMode;
             sub_46D960();
+            // Esc: the restart offer = LATER; the look choice = the default (REFORGED); the keys page = leave as it was
+            yw_ConfirmEsc(this, mode);
         }
         if ( Input->KbdLastHit == Input::KC_RETURN )
         {
@@ -2960,7 +5399,9 @@ void UserData::GameShellUiHandleInput()
             default:
                 break;
             }
+            const int mode = confirmMode;
             sub_46D960();
+            yw_ConfirmLookRestart(this, mode, true);
         }
     }
 
@@ -2973,7 +5414,10 @@ void UserData::GameShellUiHandleInput()
         Input->HotKeyID = -1;
     }    
 
-    if ( EnvMode == ENVMODE_TITLE && Input->HotKeyID == 43 )
+    // F1 = Help on the title and Options screens (the 1998 Help action is unbound by default; in a mission
+    // F1 stays Next Commander). First keydown only, never while a box asks something.
+    const bool f1 = NC_STACK_winp::TakeHelpKeyPress() && !v3;
+    if ( EnvMode == ENVMODE_TITLE && (Input->HotKeyID == 43 || (f1 && !CinemaPage::IsOpen())) )
         p_YW->_helpURL = Locale::Text::Help(Locale::HELP_MAIN);
 
     r = titel_button->ProcessWidgetsEvents(Input);
@@ -3021,7 +5465,13 @@ void UserData::GameShellUiHandleInput()
         }
         else if ( r.code == UIWidgets::MAIN_MENU_EVENT_IDS::BTN_HELP_UP )
         {
+            Newcomer::HelpPressed(p_YW);  // a new player who said NO THANKS gets the title card again
+            s_newcomerChecked = false;
             p_YW->_helpURL = Locale::Text::Help(Locale::HELP_MAIN);
+        }
+        else if ( r.code == UIWidgets::MAIN_MENU_EVENT_IDS::BTN_CINEMA_UP )
+        {
+            CinemaPage::Open(p_YW);
         }
     }
 
@@ -3252,6 +5702,22 @@ void UserData::GameShellUiHandleInput()
                     p_YW->_preferences &= ~World::PREF_INVERTAIM_AIR;
             }
 
+            if ( inputChangedParts & ICHG_INVERTMORE )
+            {
+                const struct { bool on; uint32_t bit; } more[] = {
+                    { confInvertPadX, World::PREF_INVERT_PAD_X },
+                    { confInvertMouseY, World::PREF_INVERT_MOUSE_Y },
+                    { confInvertMouseX, World::PREF_INVERT_MOUSE_X },
+                };
+                for (const auto &m : more)
+                {
+                    if ( m.on )
+                        p_YW->_preferences |= m.bit;
+                    else
+                        p_YW->_preferences &= ~m.bit;
+                }
+            }
+
             if ( inputChangedParts & ICHG_FORCEFEEDBACK )
             {
                 if ( confFFEnabled )
@@ -3268,6 +5734,14 @@ void UserData::GameShellUiHandleInput()
                     p_YW->_preferences &= ~World::PREF_ENGINERUMBLE;
             }
 
+            if ( inputChangedParts & ICHG_ROUTEAPPEND )
+            {
+                if ( confRouteAppend )
+                    p_YW->_preferences |= World::PREF_ROUTE_APPEND;
+                else
+                    p_YW->_preferences &= ~World::PREF_ROUTE_APPEND;
+            }
+
             inputChangedParts = 0;
             sub_46D2B4();
             InputConfCopyToBackup();
@@ -3281,11 +5755,26 @@ void UserData::GameShellUiHandleInput()
         }
         else if (r.code == 1053)
         {
-            InputConfigRestoreDefault();
+            KeysResetButton();
         }
         else if (r.code == 1074)
         {
             PadPage::Open(p_YW, false);
+        }
+#ifndef __ANDROID__
+        else if (r.code == 1090)
+        {
+            StickPage::Open(p_YW);
+        }
+#endif
+        else if (r.code == 1084)
+        {
+            KeysButton();
+        }
+        else if (r.code == 1086 || r.code == 1087)
+        {
+            confRouteAppend = (r.code == 1086);
+            inputChangedParts |= ICHG_ROUTEAPPEND;
         }
         else if (r.code == 1054)
         {
@@ -3327,6 +5816,23 @@ void UserData::GameShellUiHandleInput()
             confInvertAimAir = (r.code == 1072);
             inputChangedParts |= ICHG_INVERTAIMAIR;
         }
+        else if ( r.code >= 1078 && r.code <= 1083 && yw_DesktopInverts() )
+        {
+            // the more inverts start from the live state, so OK only changes what was clicked
+            if ( !(inputChangedParts & ICHG_INVERTMORE) )
+            {
+                confInvertPadX = (p_YW->_preferences & World::PREF_INVERT_PAD_X) != 0;
+                confInvertMouseY = (p_YW->_preferences & World::PREF_INVERT_MOUSE_Y) != 0;
+                confInvertMouseX = (p_YW->_preferences & World::PREF_INVERT_MOUSE_X) != 0;
+            }
+            if ( r.code <= 1079 )
+                confInvertPadX = (r.code == 1078);
+            else if ( r.code <= 1081 )
+                confInvertMouseY = (r.code == 1080);
+            else
+                confInvertMouseX = (r.code == 1082);
+            inputChangedParts |= ICHG_INVERTMORE;
+        }
         else if ( r.code == 1062 )
         {
             confEngineRumbleEnabled = true;
@@ -3346,6 +5852,7 @@ void UserData::GameShellUiHandleInput()
 
     if ( EnvMode == ENVMODE_INPUT )
     {
+        RefreshKeyLayoutButton(); // follows the keys (a key set in the list can make the layout CUSTOM)
         input_listview.InputHandle(p_YW, Input);
 
         inpListActiveElement = input_listview.selectedEntry + 1;
@@ -3367,7 +5874,7 @@ void UserData::GameShellUiHandleInput()
 
             if ( video_listvw.IsClosed() && d3d_listvw.IsClosed() )
             {
-                if ( _settingsChangeOptions & 1 && _gfxMode != p_YW->_gfxMode && _gfxMode )
+                if ( _settingsChangeOptions & 1 && _gfxMode != p_YW->_gfxMode && _gfxMode && !yw_IsDesktopSize(_gfxMode) )
                 {
                     ShowConfirmDialog(5, Locale::Text::Dialogs(Locale::DLG_S_RESCHANGE)
                                 , Locale::Text::Dialogs(Locale::DLG_S_RESWARN), 0);
@@ -3390,20 +5897,41 @@ void UserData::GameShellUiHandleInput()
                     video_button->SetState(&v408);
                 }
 
-                _settingsChangeOptions |= 1;
-                sub_46C5F0();
+                // Enter applies the highlight only when the player moved it (DisplayModes::RowChosen): the default
+                // highlight of a list whose size is absent changes nothing
+                if ( DisplayModes::RowChosen(false, _resListOpenSel, video_listvw.selectedEntry) )
+                {
+                    _resRowPicked = true;
+                    _settingsChangeOptions |= 1;
+                    sub_46C5F0();
+                }
             }
 
         }
+        else if ( Input->KbdLastHit == Input::KC_ESCAPE && confGfxAdvanced )
+            GfxMenuCode(1454);   // Esc on the ADVANCED page: back to the Options page
+        else if ( Input->KbdLastHit == Input::KC_ESCAPE && optionsPage == OptionsLayout::PAGE_DISPLAY )
+            GfxMenuCode(OptionsLayout::CODE_BACK);   // Esc on Display and compatibility: back to the Options page
         else if ( Input->KbdLastHit == Input::KC_ESCAPE )
         {
             sub_46A3C0();
             EnvMode = ENVMODE_TITLE;
         }
-        if ( Input->HotKeyID == 43 )
+        if ( Input->HotKeyID == 43 || (f1 && !confGfxAdvanced && video_listvw.IsClosed() && d3d_listvw.IsClosed()) )
             p_YW->_helpURL = Locale::Text::Help(Locale::HELP_SETTINGS);
     }
 
+    // the ADVANCED page (Options > Graphics): its clicks
+    if ( EnvMode == ENVMODE_SETTINGS && confGfxAdvanced && gfxadv_button )
+    {
+        NC_STACK_button::ResCode ar = gfxadv_button->ProcessWidgetsEvents(Input);
+        if ( ar && ar.code >= 1401 && ar.code <= OptionsLayout::ID_ADV_TODISPLAY )
+            GfxMenuCode(ar.code);
+        // the Render scale row's hover hint (its value button and its label)
+        for (int i = 0; ar.btn && i < kGfxAdvRowCount; i++)
+            if ( !strcmp(kGfxAdvRows[i].feature, "RSCALE") && (ar.btn == 1401 + i || ar.btn == 1421 + i) )
+                p_YW->SetShowingTooltipText(Locale::Text::Advanced(Locale::ADV_RSCALE_HINT));
+    }
 
     r = video_button->ProcessWidgetsEvents(Input);
 
@@ -3428,6 +5956,7 @@ void UserData::GameShellUiHandleInput()
 #endif
         if ( r.code == 1100 )
         {
+            SyncModeList(); // the list for the display the window is on now
             p_YW->GuiWinOpen( &video_listvw );
             SFXEngine::SFXe.startSound(&samples1_info, 7);
 
@@ -3496,7 +6025,7 @@ void UserData::GameShellUiHandleInput()
         }
         else if ( r.code == 1124 )
         {
-            if ( (_settingsChangeOptions & 1) &&  _gfxMode != p_YW->_gfxMode && _gfxMode )
+            if ( (_settingsChangeOptions & 1) &&  _gfxMode != p_YW->_gfxMode && _gfxMode && !yw_IsDesktopSize(_gfxMode) )
             {
                 ShowConfirmDialog(5, Locale::Text::Dialogs(Locale::DLG_S_RESCHANGE)
                             , Locale::Text::Dialogs(Locale::DLG_S_RESWARN), 0);
@@ -3658,6 +6187,50 @@ void UserData::GameShellUiHandleInput()
             fprintf(stderr, "UAVR settings: %s\n", VRControlLabel(id).c_str());
         }
 #endif
+        else if ( r.code >= 1147 && r.code <= 1149 ) // ASPECT / INTERFACE / HIGH-DPI
+            GfxMenuCode(r.code);
+        else if ( r.code == 1290 ) // TV MODE
+            GfxMenuCode(r.code);
+#if UA_SYNC_ROW
+        else if ( r.code == OptionsLayout::CODE_SYNC ) // SCREEN SYNC (Display and compatibility)
+            GfxMenuCode(r.code);
+#endif
+#if UA_FPSLIMIT_ROW
+        else if ( r.code == OptionsLayout::CODE_FPSLIMIT ) // FRAME RATE LIMIT (Display and compatibility)
+            GfxMenuCode(r.code);
+#endif
+#if UA_BACKGROUND_ROW
+        else if ( r.code == OptionsLayout::CODE_BACKGROUND ) // IN BACKGROUND (Display and compatibility)
+            GfxMenuCode(r.code);
+#endif
+#if UA_MONITOR_ROW
+        else if ( r.code == OptionsLayout::CODE_MONITOR ) // MONITOR (Display and compatibility, two displays or more)
+            GfxMenuCode(r.code);
+#endif
+        else if ( r.code == 1245 ) // QUALITY (flat only: the button exists only there)
+            GfxMenuCode(r.code);
+        else if ( r.code == OptionsLayout::CODE_TOGFX || r.code == OptionsLayout::CODE_BACK ) // Display page (flat only)
+            GfxMenuCode(r.code);
+        else if ( r.code == OptionsLayout::CODE_SHOWFPS_ON || r.code == OptionsLayout::CODE_SHOWFPS_OFF ) // Show frame rate
+        {
+            confShowFps = r.code == OptionsLayout::CODE_SHOWFPS_ON;
+            _settingsChangeOptions |= 0x80000;
+        }
+        else if ( r.code == OptionsLayout::CODE_TIPS_ON || r.code == OptionsLayout::CODE_TIPS_OFF ) // Beginner tips
+        {
+            confTips = r.code == OptionsLayout::CODE_TIPS_ON;
+            _settingsChangeOptions |= 0x100000;
+        }
+        else if ( r.code == OptionsLayout::CODE_TIPSRESET ) // Reset tips: at once (all cards again, the title card back)
+        {
+            Newcomer::ResetTips(p_YW);
+            confTips = true;
+            NC_STACK_button::button_66arg tb;
+            tb.butID = OptionsLayout::ID_TIPS;
+            tb.field_4 = 1;
+            video_button->SetState(&tb);
+            video_button->SetText(OptionsLayout::ID_TIPSRESET, Locale::Text::Advanced(Locale::ADV_TIPS_RESET_DONE));
+        }
         else if ( r.code >= 1142 && r.code <= 1146
 #ifdef UA_VR_ENABLED
                   && !VR::Active() // in VR 1143/1144 are the vignette slider's codes
@@ -3671,9 +6244,28 @@ void UserData::GameShellUiHandleInput()
             video_button->SetText(1240, yw_UsageStatsCaption());
         }
         else if ( r.code == 1241 )
-            StatsReportBug(); // REPORT A BUG: the site's form in the browser (docs/usage-stats.md, bug_report)
+        {
+            // REPORT A BUG: the in-game report box (src/report_box.h); in VR (and where the box cannot open) the
+            // site's form in the browser as before (docs/usage-stats.md, bug_report)
+            ReportBox::Open(p_YW, "options");
+            if ( !ReportBox::IsOpen() )
+                StatsReportBug();
+        }
+        else if ( r.code == OptionsLayout::ID_CMDR || r.code == OptionsLayout::ID_TUNING_EDIT )
+            CommanderCode(r.code); // Enemy commanders / Edit tuning file (flat desktop only: the buttons exist only there)
         else if ( r.code == 1250 )
             p_YW->_helpURL = Locale::Text::Help(Locale::HELP_SETTINGS);
+    }
+
+    if ( EnvMode == ENVMODE_SETTINGS && video_listvw.IsOpen() && GFX::GFXEngine::Instance.ModeListStale() )
+    {
+        // the window moved to another display or changed pixel scale: the open list is
+        // that of the old one; close it (reopening rebuilds it)
+        p_YW->GuiWinClose( &video_listvw );
+        v408.field_4 = 2;
+        v408.butID = 1156;
+        video_button->SetState(&v408);
+        printf("options: resolution list closed (display or scale changed)\n");
     }
 
     if ( EnvMode == ENVMODE_SETTINGS && video_listvw.IsOpen() )
@@ -3683,6 +6275,7 @@ void UserData::GameShellUiHandleInput()
         if ( video_listvw.listFlags & GuiList::GLIST_FLAG_SEL_DONE )
         {
             _settingsChangeOptions |= 1;
+            _resRowPicked = true;   // a clicked row, also the one in use
             
             if (!remoteMode)
                 sub_46C5F0();
@@ -3776,7 +6369,7 @@ void UserData::GameShellUiHandleInput()
 
     SFXEngine::SFXe.SetMusicVolume(confMusicVolume);
 
-    if ( EnvMode == ENVMODE_SELPLAYER ) //Load/Save
+    if ( EnvMode == ENVMODE_SELPLAYER && !ImportPage::IsOpen() ) //Load/Save (the import page takes the keys while open)
     {
         if ( Input->KbdLastHit != Input::KC_NONE || Input->chr )
         {
@@ -3897,7 +6490,7 @@ void UserData::GameShellUiHandleInput()
 
     r = disk_button->ProcessWidgetsEvents(Input);
 
-    if ( r )
+    if ( r && !ImportPage::IsOpen() )   // the import page handles the page's buttons while open
     {
         if ( r.btn )
             ShowToolTip(r.btn);
@@ -3905,6 +6498,11 @@ void UserData::GameShellUiHandleInput()
         if ( r.code == 103 )
         {
             sub_46A7F8();
+        }
+        else if ( r.code == ImportPage::kButtonCode && !diskScreenMode )
+        {
+            ImportPage::Open(this, true);   // and the folder window right away
+            r.code = 0;                     // this click is used up
         }
         else if ( r.code == 1160 )
         {
@@ -4023,7 +6621,7 @@ void UserData::GameShellUiHandleInput()
         }
     }
 
-    if ( EnvMode == ENVMODE_SELPLAYER ) // Multiplayer
+    if ( EnvMode == ENVMODE_SELPLAYER && !ImportPage::IsOpen() ) // Multiplayer
     {
         disk_listvw.InputHandle(p_YW, Input);
 
@@ -4135,6 +6733,24 @@ void UserData::GameShellUiHandleInput()
             disk_button->Enable(&v410);
 
         disk_button->SetText(1100, userNameDir);
+    }
+
+    // IMPORT SAVES: only on the page itself, not while a name is typed for LOAD / SAVE / NEW / DELETE
+    if ( ImportPage::Offered() )
+    {
+        v410.field_4 = 0;
+        v410.butID = ImportPage::kButtonId;
+        if ( diskScreenMode )
+            disk_button->Disable(&v410);
+        else
+            disk_button->Enable(&v410);
+    }
+    if ( ImportPage::IsOpen() )
+    {
+        if ( EnvMode == ENVMODE_SELPLAYER )
+            ImportPage::Process(this, r.code);
+        else
+            ImportPage::Close(this);
     }
 
     if ( EnvMode == ENVMODE_SELLOCALE )
@@ -5494,13 +8110,17 @@ bool UserData::SaveBuildProtoState()
     return p_YW->SaveSettings(this, "settings.tmp", (World::SDF_BUDDY | World::SDF_PROTO | World::SDF_USER));
 }
 
-void UserData::SaveSettings()
+bool UserData::SaveSettings()
 {
-    p_YW->SaveSettings(this, fmt::sprintf("%s/user.txt", UserName), World::SDF_ALL);
+    bool ok = p_YW->SaveSettings(this, fmt::sprintf("%s/user.txt", UserName), World::SDF_ALL);
 
-    FSMgr::FileHandle fil = uaOpenFile("env:user.def", "w");
-    if ( fil.OK() )
-        fil.write(UserName.c_str(), UserName.size());
+    // the profile the game starts with next time: a failure here is shown too
+    if ( !uaReplaceFile("env:user.def", UserName) )
+    {
+        SaveSafety::NoteFailure("env:user.def", SDL_GetTicks());
+        ok = false;
+    }
+    return ok;
 }
 
 bool UserData::ShellSoundsLoad()
@@ -5529,7 +8149,7 @@ int UserData::InputIndexFromConfig(uint32_t type, uint32_t index)
         World::INPUT_BIND_DRIVE_SPEED,World::INPUT_BIND_GUN_HEIGHT,
     };
 
-    static const std::array<int, 47> HOTKEY
+    static const std::array<int, 48> HOTKEY
     {
         World::INPUT_BIND_ORDER,      World::INPUT_BIND_ATTACK,
         World::INPUT_BIND_NEW,        World::INPUT_BIND_ADD,
@@ -5562,7 +8182,7 @@ int UserData::InputIndexFromConfig(uint32_t type, uint32_t index)
         World::INPUT_BIND_AGGR_3,     World::INPUT_BIND_AGGR_4,
         World::INPUT_BIND_AGGR_5,     World::INPUT_BIND_HELP,
         World::INPUT_BIND_LAST_SEAT,  World::INPUT_BIND_SET_COMM,
-        World::INPUT_BIND_ANALYZER
+        World::INPUT_BIND_ANALYZER,   World::INPUT_BIND_REPORT
     };
 
     if ( type == World::INPUT_BIND_TYPE_BUTTON && index < BUTTON.size())
@@ -5576,11 +8196,32 @@ int UserData::InputIndexFromConfig(uint32_t type, uint32_t index)
 
 bool UserData::IsHasSGM(const std::string &username, int id)
 {
-    return uaFileExist( fmt::sprintf("save:%s/%d.sgm", username, id) );
+    return IsLoadableSave( fmt::sprintf("save:%s/%d.sgm", username, id) );
+}
+
+bool UserData::IsLoadableSave(const std::string &path)
+{
+    if ( !uaFileExist(path) )
+        return false;
+    FSMgr::FileHandle *f = uaOpenFileAlloc(path, "rb");
+    if ( !f )
+        return false;
+    std::string text;
+    char buf[16384];
+    size_t n;
+    while ( (n = f->read(buf, sizeof(buf))) > 0 && text.size() < 64 * 1024 * 1024 )
+        text.append(buf, n);
+    delete f;
+    if ( SaveImport::SaveFileLevel(text) < 1 )
+    {
+        ypa_log_out("%s is not a save the game can load (damaged or empty); it is not offered\n", path.c_str());
+        return false;
+    }
+    return true;
 }
 
 bool UserData::IsHasRestartForLevel(const std::string &username, int id)
 {
-    return uaFileExist( fmt::sprintf("save:%s/%d.rst", username, id) );
+    return IsLoadableSave( fmt::sprintf("save:%s/%d.rst", username, id) );
 }
 

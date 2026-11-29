@@ -25,6 +25,10 @@ GEN="$OUT/stage-gen"
 VERSION="$(sed -n 's/.*PortVersion *= *"\([^"]*\)".*/\1/p' "$ROOT/src/version.h" | tail -1)"
 SOURCE_URL="https://github.com/ameliaaura/uareforged"   # the public engine repository (GPL source offer)
 FIXED_TIME="202611010000"   # every staged file and zip entry gets this time (touch -t format, UTC)
+# build time written into the .exe headers: the source commit time (reproducible, and a real date rather than 0);
+# without git (a source export) the fixed time above. SOURCE_DATE_EPOCH from the environment wins.
+BUILD_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$ROOT" log -1 --format=%ct 2>/dev/null || true)}"
+[ -n "$BUILD_EPOCH" ] || BUILD_EPOCH="$(date -j -u -f %Y%m%d%H%M%S "${FIXED_TIME}00" +%s 2>/dev/null || date -u -d "${FIXED_TIME:0:8} ${FIXED_TIME:8:2}:${FIXED_TIME:10:2}:00" +%s)"
 SETUP="$OUT/UA-Reforged-$VERSION-Windows-Setup.exe"
 ZIP="$OUT/UA-Reforged-$VERSION-Windows-x64.zip"
 OBJDUMP=x86_64-w64-mingw32-objdump
@@ -60,10 +64,13 @@ engine() {
     [ -f "$EBUILD/UA_source.exe" ] || die "build produced no UA_source.exe"
     log "stub: UA Reforged.exe"
     local sb="$OUT/stub"; rm -rf "$sb"; mkdir -p "$sb"
-    cp "$ROOT/svg/icon/icon.ico" "$sb/icon.ico"; cp "$PKG/stub/stub.rc" "$sb/stub.rc"
-    sed -i '' "s/0,8,0,0/$(echo "$VERSION" | tr . ,),0/g; s/\"0\.8\.0\"/\"$VERSION\"/g" "$sb/stub.rc"
+    cp "$ROOT/svg/icon/icon.ico" "$sb/icon.ico"
+    local v4; v4="$(echo "$VERSION.0.0.0" | cut -d. -f1-4)"
+    sed "s/@VERSION_COMMA@/$(echo "$v4" | tr . ,)/g; s/@VERSION@/$VERSION/g" "$PKG/stub/stub.rc" > "$sb/stub.rc"
+    sed "s/@VERSION_DOT4@/$v4/g" "$PKG/stub/stub.manifest" > "$sb/stub.manifest"
     ( cd "$sb" && x86_64-w64-mingw32-windres stub.rc -O coff -o stub.res.o )
     x86_64-w64-mingw32-gcc -municode -mwindows -O2 -s -Wall -Wl,--no-insert-timestamp $PMAP "$PKG/stub/launcher-stub.c" "$sb/stub.res.o" -o "$sb/UA Reforged.exe"
+    python3 -I "$PKG/pe-stamp.py" "$sb/UA Reforged.exe" "$BUILD_EPOCH"
 }
 
 stage() {
@@ -73,14 +80,8 @@ stage() {
     local E="$STAGE/engine"
     cp "$OUT/stub/UA Reforged.exe" "$STAGE/UA Reforged.exe"
     x86_64-w64-mingw32-strip -o "$E/UA-Reforged-engine.exe" "$EBUILD/UA_source.exe"
-    # strip writes a new COFF time stamp; zero it (reproducible builds)
-    python3 -I - "$E/UA-Reforged-engine.exe" <<'PY'
-import struct, sys
-with open(sys.argv[1], 'r+b') as f:
-    f.seek(0x3C); pe = struct.unpack('<I', f.read(4))[0]
-    f.seek(pe); assert f.read(4) == b'PE\0\0'
-    f.seek(pe + 8); f.write(b'\0\0\0\0')
-PY
+    # strip writes the current time into the COFF header: put the build time back and fix the image checksum
+    python3 -I "$PKG/pe-stamp.py" "$E/UA-Reforged-engine.exe" "$BUILD_EPOCH"
 
     # every non-system DLL the engine loads, recursively, from the sysroot
     local queue=("$E/UA-Reforged-engine.exe") seen=" " external=" " i=0 f dll lc src

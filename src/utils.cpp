@@ -2,6 +2,7 @@
 
 #include "includes.h"
 #include "utils.h"
+#include "save_safety.h"
 #include "inttypes.h"
 #include "crc32.h"
 #include "env.h"
@@ -181,6 +182,42 @@ bool uaDeleteFile(const std::string &path)
 {
     std::string dst = correctSeparatorAndExt( Common::Env.ApplyPrefix(path) );
     return FSMgr::iDir::deleteFile(dst);
+}
+
+bool uaReplaceFile(const std::string &src_path, const std::string &data)
+{
+    std::string path = correctSeparatorAndExt( Common::Env.ApplyPrefix(src_path) );
+
+#ifdef __ANDROID__
+    // Quest: unchanged for this desktop release (the file written directly, as before)
+    FSMgr::FileHandle *f = FSMgr::iDir::openFileAlloc(path, "w");
+    if ( !f )
+    {
+        ypa_log_out("uaOpenFile('%s','w') failed!\n", path.c_str());
+        return false;
+    }
+    f->write(data.data(), data.size());
+    delete f;
+    return true;
+#else
+    // the saves were written in text mode before: keep their bytes (CRLF on Windows)
+#if defined(WIN32) && !defined(__WINE__)
+    const bool windows = true;
+#else
+    const bool windows = false;
+#endif
+    int stage = -1, err = 0;
+    if ( FSMgr::iDir::replaceFile(path, SaveSafety::TextModeBytes(data, windows), &stage, &err) )
+    {
+        return true;
+    }
+
+    SaveSafety::SetLastFailStage(SaveSafety::ReasonFor(stage, err) == SaveSafety::REASON_DISK_FULL ? SaveSafety::WS_WRITE :
+                                 (stage == SaveSafety::WS_RENAME ? SaveSafety::WS_RENAME : SaveSafety::WS_TEMP_FAILED));
+    ypa_log_out("uaReplaceFile('%s') failed: %s (error %d); the old file is kept\n", path.c_str(),
+                stage < 0 ? "folder not found" : SaveSafety::StageName((SaveSafety::WriteStage)stage), err);
+    return false;
+#endif
 }
 
 bool uaDeleteDir(const std::string &path)

@@ -6,6 +6,7 @@
 #include "../base.h"
 #include "../reforge_fx.h"
 #include "../reforge_trails.h"
+#include "../common/inorder.h"
 
 namespace World
 {
@@ -16,6 +17,7 @@ float ParticleViewScale = 1.0f;
 
 ParticleSystem::ParticleSystem()
 {
+    _particles.reserve(1024);
 }
     
 void ParticleSystem::AddParticle(NC_STACK_particle *base, const vec3d& pos, const vec3d& vec, int32_t age)
@@ -43,28 +45,22 @@ void ParticleSystem::Update(int32_t delta)
 {
     float fsec = (float)delta * 0.001;
     
-    for(auto it = _particles.begin(); it != _particles.end();)
+    // One in-order pass (common/inorder.h): survivors keep their order, the same
+    // random numbers are drawn and the queue order is unchanged.
+    Common::UpdateCompact(_particles, [delta, fsec](Frak &f)
     {
-        Frak &f = *it;
         if (!f.pParticleGen)
-        {
-            it = _particles.erase(it);
-            continue;
-        }
+            return false;
         
         f.Age += delta;
         
         if (f.Age >= f.pParticleGen->_lifeTime)
-        {
-            it = _particles.erase(it);
-            continue;
-        }
+            return false;
         
         f.Vec += f.pParticleGen->_accelStart + f.pParticleGen->_accelDelta * f.Age;
         f.Pos += f.Vec * fsec + NC_STACK_particle::RandVec() * f.pParticleGen->_noisePower;
-        
-        it++;
-    }
+        return true;
+    });
 }
 
 void ParticleSystem::QueueRender(area_arg_65 *rndrParams)

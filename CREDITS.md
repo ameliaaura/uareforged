@@ -16,6 +16,12 @@ Upstream authors and contributors (from the upstream history):
 
 macOS port fixes (GL 4.1 core profile, libc++ build fixes): Paul W. Rankin.
 
+Ideas and code from other GPLv2 forks of OpenUA:
+
+- **DroidUA** (eightiesjapan, https://github.com/eightiesjapan/DroidUA, GPLv2): the one-pass particle
+  clean-up and the vector render queues with a stable sort come from its speed-up work; replaying a won
+  mission from the start (instead of loading its won end state) comes from DroidUA commit 86f02fd.
+
 The Reforged changes in this repository (macOS port work, renderer, graphics presets,
 model-pack loader, the UI text layer, controller support and the optional AI commander
 tuning) are by Amelia Aura and are released under the same GPLv2 terms.

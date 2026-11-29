@@ -50,7 +50,7 @@ it. Unknown keys: `400`. Missing required keys: `400`.
 
 | Field | Type | Rule |
 |---|---|---|
-| `preset` | string | `original`, `low`, `medium`, `high` or `ultra` (the Graphics preset). VR: New Look = `high`, Original look = `original`. Desktop with no preset chosen yet: `high` when the Reforge pack is installed (the first start's benchmark runs at High), else `original`. |
+| `preset` | string | `original`, `low`, `medium`, `high` or `ultra` (the Graphics preset; desktop: while the look switch, F10, shows the other look, that look). VR: New Look = `high`, Original look = `original`. Desktop with no preset chosen yet: `high` when the Reforge pack is installed (the first start's benchmark runs at High), else `original`. |
 | `level` | integer | `0`–`9999` (the game's level number) |
 | `input` | string | `keyboard_mouse`, `controller`, `mixed` or `vr_controllers`: what was actually pressed during that mission or session. Desktop: key presses, mouse clicks and wheel turns are counted against controller button presses and stick pushes; both kinds with the smaller one at least a tenth of the larger = `mixed`, else the larger one. Quest: always `vr_controllers`. Absent when nothing was pressed. |
 
@@ -147,8 +147,8 @@ from the days the same install sent a `launch`; the app sends nothing extra for 
 | `levels` | integer | yes | missions started in that session, `0`–`10000` |
 | `ended` | string | yes | `quit` (closed normally), `killed` (closed by the system or force-quit; counted to the last minute), `crash` |
 | `input` | string | no | see the shared rules: what was pressed during the whole session |
-| `look_switches` | integer | yes | how many times the player switched between the New Look and the Original look, `0`–`1000` (desktop: Graphics preset Original ⇄ any other; Quest: Settings > LOOK) |
-| `preset_changes` | integer | yes | how many times the Graphics preset changed, `0`–`1000` (look switches included) |
+| `look_switches` | integer | yes | how many times the player switched between the New Look and the Original look, `0`–`1000` (desktop: Graphics preset Original ⇄ any other, and the in-mission look switch F10 / Esc menu > LOOK, not the two internal switches of a compare screenshot; Quest: Settings > LOOK) |
+| `preset_changes` | integer | yes | how many times the Graphics preset changed, `0`–`1000` (look switches included, the F10 look switch too) |
 
 ```json
 {"v":3,"install":"3f9c2a7d0b5e4c18a6d2f0e9b7c41a55","app":"desktop","platform":"mac","version":"0.8.1","event":"session_end","preset":"high","minutes":47,"levels":3,"ended":"quit","input":"keyboard_mouse","look_switches":2,"preset_changes":3}
@@ -216,9 +216,11 @@ Each code is sent at most once per app start.
 
 ## `bug_report`: the player chose "Report a bug"
 
-**Report a bug** (desktop: *Options*, next to the stats switch; Quest: the pause menu) opens the site's feedback
-form in the web browser at `https://uareforged.pages.dev/contribute/?ref=<ref>#feedback`, where the player types
-the note. `<ref>` is a new short random reference for each report (8 characters from
+**Report a bug** on the Quest (the pause menu) opens the site's feedback form in the web browser at
+`https://uareforged.pages.dev/contribute/?ref=<ref>#feedback`, where the player types the note. On the desktop the
+browser route stays only where the in-game report box cannot open (VR); there it works as described here. The in-game
+report box ([report-box.md](report-box.md)) is separate from the usage stats: it sends no `bug_report` event, shares no
+reference with them, and its "Open the web form" button opens the form with no reference at all. `<ref>` is a new short random reference for each report (8 characters from
 `abcdefghjkmnpqrstuvwxyz23456789`; not the install number and not derived from it). The form sends the reference
 with the note so the two can be matched. **With stats on**, the game also sends this event with the same
 reference and what it knows about this session; **with stats off, only the browser opens and nothing is sent.**

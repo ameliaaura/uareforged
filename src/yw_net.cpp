@@ -4,6 +4,7 @@
 #include "yw.h"
 #include "yw_internal.h"
 #include "yw_net.h"
+#include "net_pos.h"
 #include "log.h"
 #include "ypabact.h"
 #include "yparobo.h"
@@ -14,6 +15,7 @@
 #include "fmtlib/printf.h"
 #include "system/inivals.h"
 #include "winp.h"
+#include "aituning.h"
 
 #define C_2PI_127       0.04947390005653217698   // (2PI / 127)
 #define C_127_2PI       20.21267777267070764265  // (127 / 2PI)
@@ -393,9 +395,9 @@ void NC_STACK_ypaworld::yw_netApplyVhclDataI(NC_STACK_ypabact *bact, uamessage_v
     if ( id < dat->hdr.number )
     {
         vec3d v49;
-        v49.x = 2 * dat->data[id].pos_x;
-        v49.y = 2 * dat->data[id].pos_y;
-        v49.z = 2 * dat->data[id].pos_z;
+        v49.x = NetPos::UnpackX(dat->data[id].pos_x); // net_pos.h: big maps
+        v49.y = NetPos::UnpackY(dat->data[id].pos_y);
+        v49.z = NetPos::UnpackZ(dat->data[id].pos_z);
 
         if ( v49.x < 0.0 || v49.x > bact->_wrldSize.x || v49.z > 0.0 || v49.z < bact->_wrldSize.y )
             log_netlog(
@@ -455,9 +457,9 @@ void NC_STACK_ypaworld::yw_netApplyVhclDataE(NC_STACK_ypabact *bact, uamessage_v
         {
             bact->_old_pos = bact->_position;
 
-            bact->_position.x = 2 * dat->data[id].pos_x;
-            bact->_position.y = 2 * dat->data[id].pos_y;
-            bact->_position.z = 2 * dat->data[id].pos_z;
+            bact->_position.x = NetPos::UnpackX(dat->data[id].pos_x); // net_pos.h: big maps
+            bact->_position.y = NetPos::UnpackY(dat->data[id].pos_y);
+            bact->_position.z = NetPos::UnpackZ(dat->data[id].pos_z);
 
             vec3d v73 = dat->data[id].speed;
 
@@ -3621,7 +3623,9 @@ size_t NC_STACK_ypaworld::ypaworld_func179(yw_arg161 *arg)
     TLevelDescription proto;
     bool loadOK = false;
 
-    if ( LevelCommonLoader(&proto, arg->lvlID, arg->field_4) )
+    const bool loaded = LevelCommonLoader(&proto, arg->lvlID, arg->field_4);
+    AITune::Apply(true); // a network game: every machine plays the 1998 commander, whatever its switch or file say
+    if ( loaded )
     {
         if ( LoadTypeMap(proto.TypStr) )
         {

@@ -18,16 +18,23 @@ constexpr const char *PortName    = "Urban Assault: Reforged";
 #ifdef UA_VR_NEWLOOK
 constexpr const char *PortVersion = "0.9.2"; // the Quest app (UA Reforged VR)
 #else
-constexpr const char *PortVersion = "0.8.5";
+constexpr const char *PortVersion = "0.8.7";
 #endif
 
-// Short label for the title screen (the corner next to the language button)
-// and anywhere else a compact identity fits better than the full one.
+// Short label for the title screen (the corner next to the language button) and
+// anywhere else a compact identity fits better than the full one. Always made from
+// PortVersion above, so it can never show an older number than the build (the engine
+// credit, OpenUA, is on the About page and in the README / CREDITS).
 #ifdef UA_VR_NEWLOOK
-constexpr const char *ShellLabel  = "UA Reforged VR 0.9 (OpenUA)";
+constexpr const char *ShellPrefix = "UA Reforged VR ";
 #else
-constexpr const char *ShellLabel  = "UA Reforged 0.8 (OpenUA)";
+constexpr const char *ShellPrefix = "UA Reforged ";
 #endif
+
+inline std::string ShellLabel()
+{
+    return std::string(ShellPrefix) + PortVersion;
+}
 
 inline std::string PortIdentity()
 {

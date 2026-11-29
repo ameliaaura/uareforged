@@ -16,6 +16,7 @@
 
 #include "fsmgr.h"
 #include "../utils.h"
+#include "../save_safety.h"
 
 
 namespace FSMgr
@@ -460,6 +461,21 @@ bool iDir::createDir(const std::string &path)
     return true;
 }
 
+bool iDir::attachDiskDir(const std::string &parentPath, const std::string &name)
+{
+    iNode *node = findNode(parentPath);
+    if ( !node || node->getType() != NTYPE_DIR || name.empty() || name.find_first_of("\\/") != std::string::npos )
+        return false;
+    iDir *parent = (iDir *)node;
+    if ( parent->getNode(name) )
+        return false;
+    iDir *sub = _scanDir(NULL, name, parent->path + FSD + name, parent);
+    if ( !sub )
+        return false;
+    parent->addNode(sub);
+    return true;
+}
+
 iDir *iDir::MakeDir(const std::string &vname)
 {
     if (vname.empty() || vname.find_first_of("\\/") != std::string::npos)
@@ -733,6 +749,44 @@ FileHandle iDir::openFile(const std::string &path, const std::string &mode)
 }
 
 
+bool iDir::replaceFile(const std::string &path, const std::string &data, int *stage, int *err, bool privateFile)
+{
+    // Resolve the disk path the way openFileAlloc does (case-insensitive lookup of
+    // the existing file, or a new file in an existing directory).
+    if ( stage )
+        *stage = -1;
+    std::string leaved;
+    iNode *node = directories._parseNodePath(path, &leaved);
+
+    if (!node)
+        return false;
+
+    std::string diskPath;
+    iDir *addTo = NULL;
+    if ( !leaved.empty() ) // Not exists
+    {
+        if ( node->getType() != NTYPE_DIR || leaved.find_first_of("\\/") != std::string::npos )
+            return false;
+        addTo = (iDir *)node;
+        diskPath = addTo->path + FSD + leaved;
+    }
+    else if ( node->getType() == NTYPE_FILE )
+        diskPath = node->path;
+    else
+        return false;
+
+    const SaveSafety::WriteResult r = SaveSafety::WriteSaveEx(diskPath, data, privateFile);
+    if ( stage )
+        *stage = r.stage;
+    if ( err )
+        *err = r.err;
+    if ( !r.Ok() )
+        return false;
+    if ( addTo )
+        addTo->addNode( new iFile(leaved, diskPath) );
+    return true;
+}
+
 bool iDir::deleteFile(const std::string &path)
 {
     iNode *node = findNode(path);
@@ -925,6 +979,16 @@ void FileHandle::close()
     hndl.reset();
 }
 
+bool FileHandle::CloseChecked()
+{
+    if (!hndl)
+        return false;
+    FILE *f = hndl.release();
+    bool ok = !_WriteERR && !ferror(f) && fflush(f) == 0;
+    ok = (fclose(f) == 0) && ok;
+    return ok;
+}
+
 char *FileHandle::gets(char *str, int num)
 {
     if (!hndl)
@@ -962,24 +1026,36 @@ int FileHandle::vprintf(const std::string &format, va_list args)
         return -100;
 
     int num = vfprintf(hndl.get(), format.c_str(), args);
+    if (num < 0)
+        _WriteERR = true;
     return num;
 }
 
 
+// One line, its '\n' included (the last line of a file may have none); false at the end of the file. Byte by byte, so
+// a NUL byte inside a line (a damaged or hand-edited text file) is dropped instead of cutting the line there and gluing
+// the next one on; a line of NUL bytes only comes back empty.
 bool FileHandle::ReadLine(std::string *out)
 {
 	if (!hndl)
         return false;
 
 	out->clear();
-	char buf[256];
+	FILE *f = hndl.get();
 	bool ok = false;
-
-	while(fgets(buf, 256, hndl.get()))
+	int c;
+	// a handle is read by one thread: the stream's lock-free getc keeps this as fast as the old fgets
+#ifdef _WIN32
+	while ( (c = _fgetc_nolock(f)) != EOF )
+#else
+	while ( (c = getc_unlocked(f)) != EOF )
+#endif
 	{
 		ok = true;
-		(*out) += buf;
-		if (out->back() == '\n' || out->back() == '\r')
+		if ( c == 0 )
+			continue;
+		out->push_back((char)c);
+		if ( c == '\n' )
 			break;
 	}
 	return ok;
@@ -1300,6 +1376,58 @@ bool iFileHandle::writeFloatB(float val)
     *p = ((*p & 0xFF000000) >> 24) | ((*p & 0xFF0000) >> 8) | ((*p & 0xFF00) << 8) | ((*p & 0xFF) << 24);
 #endif // BYTEORDER_LITTLE
     return write(&val, 4) == 4;
+}
+
+
+size_t MemFileHandle::write(const void *buf, size_t num)
+{
+    _data.append((const char *)buf, num);
+    return num;
+}
+
+int MemFileHandle::puts(const std::string &str)
+{
+    _data += str;
+    return 1;
+}
+
+int MemFileHandle::printf(const std::string &format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    int num = vprintf(format, args);
+    va_end(args);
+    return num;
+}
+
+int MemFileHandle::vprintf(const std::string &format, va_list args)
+{
+    va_list copy;
+    va_copy(copy, args);
+    char small[512];
+    int num = vsnprintf(small, sizeof(small), format.c_str(), copy);
+    va_end(copy);
+
+    if ( num < 0 )
+    {
+        _WriteERR = true;
+        return num;
+    }
+
+    if ( (size_t)num < sizeof(small) )
+        _data.append(small, num);
+    else
+    {
+        std::string big(num + 1, '\0');
+        const int n2 = vsnprintf(&big[0], big.size(), format.c_str(), args);
+        if ( n2 != num )
+        {
+            _WriteERR = true;
+            return -1;
+        }
+        _data.append(big.c_str(), num);
+    }
+    return num;
 }
 
 }

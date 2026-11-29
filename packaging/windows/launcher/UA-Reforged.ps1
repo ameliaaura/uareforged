@@ -16,7 +16,8 @@
 # Optional Reforge pack: %LOCALAPPDATA%\UA Reforged\reforge-pack\ (hd-models\, hd-textures\, hd-fmv\, ui\, ground\).
 # Without it the game draws the 1998 look. The pack stores files that many levels share once; on first launch (and
 # after a pack update) the launcher rebuilds the per-level layout as NTFS hard links (copies where that fails).
-# First launch with no game folder: one "Set up UA Reforged" step fetches the community OpenUA Standalone Package (from
+# First launch with no game folder: one "Get Urban Assault and play" step (one disk-space check first; then straight
+# into the game) fetches the community OpenUA Standalone Package (from
 # the Metropolis Dawn community's own server) and the Reforge pack in one go, or uses the player's own folder. Every
 # later start shows a small launcher: the campaign, Play, Install on my Quest, and Get the Reforge pack while none is
 # installed. All of it lives in downloads.ps1; every address is in downloads.txt (+ the site's links.json).
@@ -30,7 +31,7 @@
 # launcher (and, without UA_STATS_AUTO, the stats question), UA_DATA_DIR=<folder> uses that folder instead of
 # %LOCALAPPDATA%\UA Reforged, UA_LINKS_FILE=<file> reads that file instead of the site's links.json,
 # UA_UPDATE_AUTO=update|download|later|skip answers the new-version notice (Update-Check in downloads.ps1: when
-# links.json names a newer Windows version, one dialog before the game starts; Update now downloads the signed installer,
+# links.json names a newer Windows version, one dialog before the launcher; Update now downloads the signed installer,
 # checks it and hands over to update.ps1, which installs it silently and starts the new version; offline or anything
 # odd: no dialog, no wait).
 # Arguments go to the engine. "-UaPurge" (used by the uninstaller) removes %LOCALAPPDATA%\UA Reforged safely.
@@ -74,7 +75,26 @@ if ($args.Count -ge 1 -and $args[0] -eq '-UaPurge') {
 
 try { [void][IO.Directory]::CreateDirectory($RUN) } catch { Log "could not create ${RUN}: $_"; Fail "UA Reforged could not create its data folder. Check that your disk is not full." }
 Log ("=== {0} launch from {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $INST)
-if (-not [IO.File]::Exists($ENGINE)) { Fail "UA Reforged is incomplete (the engine is missing). Please install it again." }
+# the game file: missing, or Windows Security removed or blocked it -> the restore steps (never a bare failure)
+function Engine-Check {
+    $why = ''
+    if (-not [IO.File]::Exists($ENGINE)) { $why = 'missing' }
+    else { try { $fs = [IO.File]::Open($ENGINE, 'Open', 'Read', 'ReadWrite'); $fs.Dispose() } catch { $why = "blocked: $($_.Exception.Message)" } }
+    if (-not $why) { return }
+    Log "stopped: the game file is $why"
+    Log ('notice: ' + (($script:W_ENGINE_TEXT + ' ' + $script:W_ENGINE_STEPS) -replace '\s+', ' '))
+    if ($env:UA_NOTICE_AUTO -or $env:UA_DIALOG_SNAP) {
+        if ($env:UA_DIALOG_SNAP) { [void](Ask-Ex $script:W_ENGINE_HEADING ($script:W_ENGINE_TEXT + "`r`n`r`n" + $script:W_ENGINE_STEPS) $script:W_BTN_SECURITY @($script:W_BTN_SECURITY, $script:T_BTN_HELP, $script:T_BTN_QUIT) '' $false '' @() 0) }
+        exit 1
+    }
+    while ($true) {
+        $b = (Ask-Ex $script:W_ENGINE_HEADING ($script:W_ENGINE_TEXT + "`r`n`r`n" + $script:W_ENGINE_STEPS) $script:W_BTN_SECURITY @($script:W_BTN_SECURITY, $script:T_BTN_HELP, $script:T_BTN_QUIT) '' $false '' @() 0).Button
+        if ($b -eq $script:W_BTN_SECURITY) { try { Start-Process 'windowsdefender://threat/' } catch { Log "could not open Windows Security: $_" } }
+        elseif ($b -eq $script:T_BTN_HELP) { Open-Help (Support-Url) }
+        else { exit 1 }
+    }
+}
+Engine-Check
 # just updated by update.ps1: say so in the log
 try { Update-Finish } catch { }
 
@@ -90,6 +110,9 @@ elseif ([IO.File]::Exists($CONF)) { $script:GAME = ([IO.File]::ReadAllText($CONF
 # the site's links.json, read once per start in the background (the setup, the pack, the Quest install and the
 # new-version notice all use that one read)
 Links-Prefetch ((Is-GameDir $script:GAME) -and [IO.Directory]::Exists((Join-Path $PACK 'hd-models')))
+# the pack locks: shared use lock for this whole run, the update lock when no other copy has it; an update cut off
+# earlier is finished or undone here
+try { Pack-LocksOpen } catch { Log "pack: locks: $_"; $script:PP_UNSAFE = $true }
 
 try {
     # the Start menu shortcut: only "Install on my Quest" (the game folder, if any, is offered for copying)
@@ -103,8 +126,21 @@ try {
     Stats-Ask
     # a Meta Quest plugged in (or Shift held): offer to install UA Reforged VR on it
     Quest-Offer $questAsked $false
-    # the launcher: campaign, Play, Install on my Quest, Get the Reforge pack (UA_CAMPAIGN or -env skips it)
+    # a newer UA Reforged is out (links.json "latest"): one small notice before the launcher, then the start goes on (a slow
+    # links.json is not stopped here: the pack update check uses it, and the notice then comes just before the game)
+    try { Update-Check 'early' } catch { Log "update check: $_" }
+    # Update now: update.ps1 installs the new version once this launcher has closed, then starts it
+    if ($script:UPDATE_HANDED) { Log 'update: handed over to the installer; this launcher stops'; exit 0 }
+    # the launcher: campaign, Play, Install on my Quest, Get the Reforge pack (UA_CAMPAIGN or -env skips it). Right after
+    # a finished setup the game starts straight away (Urban Assault); every later start shows the launcher.
+    # the game's first-start look choice: only for the start straight after this launcher's first setup (UA_FIRST_SETUP=1,
+    # this run and its own RESTART NOW starts only)
+    Remove-Item Env:UA_FIRST_SETUP -ErrorAction SilentlyContinue
+    if ($script:SETUP_DONE) { $env:UA_FIRST_SETUP = '1' }
     $campaign = '' + $env:UA_CAMPAIGN
+    if (-not $campaign -and $script:SETUP_DONE -and -not ($args -contains '-env')) {
+        $campaign = 'base'; [IO.File]::WriteAllText((Join-Path $SUPPORT 'campaign.txt'), "base`r`n"); Log 'launcher: skipped (first start after the setup)'
+    }
     if (-not $campaign -and -not ($args -contains '-env')) { $campaign = Play-Menu }
 
     # what the last launch linked: removed and made again, so a changed game folder or pack is picked up
@@ -138,6 +174,15 @@ try {
         if ($name.StartsWith('.')) { continue }
         if ($WRITABLE -contains $name -or $OWNED -contains $name) { continue }
         $dst = Join-Path $RUN $name
+        if ($name -ieq 'ai-tuning.txt') {
+            # the tuning file is edited from Options (Edit tuning file): copied once and never replaced, so edits stay
+            # (a link would be removed and made again at the next start); put aside there ("Use the switch instead"
+            # renames it ai-tuning.off.txt), it stays aside
+            if (-not (Test-Path -LiteralPath $dst) -and -not [IO.File]::Exists((Join-Path $RUN 'ai-tuning.off.txt'))) {
+                try { [IO.File]::Copy($e, $dst); [IO.File]::SetAttributes($dst, [IO.FileAttributes]::Normal) } catch { Log "copy ${name}: $_" }
+            }
+            continue
+        }
         if ((Test-Path -LiteralPath $dst) -or (Test-Reparse $dst)) { continue }   # something the player put there
         if ([IO.Directory]::Exists($e)) {
             New-Junction $dst $e; $made.Add($name)
@@ -168,10 +213,15 @@ try {
 
     # the optional Reforge pack: offer the one-click download when none is installed
     Pack-Offer
+    # a small signed update for the installed pack (links.json "pack_patches"): one question, a few MB, swapped in safely
+    try { Pack-PatchCheck } catch { Log "pack patch: $_ $($_.InvocationInfo.PositionMessage)"; try { Remove-Tree "$PACK.next"; Remove-Tree "$PACK.tmp" } catch { } }
+    # a pack another copy is switching right now, or one that could not be put back: this start runs without it
+    if ($script:PP_UNSAFE) { $PACK = Join-Path $SUPPORT 'reforge-pack.unavailable'; $script:PACK = $PACK }
     $lt = Join-Path $PACK 'LINKS.tsv'; $ld = Join-Path $PACK '.links-done'
-    if ([IO.File]::Exists($lt) -and (-not [IO.File]::Exists($ld) -or [IO.File]::GetLastWriteTimeUtc($lt) -gt [IO.File]::GetLastWriteTimeUtc($ld))) {
+    if ([IO.File]::Exists($lt) -and (-not [IO.File]::Exists($ld) -or [IO.File]::GetLastWriteTimeUtc($lt) -gt [IO.File]::GetLastWriteTimeUtc($ld)) -and (Pp-UseEx)) {
         Log "reforge pack: rebuilding shared files (LINKS.tsv)"
         if (-not (Install-PackLinks $PACK $false)) { Alert "The Reforge pack is incomplete (see launcher.log). The game starts with what is there." }
+        Pp-UseSh
     }
     $fwd = { param($p) $p.Replace('\', '/') }
     $hdm = Join-Path $RUN 'hd-models'
@@ -203,9 +253,10 @@ try {
     exit 1
 }
 
-# a newer UA Reforged is out (links.json "latest"): one small notice, then the game starts either way
-try { Update-Check } catch { Log "update check: $_" }
-# Update now: update.ps1 installs the new version once this launcher has closed, then starts it
+# from here on only the shared use lock (held while the game runs)
+Pack-LocksDone
+# the new-version notice, when links.json came in too late for it before the launcher
+try { Update-CheckLate } catch { Log "update check: $_" }
 if ($script:UPDATE_HANDED) { Log 'update: handed over to the installer; this launcher stops'; exit 0 }
 
 $engineArgs = @($args | Where-Object { $_ -ne '-UaQuest' })
@@ -219,31 +270,17 @@ Remove-Item Env:UA_RADIO, Env:UA_RADIO_LLM -ErrorAction SilentlyContinue
 $env:UA_SETTINGS_DIR = $SUPPORT
 
 Log "campaign=$campaign"
-$psi = New-Object System.Diagnostics.ProcessStartInfo
-$psi.FileName = $ENGINE
-$psi.Arguments = (($engineArgs | ForEach-Object { Quote-Arg ([string]$_) }) -join ' ')
-$psi.WorkingDirectory = $RUN
-$psi.UseShellExecute = $false
-$psi.RedirectStandardOutput = $true
-$psi.RedirectStandardError = $true
-$p = [System.Diagnostics.Process]::Start($psi)
-# the engine's console output goes to engine.log (the Mac app writes it into launcher.log)
-# (shared for reading, so the logs can be opened while the game runs)
-$elog = New-Object IO.FileStream((Join-Path $SUPPORT 'engine.log'), [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
-$eerr = New-Object IO.FileStream((Join-Path $SUPPORT 'engine-err.log'), [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
-$t1 = $p.StandardOutput.BaseStream.CopyToAsync($elog)
-$t2 = $p.StandardError.BaseStream.CopyToAsync($eerr)
-$p.WaitForExit()
-try { [void]$t1.Wait(5000); [void]$t2.Wait(5000) } catch { }
-$elog.Dispose(); $eerr.Dispose()
-$rc = $p.ExitCode
-Log "engine exit $rc"
+# the game; RESTART NOW in it starts it again here (Start-EngineLoop in downloads.ps1: exit code 85, at most 6 starts)
+$rc = Start-EngineLoop $ENGINE $engineArgs $RUN $SUPPORT
 if ($rc -ne 0) {
-    $msg = "The game stopped unexpectedly (code $rc). Its log file has the details."
+    $msg = (Tsub $script:T_CRASH 'CODE' $rc) + ' ' + $script:T_HELP_LINE
     Log "notice: $msg"
     $ylog = Join-Path $RUN 'ENV\ypa_log.txt'
     if ($env:UA_NOTICE_AUTO -or $env:UA_DIALOG_SNAP) { if ($env:UA_NOTICE_AUTO -eq 'help') { Show-InExplorer $ylog } }
-    elseif ((Ask $msg 'OK' @('Show log in Explorer', 'OK')) -eq 'Show log in Explorer') { Show-InExplorer $ylog }
+    else {
+        $b = Ask $msg 'OK' @('Show log in Explorer', $script:T_BTN_HELP, 'OK')
+        if ($b -eq 'Show log in Explorer') { Show-InExplorer $ylog } elseif ($b -eq $script:T_BTN_HELP) { Open-Help (Support-Url) }
+    }
     exit 1
 }
 exit 0

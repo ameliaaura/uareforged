@@ -61,6 +61,11 @@ static bool HasPrefix(const std::string &w, const std::string &prefix)
 
 bool PatchInputSection(std::string &text, const std::vector<std::string> &fresh, const std::string &dropPrefix)
 {
+    return PatchInputSection(text, fresh, dropPrefix.empty() ? std::vector<std::string>() : std::vector<std::string>{dropPrefix});
+}
+
+bool PatchInputSection(std::string &text, const std::vector<std::string> &fresh, const std::vector<std::string> &dropPrefixes)
+{
     std::vector<std::string> lines;
     for (size_t at = 0; at < text.size();)
     {
@@ -86,7 +91,10 @@ bool PatchInputSection(std::string &text, const std::vector<std::string> &fresh,
     for (int i = begin + 1; i < end; i++)
     {
         const std::string k = FirstWord(lines[i]);
-        if ( HasPrefix(k, dropPrefix) )
+        bool drop = false;
+        for (const std::string &d : dropPrefixes)
+            drop = drop || HasPrefix(k, d);
+        if ( drop )
         {
             bool fresh_key = false;
             for (const std::string &f : fresh)

@@ -2,8 +2,8 @@
 # UA Reforged (Linux) - the launcher: AppRun in the AppImage, ./ua-reforged in the tar.gz folder.
 # A port of packaging/macos/launcher.sh; the same steps and the same files, in the Linux places.
 #
-# The package ships no game data. On first launch the player gets the community game package ("Set up everything")
-# or picks their own Urban Assault folder (the one with DATA/ and LEVELS/). That folder is only read, never written.
+# The package ships no game data. On first launch the player gets the community game package ("Download and play";
+# one disk-space check first, then straight into the game) or picks their own Urban Assault folder (the one with DATA/ and LEVELS/). That folder is only read, never written.
 #
 # The engine reads and writes everything relative to its working directory, so the launcher builds one per user:
 #
@@ -32,7 +32,7 @@
 # launcher (and, without UA_STATS_AUTO, the stats question); the switches listed in downloads.sh answer the dialogs.
 #
 # New-version notice (update_check in downloads.sh): when links.json names a newer Linux version than this app, one
-# dialog before the game starts (Update now / Later / Don't remind me for this version / What's new). Update now
+# dialog before the launcher (Update now / Later / Don't remind me for this version / What's new). Update now
 # (AppImage only) downloads the signed update, checks it, puts it in place of this AppImage (the old file stays as a
 # hidden backup until the new one has started) and starts the new version. Offline or anything odd: no dialog, no wait.
 
@@ -53,10 +53,25 @@ SHIM="$SUPPORT/.tools"
 WRITABLE="ENV SAVE Ghorsave Taersave Ghor_env Taer_env NUCLEUS.INI joyconf.txt"
 OWNED="res fonts hd-models hd-textures hd-fmv"   # built by the launcher, never linked straight to the player's folder
 
-# before the log exists: the terminal (if any) and a dialog
+# before the log exists: the terminal (if any) and a dialog with Get help (the site's help page, which links the
+# Discord community)
 alert() {
     echo "UA Reforged: $1" >&2
-    "$DIALOG" ask --font "$OWN/fonts/LiberationSans-Regular.ttf" --title "UA Reforged" --text "$1" -- OK >/dev/null 2>&1 </dev/null
+    [ -n "${UA_NOTICE_AUTO:-}" ] && return 0
+    local b u
+    b="$("$DIALOG" ask --font "$OWN/fonts/LiberationSans-Regular.ttf" --title "UA Reforged" --text "$1" --default 1 -- "Get help" OK 2>/dev/null </dev/null | cut -f1)"
+    if [ "$b" = "Get help" ]; then
+        u="$(awk -F'\t' '$1 == "support_url" { print $2; exit }' "$SHARE/downloads.txt" 2>/dev/null)"
+        u="${u:-https://uareforged.pages.dev/faq/}"
+        if command -v xdg-open >/dev/null 2>&1; then
+            xdg-open "$u" >/dev/null 2>&1 &
+        else
+            # no desktop helper to open a browser: show the address to type (as the game does)
+            echo "UA Reforged: no xdg-open: help page $u" >&2
+            "$DIALOG" ask --font "$OWN/fonts/LiberationSans-Regular.ttf" --title "UA Reforged" \
+                --text "The browser could not be opened. Type this address: $u" --default 0 -- OK >/dev/null 2>&1 </dev/null
+        fi
+    fi
 }
 fail() { alert "$1"; exit 1; }
 
@@ -125,6 +140,9 @@ update_finish
 # the site's links.json, read once per start in the background (the setup, the pack and the new-version notice all
 # use that one read)
 links_prefetch
+# the pack locks: shared use lock for this whole run (the game inherits it), the update lock when no other copy has it;
+# an update cut off earlier is finished or undone here
+pack_locks_open
 # no game folder yet: "Set up UA Reforged" (the game + the Reforge pack in one step, or your own folder)
 setup_first
 [ -n "${UA_GAME_DIR:-}" ] || printf '%s\n' "$GAME" > "$CONF"
@@ -132,8 +150,19 @@ echo "game folder: $GAME"
 # anonymous usage stats: asked once (off unless the player says yes); the game reads the answer from here
 stats_ask
 export UA_SETTINGS_DIR="$SUPPORT"
-# the launcher: campaign, Play, Get the Reforge pack (UA_CAMPAIGN skips it)
+# a newer UA Reforged is out (links.json "latest"): one small notice before the launcher, then the start goes on (a slow
+# links.json is not stopped here: the pack update check uses it, and the notice then comes just before the game)
+update_check early
+# the launcher: campaign, Play, Get the Reforge pack (UA_CAMPAIGN skips it). Right after a finished setup the game
+# starts straight away (Urban Assault); every later start shows the launcher.
+# the game's first-start look choice: only for the start straight after this launcher's first setup (UA_FIRST_SETUP=1,
+# this run and its own RESTART NOW starts only)
+unset UA_FIRST_SETUP
+[ -n "$SETUP_DONE" ] && export UA_FIRST_SETUP=1
 campaign="${UA_CAMPAIGN:-}"
+if [ -z "$campaign" ] && [ -n "$SETUP_DONE" ]; then
+    campaign=base; printf '%s\n' "$campaign" > "$SUPPORT/campaign.txt"; echo "launcher: skipped (first start after the setup)"
+fi
 [ -n "$campaign" ] || play_menu
 
 # writable state: copied once from the player's folder
@@ -148,6 +177,8 @@ done
 for src in "$GAME"/*; do
     name="$(basename "$src")"
     case " $WRITABLE $OWNED " in *" $name "*) continue ;; esac
+    # a tuning file the player put aside in Options ("Use the switch instead" renames it ai-tuning.off.txt) stays aside
+    [ "$name" = ai-tuning.txt ] && [ -e "$RUN/ai-tuning.off.txt" -o -L "$RUN/ai-tuning.off.txt" ] && continue
     if [ -L "$RUN/$name" ] || [ ! -e "$RUN/$name" ]; then ln -sfn "$src" "$RUN/$name"; fi
 done
 # the engine's own shaders (the Reforged renderer needs its versions). The AppImage's folder changes every start,
@@ -159,9 +190,14 @@ mkdir -p "$RUN/fonts"
 for f in "$OWN/fonts"/* "$GAME/fonts"/*; do [ -f "$f" ] && ln -sfn "$f" "$RUN/fonts/$(basename "$f")"; done
 # the optional Reforge pack: offer the one-click download when none is installed
 pack_offer
-if [ -f "$PACK/LINKS.tsv" ] && { [ ! -f "$PACK/.links-done" ] || [ "$PACK/LINKS.tsv" -nt "$PACK/.links-done" ]; }; then
+# a small signed update for the installed pack (links.json "pack_patches"): one question, a few MB, swapped in safely
+pack_patch_check
+# a pack another copy is switching right now, or one that could not be put back: this start runs without it
+[ -n "$PP_UNSAFE" ] && PACK="$SUPPORT/reforge-pack.unavailable"
+if [ -f "$PACK/LINKS.tsv" ] && { [ ! -f "$PACK/.links-done" ] || [ "$PACK/LINKS.tsv" -nt "$PACK/.links-done" ]; } && pp_use_ex; then
     echo "reforge pack: rebuilding shared files (install-links.sh)"
     PATH="$SHIM:$PATH" /bin/sh "$PACK/install-links.sh" || alert "The Reforge pack is incomplete (see launcher.log). The game starts with what is there."
+    pp_use_sh
 fi
 if [ -d "$PACK/hd-models" ]; then
     ln -sfn "$PACK/hd-models" "$RUN/hd-models"
@@ -191,20 +227,26 @@ esac
 # no network side features in this build
 unset UA_RADIO UA_RADIO_LLM
 
-# a newer UA Reforged is out (links.json "latest"): one small notice, then the game starts either way
-update_check
+# the new-version notice, when links.json came in too late for it before the launcher
+update_check_late
 
+# from here on only the shared use lock (the game holds it while it runs)
+pack_locks_done
 cd "$RUN" || fail "UA Reforged could not open its game folder."
 echo "campaign=$campaign"
-if [ ${#ENVARGS[@]} -gt 0 ]; then "$ENGINE" "${ENVARGS[@]}" "$@"; else "$ENGINE" "$@"; fi
-rc=$?
-echo "engine exit $rc"
+# the game; RESTART NOW in it starts it again here (engine_run_loop in downloads.sh: exit code 85, at most 6 starts)
+if [ ${#ENVARGS[@]} -gt 0 ]; then engine_run_loop "${ENVARGS[@]}" "$@"; else engine_run_loop "$@"; fi
 if [ $rc -ne 0 ]; then
     echo "stopped: the engine exited with code $rc"
-    msg="The game stopped unexpectedly (code $rc). Its log file has the details."
+    msg="$(tsub "$T_CRASH" CODE "$rc") $T_HELP_LINE"
     echo "notice: $msg"
     if [ -n "${UA_NOTICE_AUTO:-}" ]; then [ "$UA_NOTICE_AUTO" = help ] && show_in_folder "$RUN/ENV/ypa_log.txt"
-    elif [ "$(ask "$msg" "OK" "Show the log folder" "OK")" = "Show the log folder" ]; then show_in_folder "$RUN/ENV/ypa_log.txt"; fi
+    else
+        case "$(ask "$msg" "OK" "Show the log folder" "$T_BTN_HELP" "OK")" in
+            "Show the log folder") show_in_folder "$RUN/ENV/ypa_log.txt" ;;
+            "$T_BTN_HELP") open_help "$(support_url)" ;;
+        esac
+    fi
     exit 1
 fi
 exit 0

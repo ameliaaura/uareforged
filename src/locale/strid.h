@@ -28,7 +28,7 @@ enum LOCALE_BLOCK
     LBL_LEVELNAMES  = 1800,
     LBL_MISSIONSTXT = 2100,
     LBL_ADVANCED    = 2400,
-    LBL_TODS        = 2490  // up to 2510
+    LBL_TODS        = 2490  // up to 2512 (23 tips)
 };    
 
 
@@ -766,13 +766,390 @@ enum ADV
     ADV_PAUSEPAD = 120,
     // Port additions: the CONTROLLER BUTTONS page (game controller button remapping).
     // 2521..2525 are "<>" in every shipped .lng we have (base game English, French,
-    // German, Russian, Japanese, LANGUAGE), so they come from the built-in defaults.
+    // German, Russian, Japanese, LANGUAGE), so they come from the built-in defaults. The page's action captions
+    // and result words: 451..468 (ADV_PADACT_FORWARD..).
     ADV_PADBUTTONS = 121,
     ADV_PADPRESS = 122,
     ADV_PADRESET = 123,
     ADV_PADHINT = 124,
     ADV_PADNOPAD = 125,
-    ADV_MAX
+    // Port additions: the look switch (1998 / Reforged), the compare screenshot and the
+    // Cinema page. 2526..2545 are "<>" or blank in every shipped .lng we have (base game
+    // English, French, German, Russian, Japanese, LANGUAGE; checked up to 2549), so they
+    // come from the built-in defaults unless a translation fills them in.
+    ADV_CINEMA = 126,
+    ADV_CIN_INTRO = 127,
+    ADV_CIN_BRIEFING = 128,
+    ADV_CIN_CONTACT = 129,
+    ADV_CIN_WIN = 130,
+    ADV_CIN_LOSE = 131,
+    ADV_CIN_LOCKED = 132,
+    ADV_CIN_HINT = 133,
+    ADV_LOOK_HINT1 = 134,
+    ADV_LOOK_HINT2 = 135,
+    ADV_LOOK_ROW = 136,
+    ADV_LOOK_1998 = 137,
+    ADV_LOOK_REFORGED = 138,
+    ADV_LOOK_COMPARE = 139,
+    ADV_LOOK_HINTROW = 140,
+    ADV_LOOK_SAVED = 141,
+    ADV_LOOK_UNAVAIL = 142,
+    ADV_LOOK_NOW = 143,
+    ADV_CIN_INTRO2 = 144,
+    ADV_CIN_NOVIDEO = 145,
+    // 2546..2551: "<>" or blank in every shipped .lng we have (checked up to 2560).
+    ADV_LOOK_FAILED = 146,
+    ADV_LOOK_CMPFAIL = 147,
+    ADV_LOOK_ON = 148,
+    ADV_LOOK_OFF = 149,
+    ADV_CIN_OFF = 150,
+    ADV_CIN_FAILED = 151,
+    ADV_LOOK_LOST = 152,      // 2552: "<>" or blank in every shipped .lng (checked up to 2560)
+    ADV_LOOK_BEAM = 153,
+    // Port additions: screen fit + more inverts (Options and the in-mission controller
+    // page). 2554..2566 are "<>" in every shipped .lng we have (base game English, French,
+    // German, Russian, Japanese, LANGUAGE), so they come from the built-in defaults.
+    ADV_INVERT_PADX = 154,
+    ADV_INVERT_MOUSEY = 155,
+    ADV_INVERT_MOUSEX = 156,
+    ADV_ASPECT = 157,
+    ADV_ASPECT_STRETCH = 158,
+    ADV_ASPECT_KEEP43 = 159,
+    ADV_ASPECT_FILL = 160,
+    ADV_UISIZE = 161,
+    ADV_UISIZE_AUTO = 162,
+    ADV_HIGHDPI = 163,
+    ADV_STATE_ON = 164,
+    ADV_STATE_OFF = 165,
+    ADV_STATE_FMT = 166,
+    // Port additions: the notice after a save that could not be written (menu and
+    // mission). 2567..2568 are "<>" in every shipped .lng (base game English,
+    // French, German, Russian, Japanese, LANGUAGE), so they come from the built-in defaults.
+    ADV_SAVEFAILED = 167,
+    ADV_SAVEFAILED2 = 168,
+    // Port additions: replaying a won mission (the question page of the in-mission menu
+    // and its REPLAY FROM START row). 2569..2573 are "<>" in every shipped .lng.
+    ADV_WONTITLE = 169,
+    ADV_WONREPLAY = 170,
+    ADV_WONSTAY = 171,
+    ADV_REPLAYSTART = 172,
+    ADV_RLYREPLAY = 173,
+    ADV_QUITAGAIN = 174,   // 2574: "<>" in every shipped .lng
+    ADV_SAVEFULL = 175,    // 2575, 2576: "<>" in every shipped .lng
+    ADV_SAVEBUSY = 176,
+    ADV_WONNOTE = 177,     // 2577: "<>" in every shipped .lng
+    // View shape (Options > Graphics); 2578..2580 are "<>"
+    // in every shipped .lng (English, French, German, Russian, Japanese, LANGUAGE).
+    ADV_VIEWSHAPE = 178,
+    ADV_VIEWSHAPE_ROUND = 179,
+    ADV_VIEWSHAPE_WIDE = 180,
+    // Graphics LOOK + QUALITY, the restart prompt, the look switch's KEEP THIS LOOK row and the
+    // first-start look choice; 2581..2600 are "<>" in every shipped .lng (English, French, German,
+    // Russian, Japanese, LANGUAGE, localexp), so they come from the built-in defaults.
+    ADV_GFX_LOOK = 181,
+    ADV_GFX_QUALITY = 182,
+    ADV_GFX_Q_LOW = 183,
+    ADV_GFX_Q_MEDIUM = 184,
+    ADV_GFX_Q_HIGH = 185,
+    ADV_GFX_Q_ULTRA = 186,
+    ADV_GFX_Q_AUTO = 187,
+    ADV_GFX_ADVANCED = 188,
+    ADV_RESTART_NOTE = 189,
+    ADV_RESTART_NOW = 190,
+    ADV_RESTART_LATER = 191,
+    ADV_RESTART_FINISH = 192,
+    ADV_LOOK_KEEP = 193,
+    ADV_LOOK_KEPT = 194,
+    ADV_CHOOSE_TITLE = 195,
+    ADV_CHOOSE_LINE = 196,
+    ADV_GFX_BASIC = 197,
+    // The first-start benchmark's caption and Options > Graphics > ADVANCED (labels and values);
+    // 2598..2633: "<>" or not present in every shipped .lng (the table holds ids up to ADV_MAX - 1).
+    ADV_BENCH_CAPTION = 198,
+    ADV_ADV_TITLE = 199,
+    ADV_ADV_RESET = 200,
+    ADV_ROW_UNITS = 201,
+    ADV_ROW_BUILDINGS = 202,
+    ADV_ROW_HDTEX = 203,
+    ADV_ROW_LIGHTING = 204,
+    ADV_ROW_FX = 205,
+    ADV_ROW_GROUND = 206,
+    ADV_ROW_VIEWDIST = 207,
+    ADV_ROW_SKY = 208,
+    ADV_ROW_WEATHER = 209,
+    ADV_ROW_SHADOWS = 210,
+    ADV_ROW_GLOW = 211,
+    ADV_ROW_MARKS = 212,
+    ADV_ROW_TRAILS = 213,
+    ADV_ROW_FOG = 214,
+    ADV_ROW_SHARPUI = 215,
+    ADV_ROW_MENUSTYLE = 216,
+    ADV_ROW_VIDEOS = 217,
+    ADV_VAL_OFF = 218,
+    ADV_VAL_ON = 219,
+    ADV_VAL_SOFT = 220,
+    ADV_VAL_FULL = 221,
+    ADV_VAL_MAX = 222,
+    ADV_VAL_SHORT = 223,
+    ADV_VAL_FAR = 224,
+    ADV_VAL_MAXIMUM = 225,
+    ADV_VAL_ICONS = 226,
+    ADV_VAL_4K = 227,
+    ADV_VAL_1998 = 228,
+    ADV_VAL_REFORGED = 229,
+    ADV_VAL_SKY3D = 230,
+    ADV_VAL_ASLOOK = 231,
+    ADV_VAL_ROUND = 232,
+    ADV_VAL_WIDE = 233,
+    // 234..: in-game wording (Help, title, pause menu, after-win tip, Options intro); .lng 2634..
+    ADV_HELP_ASK = 234,
+    ADV_PAUSED = 235,
+    ADV_MENU_TO_REFORGED = 236,
+    ADV_MENU_TO_1998 = 237,
+    ADV_MENU_COMPARE = 238,
+    ADV_MENU_TIPROW = 239,
+    ADV_WIN_TIP = 240,
+    ADV_OPT_TITLE = 241,
+    ADV_OPT_TXT2 = 242,
+    ADV_OPT_TXT3 = 243,
+    ADV_OPT_TXT4 = 244,
+    ADV_STATS_ON = 245,
+    ADV_STATS_OFF = 246,
+    ADV_REPORT_BUG = 247,
+    ADV_PAD_JOY = 248,
+    ADV_PAD_FF = 249,
+    ADV_ABOUT_OPENUA = 250,
+    ADV_OPEN_FAIL = 251,
+    ADV_GAME_MENU = 252,
+    ADV_RESFIT_NOW = 253,
+    ADV_RESFIT_ASK = 254,
+    ADV_RESFIT_USE = 255,
+    ADV_RESFIT_KEEP = 256,
+    ADV_OPT_SOUND = 257,
+    ADV_OPT_GAME = 258,
+    ADV_OPT_DISPLAY = 259,
+    ADV_VAL_SHARPER = 260,
+    ADV_OPT_DEVICE = 261,
+    ADV_OPT_SKY = 262,
+    ADV_OPT_STEREO = 263,
+    ADV_OPT_ADVANCED = 264,
+    ADV_VAL_MATCHLOOK = 265,
+    ADV_ROW_CUTSCENES = 266,
+    ADV_MENU_TIPROW2 = 267,
+    ADV_UISIZE2 = 268,
+    ADV_OPT_SHOWFPS = 269,   // the last id of this block: other work starts at 270
+    // 365..410: "New to Urban Assault?" (title card, beginner tip cards, their Options rows); .lng 2765..
+    ADV_NEW_TITLE1 = 365,
+    ADV_NEW_TITLE2 = 366,
+    ADV_NEW_START = 367,
+    ADV_NEW_NOTHANKS = 368,
+    ADV_TIPS_ROW = 369,
+    ADV_TIPS_RESET = 370,
+    ADV_TIPS_RESET_DONE = 371,
+    ADV_TIP_FIRST = 372,     // the cards: two lines each, NewcomerLogic::Card order (372..397)
+    ADV_TIP_LAST = 397,
+    ADV_TIP_SECTOR_GATE = 398,   // the sector card's second line in a level with a Transporter Gate
+
+    // 399..406: the keys question on the title (src/keys_ask.h)
+    ADV_KEYASK_TITLE = 399,
+    ADV_KEYASK_1998 = 400,
+    ADV_KEYASK_MODERN = 401,     // %s = the four driving keys
+    ADV_KEYASK_ITEM = 402,       // %s action, %s new key(s), %s old key(s)
+    ADV_KEYASK_LATER = 403,
+    ADV_KEYASK_SHORT = 404,      // the short form when the full list does not fit; %s = the four driving keys
+    ADV_KEYASK_BTN_1998 = 405,
+    ADV_KEYASK_BTN_MODERN = 406,
+    // 410..429: Send Feedback's name to credit and "Your reports" (src/report_box.h, src/report_list.h); "a|b|c" texts
+    // are short parts picked by position (keep the "|" and the order when translating)
+    ADV_FB_CREDIT = 410,          // the field's label
+    ADV_FB_CREDIT_NOTE = 411,     // the line beside it
+    ADV_FB_CREDIT_SHOWN = 412,    // "What is sent": label | value when empty
+    ADV_FB_LIST_BTN = 413,        // the box's button
+    ADV_FB_LIST_TITLE = 414,
+    ADV_FB_LIST_INFO = 415,
+    ADV_FB_LIST_COLS = 416,       // column heads
+    ADV_FB_LIST_EMPTY = 417,
+    ADV_FB_LIST_STATUS = 418,     // received | on the board (#n, status) | fixed in (version) | not on the board | short form
+    ADV_FB_LIST_STWORDS = 419,    // the board's ticket states: new | looking | planned | fixed | not planned
+    ADV_FB_LIST_BUTTONS = 420,    // REFRESH | OPEN ON THE BOARD | FORGET THIS LIST | BACK | PREVIOUS | NEXT | confirm (%s reports)
+    ADV_FB_LIST_CHECK = 421,      // asking | done | no answer | wait (%s minutes) | nothing to ask
+    ADV_FB_LIST_DETAIL = 422,     // sent (date, reference) | last checked (date) | not checked yet | page | opened | not opened (address)
+    ADV_FB_LIST_NOTES = 423,      // not saved | not deleted | deleted | damaged
+    ADV_FB_SENT_LISTED = 424,     // after "Sent": where to see what becomes of it
+    ADV_FB_CREDIT_ERR = 425,      // the board refused the name | the name could not be cleared
+
+    // 285..296: Import saves (Save/Load page)
+    ADV_IMPORT_SAVES = 285,
+    ADV_IMPORT_LEFTOUT = 286,
+    ADV_IMPORT_TXT1 = 287,
+    ADV_IMPORT_TXT2 = 288,
+    ADV_IMPORT_CHOOSE = 289,
+    ADV_IMPORT_DO = 290,
+    ADV_IMPORT_FOUND = 291,
+    ADV_SAVE_DAMAGED = 292,     // a saved mission file could not be loaded (in a mission or the menu)
+    ADV_IMPORT_DONE = 293,
+    ADV_IMPORT_WON = 294,
+    ADV_IMPORT_DAMAGED = 295,
+    ADV_IMPORT_CAMPAIGN = 296,
+    // 297..308: TV mode (Options, the hint line); .lng 2697..
+    ADV_TV_MODE = 297,
+    ADV_TV_HINT = 298,
+    // the STICK AND THROTTLE page (src/stick_page.h): ids 343-364
+    ADV_STICK_TITLE = 343,
+    ADV_STICK_HINT = 344,
+    ADV_STICK_MOVE = 345,
+    ADV_STICK_PRESS = 346,
+    ADV_STICK_NONE = 347,
+    ADV_STICK_CONNECTED = 348,
+    ADV_STICK_INVERT = 349,
+    ADV_STICK_DEADZONE = 350,
+    ADV_STICK_RESPONSE = 351,
+    ADV_STICK_LINEAR = 352,
+    ADV_STICK_GENTLE = 353,
+    ADV_STICK_SOFT = 354,
+    ADV_STICK_LEVER = 355,
+    ADV_STICK_CLEAR = 356,
+    ADV_STICK_TAKEN = 357,
+    ADV_STICK_AX_STEER = 358,
+    ADV_STICK_AX_PITCH = 359,
+    ADV_STICK_AX_THROTTLE = 360,
+    ADV_STICK_AX_RUDDER = 361,
+    ADV_STICK_AX_GUNY = 362,
+    ADV_STICK_AX_GUNX = 363,
+    ADV_STICK_WORDS = 364,   // "|"-separated words, keep the order (see default.cpp)
+    // 273..284: keyboard layouts and Shift-click routes (Input Settings); .lng 2673..2684
+    ADV_KEYS_1998 = 273,
+    ADV_KEYS_WASD = 274,
+    ADV_KEYS_ASK_WASD = 275,
+    ADV_KEYS_ASK_1998 = 276,
+    ADV_KEYS_OTHERS = 277,
+    ADV_ROUTE_APPEND = 278,
+    ADV_KEYS_CUSTOM = 279,
+    ADV_KEYS_WHICH = 280,
+    ADV_KEYS_YOURS = 281,
+    ADV_KEYS_KEEP = 282,
+    ADV_KEYS_TAKE = 283,
+    ADV_ROUTE_FULL = 284,
+    // 311..330: the in-game report box (Send Feedback, src/report_box.h). "a|b|c" texts are short parts of one
+    // line, picked by position (keep the "|" and the order when translating).
+    ADV_FB_TITLE = 311,
+    ADV_FB_TYPES = 312,
+    ADV_FB_PROMPT = 313,
+    ADV_FB_SHOT = 314,
+    ADV_FB_SENT_HEAD = 315,
+    ADV_FB_LABELS = 316,
+    ADV_FB_VALUES = 317,
+    ADV_FB_PRIVACY = 318,
+    ADV_FB_BUTTONS = 319,
+    ADV_FB_SENDING = 320,
+    ADV_FB_SENT = 321,
+    ADV_FB_FAIL_NET = 322,
+    ADV_FB_FAIL_TIME = 323,
+    ADV_FB_FAIL_SIZE = 324,
+    ADV_FB_FAIL_RATE = 325,
+    ADV_FB_FAIL_REFUSED = 326,
+    ADV_FB_FAIL_DOWN = 327,
+    ADV_FB_NOTES = 328,
+    ADV_FB_HELP = 329,
+    ADV_FB_INPUT = 330,   // the last id of this block
+    // 331..342: enemy commanders switch + tuning file (Options; src/aituning.h)
+    ADV_CMDR = 331,
+    ADV_TUNING_LINE = 332,
+    ADV_CMDR_SMARTER = 333,
+    ADV_CMDR_CUSTOM = 334,
+    ADV_CMDR_HELP = 335,
+    ADV_CMDR_FILE_L1 = 336,
+    ADV_CMDR_FILE_L2 = 337,
+    ADV_TUNING_EDIT = 338,
+    ADV_TUNING_OPENED = 339,
+    ADV_TUNING_FOLDER = 340,
+    ADV_TUNING_OPENIT = 341,
+    ADV_TUNING_FAILED = 342,
+    // 451..468: the CONTROLLER BUTTONS page (src/pad_page.cpp), also the button rows of the STICK AND THROTTLE
+    // page: the captions of the actions the 1998 key list has no line for (src/pad_remap.cpp ActionTextId; the
+    // others show the 1998 key list's own caption), then the page's short result words. .lng 2851..2868 are
+    // not in any shipped .lng file.
+    ADV_PADACT_FORWARD = 451,
+    ADV_PADACT_REVERSE = 452,
+    ADV_PADACT_AIMUP = 453,
+    ADV_PADACT_AIMDOWN = 454,
+    ADV_PADACT_AIMLEFT = 455,
+    ADV_PADACT_AIMRIGHT = 456,
+    ADV_PADACT_MENU = 457,
+    ADV_PADACT_PAUSE = 458,
+    ADV_PADACT_PAUSE2 = 459,
+    ADV_PADACT_JOYB4 = 460,
+    ADV_PADACT_JOYB5 = 461,
+    ADV_PADACT_JOYB6 = 462,
+    ADV_PADACT_JOYB7 = 463,
+    ADV_PAD_SWAPPED = 464,      // "Swapped: <action>: <button>"
+    ADV_PAD_UNCHANGED = 465,    // "<action>: <button> (unchanged)"
+    ADV_PAD_CANCELLED = 466,
+    ADV_PAD_TIMEOUT = 467,
+    ADV_PAD_DONE = 468,         // "Reset to defaults: done"
+    // 469..480: the controller's button names that are words (PadRemap::ButtonLabelTextId); the printed names
+    // (A, Cross, LB, R2 ...) stay as they are. .lng 2869..2880 are not in any shipped .lng file.
+    ADV_PADBTN_DUP = 469,
+    ADV_PADBTN_DDOWN = 470,
+    ADV_PADBTN_DLEFT = 471,
+    ADV_PADBTN_DRIGHT = 472,
+    ADV_PADBTN_TOUCHCLICK = 473,
+    ADV_PADBTN_TOUCH = 474,
+    ADV_PADBTN_LSCLICK = 475,
+    ADV_PADBTN_RSCLICK = 476,
+    ADV_PADBTN_L3 = 477,
+    ADV_PADBTN_R3 = 478,
+    ADV_PADBTN_XBOX = 479,
+    ADV_PADBTN_PS = 480,
+    // 481..493: the controller presets and stick choices (src/pad_remap.h Preset / Nose / Side), the hints under
+    // the in-mission controller settings, the page's controller name. .lng 2881..2893 are not in any shipped .lng file.
+    ADV_PADSET_1998 = 481,      // the controller preset row (CONTROLLER BUTTONS page, in-mission controller settings)
+    ADV_PADSET_MODERN = 482,
+    ADV_PADSET_CUSTOM = 483,
+    ADV_PADNOSE_LEFT = 484,      // aircraft nose row (PadRemap::Nose order)
+    ADV_PADNOSE_RIGHT = 485,
+    ADV_PADNOSE_BOTH = 486,
+    ADV_PADSIDE_TURNAIM = 487,      // tank right stick row (PadRemap::Side order)
+    ADV_PADSIDE_AIM = 488,
+    ADV_PADSIDE_UPDOWN = 489,
+    ADV_PAD_TANKHINT = 490,      // hint under the in-mission controller settings: the Tank stick layout row
+    ADV_PAD_NOSEHINT = 491,      // hint while the aircraft nose is on the right stick
+    ADV_PAD_KEPT = 492,      // after leaving CUSTOM for a preset
+    ADV_PAD_NAME = 493,      // %s = the connected controller's name
+    // 494: after the resolution list's entry of the screen's real pixel size (display_modes.h).
+    // .lng 2894 is not in any shipped .lng file.
+    ADV_RES_NATIVE = 494,
+    // 495-496: the SCREEN SYNC row (Options > Display and compatibility) and its hover hint. 497 is free.
+    ADV_SCREEN_SYNC = 495,
+    ADV_SCREEN_SYNC_HINT = 496,
+    // 498: the Interface size row's hover hint (Options): what the setting sizes and when it shows.
+    ADV_UISIZE_HINT = 498,
+    // 500-503: the FRAME RATE LIMIT row (Options > Display and compatibility), its hover hint and its two named
+    // values (the others are numbers). .lng 2900.. are not in any shipped .lng file.
+    ADV_FPSLIMIT = 500,
+    ADV_FPSLIMIT_HINT = 501,
+    ADV_FPSLIMIT_SCREEN = 502,
+    ADV_FPSLIMIT_UNLIMITED = 503,
+    // 504-508: the IN BACKGROUND row (Options > Display and compatibility), its values in src/background_mode.h
+    // order (keep running, mute, pause and mute) and its hover hint.
+    ADV_BACKGROUND = 504,
+    ADV_BACKGROUND_KEEP = 505,
+    ADV_BACKGROUND_MUTE = 506,
+    ADV_BACKGROUND_PAUSE = 507,
+    ADV_BACKGROUND_HINT = 508,
+    // 509-510: the MONITOR row (Options > Display and compatibility, two displays or more) and its hover hint; its
+    // values are the displays' numbers and the names the system gives them.
+    ADV_MONITOR = 509,
+    ADV_MONITOR_HINT = 510,
+    // 511: the in-mission menu's Settings row, which opens the page of settings that apply at once
+    // (src/live_settings.h). 512-529 are reserved for that page.
+    ADV_MENU_SETTINGS = 511,
+    // 530-539: Render scale (Options > Graphics > ADVANCED; src/render_scale.h): the row, its hover hint, the value
+    // ("%s %%" = "75 %"). 533..539 are free.
+    ADV_ROW_RSCALE = 530,
+    ADV_RSCALE_HINT = 531,
+    ADV_VAL_PERCENT = 532,
+    ADV_MAX = 560            // the table covers ids up to 559 (every block of this release)
 };
 
 }

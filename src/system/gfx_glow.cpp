@@ -98,6 +98,8 @@ struct
     float wide = 0.0;               // lift of the extra (deeper) levels added on top of level 1 (UA_GFX_GLOW_WIDE)
     bool view = false;
     bool depthOk = true;
+    uint32_t depthSrc = 0;         // the framebuffer the depth was last taken from, and its size: a new source
+    int depthW = 0, depthH = 0;    // (render scale's world target, the native target, a resize) is tried again
     bool resync = false;
     TShaderProg replay;            // std shader variant used for the mask replay
     int32_t replayW = -1, replayFog = -1;
@@ -330,6 +332,8 @@ void GlowPass::CollectSlow(TRenderNode *node)
 {
     if (_broken || !node)
         return;
+    if (node->Flags & RFLAGS_NO_GLOW) // a lumtracy draw that is not a light (HD rotor blur)
+        return;
     if (node->Tex && !gGlowSkip.empty() && gGlowSkip.count(node->Tex))
         return;
     // Horizon emitters: lumtracy base meshes beyond the sky distance (FALLOFF) that the level data does not
@@ -443,7 +447,7 @@ bool GlowPass::Ensure(int w, int h)
         ok = Glext::GLCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
         bytes += (size_t)G.lw[i] * G.lh[i] * (half ? 8 : 4);
     }
-    Glext::GLBindFramebuffer(GL_FRAMEBUFFER, 0);
+    Glext::GLBindFramebuffer(GL_FRAMEBUFFER, GFXEngine::Instance.DefaultFBO());
     glBindTexture(GL_TEXTURE_2D, 0);
     printf("UA_GFX_GLOW: level %d targets %dx%d, %d pyramid levels (%s), %.1f MB %s\n", _level, w, h, G.n,
            half ? "RGBA16F" : "RGBA8", bytes / 1048576.0, ok ? "ok" : "INCOMPLETE");
@@ -522,17 +526,22 @@ void GlowPass::Apply()
         return;
 
     GFXEngine &E = GFXEngine::Instance;
-    Common::Point scr = System::GetResolution();
+    Common::Point scr = E.FrameTargetSize(); // the frame, or the render scale's world target
     if (_broken || !Ensure(scr.x, scr.y))
     {
         if (!_broken)
             printf("UA_GFX_GLOW: setup failed, glow disabled\n");
         _broken = true;
         _nodes.clear();
-        Glext::GLBindFramebuffer(GL_FRAMEBUFFER, 0);
+        Glext::GLBindFramebuffer(GL_FRAMEBUFFER, GFXEngine::Instance.DefaultFBO());
         return;
     }
     const int w = G.w, h = G.h;
+    // The frame's 3D viewport (the whole drawable, or the Aspect setting's box, same as
+    // BeginFrame): the replayed draws use it, the composite is clipped to it, and it is
+    // handed back afterwards.
+    int vp[4];
+    const bool boxed = E.FrameViewport(vp); // in the render scale's world target: scaled to it
     if (G.resync)
     {
         // Ensure() bound programs/textures behind the cache's back (first use / resize only).
@@ -540,9 +549,21 @@ void GlowPass::Apply()
         E.SetRenderStates(2);
     }
 
-    // 1. Mask target gets the frame's depth, colour cleared.
+    // 1. Mask target gets the frame's depth, colour cleared. A refused depth blit holds for its source only.
+    {
+        const uint32_t src = GFXEngine::Instance.DefaultFBO();
+        if (src != G.depthSrc || w != G.depthW || h != G.depthH)
+        {
+            if (!G.depthOk)
+                printf("UA_GFX_GLOW: depth source changed (%dx%d): depth blit tried again\n", w, h);
+            G.depthOk = true;
+            G.depthSrc = src;
+            G.depthW = w;
+            G.depthH = h;
+        }
+    }
     while (glGetError() != GL_NO_ERROR) {}
-    Glext::GLBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    Glext::GLBindFramebuffer(GL_READ_FRAMEBUFFER, GFXEngine::Instance.DefaultFBO());
     Glext::GLBindFramebuffer(GL_DRAW_FRAMEBUFFER, G.maskFbo);
     if (G.depthOk)
     {
@@ -554,7 +575,7 @@ void GlowPass::Apply()
         }
     }
     Glext::GLBindFramebuffer(GL_FRAMEBUFFER, G.maskFbo);
-    glViewport(0, 0, w, h);
+    glViewport(vp[0], vp[1], vp[2], vp[3]);
     glClearColor(0, 0, 0, 0);
     if (G.depthOk)
         glClear(GL_COLOR_BUFFER_BIT);
@@ -619,7 +640,7 @@ void GlowPass::Apply()
 
     // 4. Composite onto the frame (before HUD / UI).
     static const float kGain[4] = {0.0, 3.5, 3.5, 3.5}; // level 1 tuned on the fx stage (sweeps 1-3); same punch at 2/3
-    Glext::GLBindFramebuffer(GL_FRAMEBUFFER, 0);
+    Glext::GLBindFramebuffer(GL_FRAMEBUFFER, GFXEngine::Instance.DefaultFBO());
     glViewport(0, 0, w, h);
     if (G.view)
     {
@@ -631,9 +652,17 @@ void GlowPass::Apply()
     Glext::GLUniform1f(G.compGain, kGain[_level] * G.gain);
     Glext::GLUniform1f(G.compCap, G.cap);
     glBindTexture(GL_TEXTURE_2D, G.tex[G.compose]);
+    if ( boxed ) // bloom never bleeds into the Keep 4:3 bars
+    {
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(vp[0], vp[1], vp[2], vp[3]);
+    }
     Quad();
+    if ( boxed )
+        glDisable(GL_SCISSOR_TEST);
 
     // 5. Hand the GL state back to the engine's cache.
+    glViewport(vp[0], vp[1], vp[2], vp[3]);
     Glext::GLBindVertexArray(E._globalVao);
     E.SetRenderStates(2);
 }

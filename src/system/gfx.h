@@ -2,6 +2,7 @@
 #define ENGINE_GFX_H_INCLUDED
 
 #include <array>
+#include <vector>
 #include <functional>
 #include <deque>
 #include <string>
@@ -10,6 +11,8 @@
 #include <tuple>
 #include <math.h>
 #include <inttypes.h>
+#include "ui_region.h"
+#include "text_cover.h"
 
 #include "system.h"
 #include "../ini.h"
@@ -186,6 +189,7 @@ enum RFLAGS
     RFLAGS_VR_NOCLIP = (1 << 15), // VR: not cut by the diorama slab clip (a unit in the hand)
     RFLAGS_FX_ALPHA  =      (1 << 11), // reforge fx (UA_FX pack): alpha-blended sprite, only set by reforge_fx
     RFLAGS_SHADOW_HOST =    (1 << 12), // reforge shadows: host station / its guns = lighter caster; only set when shadows are on
+    RFLAGS_NO_GLOW   =      (1 << 13), // reforge GLOW: never a bloom source (HD rotor blur cards, obj3d / rotor_disc.h)
 };    
 
 struct __attribute__((packed)) TGLColor
@@ -536,6 +540,7 @@ struct GfxMode
     int h = 0;
     int bpp = 0;
     bool windowed = false;
+    bool native = false;        // the screen's real pixel size (the list marks it, display_modes.h)
     SDL_DisplayMode mode = {0};
     std::string name;
     
@@ -626,13 +631,43 @@ public:
     void Init();
     void Deinit();
     
-    void RecreateScreenSurface();
+    bool RecreateScreenSurface(); // false: the requested layout could not be allocated (a fallback is in use)
     void DrawScreenSurface();
+    // the menus' side fill (src/backdrop.h): the shell's full-screen background picture of this frame, drawn
+    // blurred / mirrored behind a boxed menu frame instead of black bars
+    void NoteBackdrop(ResBitmap *bm);
+    void DrawBackdrop();
+    int BackdropMode();
+    ResBitmap *_bdSrc = NULL;          // the first full-screen picture of the latest shell frame
+    bool _bdFrameSet = false;          // this frame already has one
+    uint32_t _bdSeenMs = 0;            // when it was last drawn (a frame that reuses its tiles does not redraw it)
+    uint32_t _bdTex = 0;               // the built fill texture
+    const void *_bdKeyBm = NULL, *_bdKeyArt = NULL;
+    int _bdKeyMode = -1, _bdTexW = 0, _bdTexH = 0;
+    int _bdKeyW = 0, _bdKeyH = 0, _bdKeyBox = 0;   // the screen size and box the fill was shaded for
+    bool _bdLogged = false;
 
     // Hi-res UI text layer (see gfx.cpp for the full rationale).
     void RecreateTextSurface();
     void DrawTextLayer();
     bool TextLayerActive() const { return TextSurface != NULL; }
+
+    // Retained 2D panel (desktop; the mission-start look hint). A small 1998-style box drawn every
+    // frame cost ~4 ms at 1440p: its TTF lines were rasterised again each frame at the display's
+    // resolution, and its tiles filled into the hi-density layer, cleared and uploaded again. Here the
+    // draw sequence is rasterised ONCE into the panel's own surfaces (the bitmap layer's density and
+    // the text layer's), kept as two textures, and drawn as blended quads after the text layer while
+    // shown; it is drawn again only when its content or the screen changes.
+    //   seq: laid out for a lw x lh logical area whose top-left is (0, 0) (centre offsets relative to
+    //        lw / 2, lh / 2), drawn at logical lx, ly this frame.
+    //   false = not here (VR, the legacy GL path, a tiny window, no memory): draw it the old way.
+    // UA_UI_PANEL=0 turns it off (A/B measurements).
+    bool PanelShow(const CmdStream &seq, int lw, int lh, int lx, int ly);
+    void PanelDrop();
+    // At quit, while the GL context is still current (before System::Deinit / SDL_Quit): the panel's textures and
+    // vertex buffer deleted and their handles cleared, so the static engine's destructor has nothing GL left to do.
+    void PanelRelease();
+    void DrawPanel();
 
     // Hi-density UI bitmap layer: ScreenSurface is UiScale() times the logical
     // 2D mode, every 2D primitive multiplies its DESTINATION by that factor at
@@ -645,6 +680,28 @@ public:
     // Aspect-correct 2D (off by default) - see gfx.cpp.
     bool UiLetterbox();
     void UiQuadExtent(float *ex, float *ey);
+    void UiQuadRect(float *l, float *r, float *t, float *b);   // NDC rect of the 2D quads
+
+    // Screen-fit settings (src/display_layout.h): Aspect (Stretch / Keep 4:3 /
+    // Fill) and Interface size (Auto / 1x / 1.5x / 2x / 3x). Defaults = the old
+    // behaviour. Set from the profile and the Options page; a mission picks up
+    // a change at its next SetResolution (LayoutStale tells the callers).
+    void SetDisplayLayout(int aspect, int uiSize);
+    int  AspectMode();
+    int  UiSizeSetting();
+    bool LayoutStale(bool mission);
+    int  PlayerAspect() const { return _aspectPlayer; }   // the saved choice (no env override)
+    int  PlayerUiSize() const { return _uiSizePlayer; }
+    // TV mode (src/display_layout.h): the frame inside a safe area, a larger AUTO interface.
+    // Off by default; never in VR or on Android (TvMode() is the effective value).
+    void SetTvMode(bool on);
+    bool TvMode();
+    bool PlayerTvMode() const { return _tvPlayer; }
+    // The frame does not simply cover the drawable (an Aspect box or TV mode's safe area).
+    bool FrameBoxed();
+    // The part of the drawable the frame is drawn into (whole drawable unless an
+    // aspect mode or TV mode boxes it).
+    void FrameBox(int *x, int *y, int *w, int *h);
 
     uint32_t LoadShader(int32_t type, const std::string &fl);
     uint32_t CompileShader(int32_t type, const std::string &string);
@@ -652,6 +709,25 @@ public:
     void SetFBOBlending(int mode);
     void DrawFBO();
     void UpdateFBOSizes();
+    // The native entry on a drawable larger than it (a scaled Mac desktop's backing): the frame is
+    // drawn into an offscreen target at the native size and shown scaled before the swap
+    // (DisplayModes::RenderSize). Re-checked on every resolution change and window resize.
+    void UpdateRenderTarget(const GfxMode &mode);
+    bool RenderTargetOn() const { return _rtFbo != 0; }
+    // Render scale (src/render_scale.h): RenderGame's world pass into a smaller target, scaled up into the frame
+    // at WorldPassEnd, before the HUD and the 2D layer. WorldPassBegin returns false (nothing done) at 100 %.
+    bool WorldPassBegin();
+    void WorldPassEnd();
+    bool WorldPassScaled() const { return _wsActive; }
+    // the render scale can be drawn on this context (framebuffer objects present, desktop flat): false = always 100 %
+    bool RenderScaleAvailable();
+    // the size of the framebuffer drawn into now (the world target during a scaled world pass, else the frame)
+    Common::Point FrameTargetSize();
+    // the 3D viewport in that framebuffer (GL: x, y from the bottom-left): the whole frame or the Aspect box;
+    // true = the box (Keep 4:3, Fill, TV mode)
+    bool FrameViewport(int vp[4]);
+    void BindFrameForRead();       // the current frame readable with glReadPixels (resolved)
+    void UnbindFrameForRead();
     
     
     SDL_Surface *Screen();
@@ -666,12 +742,28 @@ public:
     
     int  GetGfxModeIndex(const Common::Point &res);
 
-    void SetResolution(const Common::Point &res, bool windowed);
+    // mission = true for a level's resolution (Interface size and Aspect shape
+    // its logical size), false for the menus.
+    // false: the requested size could not be used (SDL refused the window change, the UI surface could not be
+    // allocated, or it is not offered); nothing is recorded (GfxSelectedMode, env/vid.def) and the caller falls
+    // back to a size that worked.
+    bool SetResolution(const Common::Point &res, bool windowed, bool mission = false);
     void SetTracyRmp(ResBitmap *rmp);
     void SetShadeRmp(ResBitmap *rmp);
 
     void SetCursor(int curID, int force);
     GfxMode GetGfxMode();
+    void RebuildModeList();            // for the window's current display
+    bool ModeListStale();              // the window's display / pixel scale changed since the build
+    void SetLayoutPhase(bool mission); // shell (false) / mission (true), on every transition
+    uint32_t ModeListGeneration() const { return _modeListGen; }
+    // Choosing the native entry needs the screen's real pixels from the next start
+    // (DisplayModes::NativeNeedsPixels for the list's last build).
+    bool NativeNeedsPixels() const { return _modeListNativeNeedsPixels; }
+    // A profile's saved size (gfxmode / gfxmode2): always remembered, so every list rebuild (Options,
+    // the window on another display) offers it again; added now when this display does not list it.
+    void KeepMode(int w, int h);
+    void ClearKeptModes() { _keptModes.clear(); }   // another profile loads
     const std::vector<GfxMode> &GetAvailableModes();
 
     void SetTileset(TileMap *tileset, int id);
@@ -716,6 +808,8 @@ protected:
 private:
     GFXEngine();
     ~GFXEngine();
+
+    int _syncInEffect = 1;     // the screen-sync value really in effect (SetScreenSync)
     
     void AddGfxMode(const GfxMode &md);
     uint32_t CursPix(uint8_t *data, int ofs, int bpp);
@@ -823,17 +917,23 @@ public:
     
     static SDL_Surface *ConvertSDLSurface(SDL_Surface *src, const SDL_PixelFormat * fmt);
         
-    void fpsLimitter(int value);
+    void fpsLimitter(int value, bool exact = false);   // exact: 60 is a real 60 (else gfx.maxfps 60 = the screen)
     void BenchUncap(bool on);
+    void ApplyFramePacing();   // swap interval (screen sync) + the frame cap that follows it
+    int SetScreenSync(int value); // checked swap-interval change; returns the value in effect (src/screen_sync.h)
+    void ApplyFrameCap();      // the frame cap for the interval in effect
+    int SyncInEffect() const { return _syncInEffect; }
     
     float GetColorEffectPower(int id);
     
     Common::Point ConvertPosTo2DStuff(const Common::Point &pos);
+    bool PointerInBar(const Common::Point &drawable);   // in a black bar of a boxed frame (Aspect AUTO / KEEP 4:3 / FILL)
     
     void RenderingMeshOld(TRenderNode *mesh);
     void RenderingMesh(TRenderNode *mesh);
     void RenderNode(TRenderNode *node);
     void Rasterize(uint32_t RasterEtapes = RASTER_ALL);
+    void DrainQueue(std::vector<TRenderNode *> &queue, bool glow);
     // VR: draw the queued render lists `passes` times (once per eye) without
     // re-queueing; before(i)/after(i) bind targets and set the per-pass
     // projection. Lists are sorted once and cleared at the end.
@@ -870,7 +970,9 @@ public:
     // frame wrote and moves to the next one (see CommitUBOParameters).
     void VRFrameBoundary();
     bool VRMode() const { return _vrMode; }
-    uint32_t DefaultFBO() const { return _vrDefaultFbo ? _vrDefaultFbo() : 0; }
+    // the frame's framebuffer: VR's target, the offscreen render target (UpdateRenderTarget), else the window's
+    // (during a scaled world pass: the render scale's world target)
+    uint32_t DefaultFBO() const { return _vrDefaultFbo ? _vrDefaultFbo() : (_wsActive ? _wsFbo : _rtFbo); }
     
     void QueueRenderMesh(TRenderNode *mesh);
     TRenderNode &AllocRenderNode() { return _renderNodesCache.GetNext(); };
@@ -920,6 +1022,8 @@ public:
     const mat4x4f &GetProjectionMatrix() const { return _frustum; }; 
     float GetProjectionNear() const { return _frustumNear; }; 
     float GetProjectionFar() const { return _frustumFar; }; 
+    // width in logical pixels of a button / menu caption as it is drawn (the TTF menu font); -1 = no TTF font
+    int TextWidth(const std::string &text);
     
 protected:
     void initPolyEngine();
@@ -955,10 +1059,32 @@ public:
     
 private:
     std::vector<GfxMode> graphicsModes;
+    int _modeListDisplay = 0;
+    float _modeListRatio = 1.0f;
+    bool _modeListStale = false;
+    bool _modeListNativeNeedsPixels = false;
+    std::vector<Common::Point> _keptModes;
+    uint32_t _modeListGen = 0;
     std::array<SDL_Cursor *, 11> cursors;
     std::array<CursorImage, 11> cursorImages;
     int CurrentCursorID = -1;
     GfxMode GfxSelectedMode;
+    uint32_t _rtFbo = 0, _rtColor = 0, _rtDepth = 0, _rtResolveFbo = 0, _rtResolveTex = 0;
+    int _rtSamples = 0;
+    Common::Point _rtSize;
+    void FreeRenderTarget();
+    void PresentRenderTarget();
+    static void PresentRenderTargetCb();
+    void DrawTextureQuad(uint32_t tex);
+    uint32_t _wsFbo = 0, _wsColor = 0, _wsDepth = 0, _wsResolveFbo = 0, _wsResolveTex = 0, _wsPrevFbo = 0;
+    int _wsSamples = 0, _wsWantSamples = 0;
+    int _wsPrevVp[4] = {0, 0, 0, 0};
+    bool _wsActive = false, _wsBroken = false;
+    Common::Point _wsSize;
+    void FreeWorldTarget();
+    void DropWorldTarget();
+    uint32_t _wsFormat = 0;
+    static int RenderScaleLevel();
     
     SDL_Surface *ScreenSurface = NULL;
     GLuint screenTex = 0;
@@ -978,6 +1104,12 @@ private:
     std::vector<uint8_t> _scrTileGpu;      // non-zero in the GPU texture
     bool _scrGpuAny = true;
     int _scrVerify = 0;                    // UA_UI_TILED=2: also scan, report + repair unmarked tiles
+    // Classic 1x layer (Sharpening Off): each frame the non-zero tiles are found by a scan
+    // (no writer has to mark anything), and only those plus the tiles that just went empty
+    // are uploaded, as row runs; nothing on screen or on the GPU = no quad. UA_UI_1XSCAN=0 =
+    // the old whole-layer upload.
+    bool _scr1x = false;
+    std::vector<uint8_t> _scr1xNow;
     void ScanScreenTiles(std::vector<uint8_t> &out);
     // UI graphics: bounding boxes (in tiles) of the 4-connected groups of set tiles
     // in mask, merged while they overlap - one upload / one scissored draw per HUD
@@ -992,6 +1124,234 @@ public:
     // rect (surface pixels; clipped here). No-op on the classic path.
     void MarkScreen(int x, int y, int w, int h);
     void MarkScreen(const SDL_Rect &r) { MarkScreen(r.x, r.y, r.w, r.h); }
+
+    // Retained UI region (the host station map) on the tiled path. A big map window
+    // re-rasterised its whole area into the hi-density layer every frame and every
+    // tile of it was cleared and uploaded again (1/4 of a 1080p screen at 3x = ~19 MB
+    // per frame). Now the map is drawn when anything the player can see about it
+    // changes (key: window, zoom, scroll, buttons, mouse markers, selection) and
+    // otherwise at most UA_MAP_HZ times a second (default 30, 0 = every frame);
+    // between draws its tiles stay on the CPU surface and on the GPU untouched, and
+    // only tiles something else drew into are copied back from the last drawing.
+    // RegionSlot(): at the map's draw slot, logical rect, key = everything visible,
+    // keyA = the window/sector layer alone. Returns 0 = the last drawing is in place
+    // (draw nothing), 1 = draw it all (RegionLayerDone() after the window/sector layer,
+    // RegionDrawn() after the unit layer), 2 = the window/sector layer is back in place:
+    // draw the unit layer only, then RegionDrawn().
+    int RegionSlot(int lx, int ly, int lw, int lh, uint64_t key, uint64_t keyA);
+    // The region can be used at all (tiled sharp layer, rate > 0): callers skip their key
+    // hashing when it can't.
+    // With the separate hi-res text layer (every Interface size above 1x, TV mode) the map's own
+    // text is kept as well and put back on reuse, as the in-mission windows do (WinSlot); that
+    // part follows the window switch (UA_WIN_CACHE=0: drawn every frame there, as before).
+    bool RegionEligible() const { return _scrTiled && _rg.On() && (!TextSurface || _winCacheOn); }
+    bool ShaderRenderer() const { return _vbo; }   // false = the legacy GL path (gfx.vbo=0): no shader fade
+    // View shape (GfxSettings): fade by true distance (round, the 1998 look) or by view depth.
+    void SetFadeRound(bool round);
+    float _fogFlag = 1.0f;     // the Fog.x / AlphaFog.x "on" value: 1 depth, 2 true distance (desktop)
+    void RegionLayerDone();
+    void RegionDrawn();
+private:
+    UiRegion::Tracker _rg;
+    std::vector<uint32_t> _rgSnap;         // the region's pixels right after its last drawing
+    std::vector<uint32_t> _rgA;            // ... right after its window/sector layer
+    void RegionFrameEnd();
+    int _rgIdleFrames = 0;                 // frames without the region (buffers freed after a while)
+    static const size_t kRegionBudget;     // snapshot + layer copy bytes, above it: drawn every frame
+    double _rgDrawT0 = 0, _rgDrawMs = 0;   // UA_MAP_STATS: time spent drawing the map
+    long _rgWhy[8] = {0};                  // UA_MAP_STATS: slots by reason to draw (ui_region.h Tracker::LastWhy)
+    UiRegion::Rect _rgUnderBox;            // UA_MAP_STATS: the last box drawn under the map (surface px)
+    void RegionClearTiles();               // zero the tiles the tracker lists (held drawing dropped)
+    // the map's text in the hi-res text layer (as a window's, _rgWinText*): its rect (text px), the
+    // exact text rects of its last drawing and of its window/sector layer alone, and the pixels of
+    // those rects right after the drawing / after that layer (only the rects' pixels are valid)
+    UiRegion::Rect _rgTextR;
+    std::vector<SDL_Rect> _rgTextRects, _rgTextRectsA;
+    std::vector<uint32_t> _rgTextSnap, _rgTextA;
+    int _rgTextDrawing = 0;                // 1 = the map's window/sector layer is being drawn, 2 = its unit layer
+    bool RgTextPutBack(const std::vector<SDL_Rect> &rects, const std::vector<uint32_t> &px);
+    bool RgTextKeep(const std::vector<SDL_Rect> &rects, std::vector<uint32_t> &px);
+    // UA_WIN_VERIFY=1 (test builds): a hash of everything the map's drawing draws (its draw streams, lines,
+    // colours, clips), so a fresh drawing can be told to show exactly the same picture (MapVerifyEnd)
+    bool _vHashOn = false;
+    uint64_t _vHash = 0, _rgHashA = 0, _rgHashFull = 0;
+#ifdef UA_TEST_HOOKS
+    void VHash(const void *p, size_t n) { if ( _vHashOn ) _vHash = UiRegion::HashBytes(_vHash, p, n); }
+#else
+    void VHash(const void *, size_t) {}   // (release builds: no map verifier)
+#endif
+    std::vector<uint32_t> _mapVerifyBuf, _mapVerifyTextBuf;
+    UiRegion::Rect _mapVerifyT;
+    long long _mapVerifyChecked = 0, _mapVerifyBad = 0, _mapVerifySkipped = 0, _mapVerifyMoved = 0;
+public:
+    // UA_WIN_VERIFY=1 (test builds): on a frame that reuses the map (all of it, or its window/sector layer),
+    // the caller draws it again between these two; the fresh drawing (both layers) is compared with the
+    // reused picture when it draws exactly what the kept one drew (else: units moved since, not compared),
+    // and the reused picture is put back.
+    bool MapVerifyBegin();
+    void MapVerifyEnd();
+    const UiRegion::Tracker &RegionTracker() const { return _rg; }
+
+    // Retained in-mission windows (Squadron manager, Messages, Paused menu, build list, ...)
+    // on the same tiled path. Each window's whole picture is described by its draw streams,
+    // so the caller's key is a hash of those streams: an unchanged key means an unchanged
+    // picture, and the window's last drawing is reused (its tiles stay on the CPU surface
+    // and on the GPU); any change (selection, scrolling, hover, a number, a new line) changes
+    // the key and the window is drawn again in that same frame. No timed redraw.
+    // WinSlot(): at the window's draw slot, id 0..kWinRegions-1, logical rect. true = draw
+    // it now and then call WinDrawn(id); false = its last drawing is in place.
+    // A window that overlaps a region (map or window) already placed this frame is drawn
+    // as before (no reuse) for that frame. UA_WIN_CACHE=0 turns it off (A/B).
+    static const int kWinRegions = 8;
+    static const int kMapProbe = kWinRegions;   // the map's slot in the probe arrays (WinProbeBegin)
+    // Also with the hi-res text layer (larger Interface sizes, the default Auto size): the
+    // window's own text is kept as well and put back on reuse, and later tiles still clear the
+    // glyphs under them (system/text_cover.h).
+    bool WinEligible() const { return _scrTiled && _winCacheOn; }
+    bool WinSlot(int id, int lx, int ly, int lw, int lh, uint64_t key);
+    void WinDrawn(int id);
+    // After WinDrawn: while WinProbeBegin(id) is true the caller draws the window again, then WinProbeEnd(id).
+    bool WinProbeBegin(int id);
+    // the map's drawing starting now may be followed by probe drawings (the caller keeps what they need)
+    // the map's drawing may be followed by probe drawings (its caller then keeps a copy of the unit layer's stream):
+    // only when the probe gate allows them, so that a map drawn every frame copies nothing
+    bool MapProbeMayFollow() const { return _rgWinUnderRecent[kMapProbe] > 0 && _winCacheOn && _winOverOn == 1 && !_blendTiles.empty() && RgMayProbe(kMapProbe, _rgMapTimerOnly); }
+    void WinProbeEnd(int id);
+    // UA_WIN_VERIFY=1 (debug): on a reuse frame the caller draws the window anyway between
+    // these two; the fresh drawing is compared with the reused pixels (counted, reported) and
+    // the reused pixels are put back, so the picture shown is still the reused one.
+    bool WinVerifyOn() const { return _winVerify; }
+    void WinVerifyBegin(int id);
+    void WinVerifyEnd(int id);
+    // Bumped whenever a tile sheet or the UI font changes (part of every window key).
+    uint64_t UiArtGen() const { return _uiArtGen; }
+private:
+    UiRegion::Tracker _rgWin[kWinRegions];
+    std::vector<uint32_t> _rgWinSnap[kWinRegions];
+    int _rgWinIdle[kWinRegions] = {0};
+    std::vector<UiRegion::Rect> _rgPlaced;   // rects of the regions placed this frame (map + windows)
+    bool _winCacheOn = true;
+    bool _winTrackersOn = false;             // window trackers set up (tiled layer and not UA_WIN_CACHE=0 at setup)
+    bool _winVerify = false;
+    bool _rgVerifyMute = false;              // verify redraw: MarkScreen leaves the trackers alone
+    std::vector<uint32_t> _winVerifyBuf, _winVerifyTextBuf;
+    TextCover::Drawn _verifyDrawnSave;       // the text cover list before a verify redraw (put back after it)
+    // the window's text in the hi-res text layer: its rect (text px), the exact text rects it
+    // drew (put back on reuse, for the upload, the next frame's clear and the text cover) and
+    // the pixels of that rect right after its drawing
+    UiRegion::Rect _rgWinTextR[kWinRegions];
+    std::vector<SDL_Rect> _rgWinTextRects[kWinRegions];
+    std::vector<uint32_t> _rgWinTextSnap[kWinRegions];
+    bool _rgWinTextSpill[kWinRegions] = {false};
+    std::vector<SDL_Rect> _textRectsFrame;   // exact text rects drawn this frame (text under a window?)
+    uint64_t _rgWinLastKey[kWinRegions] = {0};
+    int _rgWinFreshRun[kWinRegions] = {0};   // consecutive slots with a new key
+    long _rgWinWhy[kWinRegions][6] = {{0}};  // UA_WIN_STATS: redraws by new key, text under, text outside, drawn under, drawn outside, other
+    UiRegion::Rect _rgWinUnderBox[kWinRegions];   // UA_WIN_STATS: the last box drawn under it (surface px)
+    int _winDrawing = -1;                    // the window being drawn in its slot (its text is recorded)
+    // Something drawn under a window (a unit's marker or life bar under the mouse, beside a big window; units'
+    // markers behind the map):
+    // the window is drawn twice more for its copy (over an empty rect, over a probe colour), which tells
+    // per pixel whether it sets it or lets what is under it through (UiRegion::ProbeClassify); its copy is
+    // then reused over such things too, composed exactly (UiRegion::ComposeOver). UA_WIN_OVER=0: not done.
+    // (index kMapProbe = the map: its REPLAY frames are composed the same way)
+    std::vector<uint8_t> _rgWinPass[kWinRegions + 1];     // per pixel of the saved drawing: 1 = lets the underlay through
+    std::vector<uint8_t> _rgWinTileOk[kWinRegions + 1];   // per surface tile: composable with anything drawn under it
+    bool _rgWinComp[kWinRegions + 1] = {false};           // the two above describe the saved drawing
+    int _rgWinUnderRecent[kWinRegions + 1] = {0};         // frames left in which a new drawing is probed
+    long _rgWinOver[kWinRegions + 1] = {0};               // UA_WIN_STATS: reused over something drawn under it
+    int _winProbePending[kWinRegions + 1] = {0};          // after WinDrawn: bit 0 = drawing over an empty rect, bit 1 = over the probe colour
+    bool _winProbeDefer[kWinRegions + 1] = {false};       // the tracker's Drawn waits for the probes
+    bool _winProbeOk[kWinRegions + 1] = {false};
+    bool _winProbeUnder[kWinRegions + 1] = {false};
+    bool _winTextUnder[kWinRegions + 1] = {false};        // text was drawn under it at this frame's slot
+    bool _winVerifyOver = false;                      // this reuse was composed over an underlay (_winVerifyUnder)
+    bool WinOverWanted();   // UA_WIN_OVER=1 (off by default)
+    bool WinOverOn();       // wanted, and the blend mask exists
+    bool WinUnderComposable(int id, const UiRegion::Rect &r) const;
+    int RgBlendTiles(int id) const;
+
+    int _winProbeBit = 0;
+    // a window whose probed copy was refused because what is drawn under it blends with it is probed again only
+    // after a while, not on every drawing
+    long long _rgFrame = 0;                           // frames counted at RegionFrameEnd
+    long long _rgWinProbeAt[kWinRegions + 1] = {0};       // frame of the window's last probe drawings
+    // probes only for a drawing that holds still and has paid off: the key unchanged since the last slot, key
+    // changes seldom (gap estimate), never for a timed redraw alone, and backed off after copies that were not
+    // reused at least twice (or refused over a blending underlay)
+    UiRegion::ProbeGate _rgGate[kWinRegions + 1];
+    int8_t _rgFrameKind[kWinRegions + 1] = {-1, -1, -1, -1, -1, -1, -1, -1, -1};   // this frame: drawn / reused / probed (ProbeGate::FrameTime at the frame end)
+    uint64_t _rgMapLastKey = 0;
+    long _rgWinProbeDraws[kWinRegions + 1] = {0};     // UA_*_STATS: probe drawings made
+    double _frameMsAvg = 16.0, _frameEndLast = 0;     // running frame time (the map's probes need >= 6 frames a map period)
+    int _rgHz = 30;
+    bool RgMayProbe(int id, bool timerOnly) const;    // probe drawings allowed for this drawing (UiRegion::ProbeGate)
+    // tiles a destination-dependent (blended) blit touched during the current region drawing (never composed)
+    std::vector<uint8_t> _blendTiles;
+    bool _blendTrack = false;
+    bool _rgMapTimerOnly = false;                     // the map's slot was due for its timed redraw alone
+    void BlendTrackStart() { if ( !_blendTiles.empty() ) { std::fill(_blendTiles.begin(), _blendTiles.end(), 0); _blendTrack = true; } }
+    // text-layer pixels a fresh drawing of surface rect r would cover (TextCover::CoveredText) together with the
+    // region's own text rect T: text already drawn there makes a reuse wrong
+    UiRegion::Rect UnderTextRect(const UiRegion::Rect &r, const UiRegion::Rect &T) const;
+    // room to put n kept text rects back this frame (frame list, upload list, cover list), taken before a reuse so
+    // that putting them back cannot fail half way; false = no memory (the region is drawn instead)
+    bool TextPutReserve(size_t n);
+    size_t RgWindowsResident() const;                 // bytes of the windows' saved copies and the probe working copies
+public:
+    void NoteBlit(SDL_Surface *src, SDL_Surface *dst, const SDL_Rect *dr);   // every SDL blit in gfx.cpp
+    void WinProbeAbort(int id);                       // a caller could not set up the probe drawings: no composing
+private:
+
+    UiRegion::Rect _winProbeT;                        // the text layer's rect kept across the probe drawings
+    bool _winProbeDirty = false;                      // the probed rect still holds probe pixels (put back at the finish)
+    // the 2D drawing state a drawing starts from (clip, pen colour): taken at the slot, given back before each
+    // probe drawing (the map's window layer draws with the clip something earlier in the frame left; its unit
+    // layer leaves its own clip behind)
+    Common::Rect _probeClip[kWinRegions + 1];
+    SDL_Color _probePen[kWinRegions + 1];
+    Common::Rect _winProbeClipAfter;
+    SDL_Color _winProbePenAfter = {0, 0, 0, 0};
+    int _winOverOn = -1;
+    std::vector<uint32_t> _winProbeSave, _winProbeTextSave, _winVerifyUnder, _mapVerifyUnder;
+    long long _winProbeLast = 0;                      // frame of the last probe drawing (working copies freed after ~10 s)
+    bool _mapVerifyOver = false;                      // this map reuse was composed over an underlay (_mapVerifyUnder)
+    UiRegion::Tracker &PTr(int id) { return id == kMapProbe ? _rg : _rgWin[id]; }
+    const UiRegion::Tracker &PTr(int id) const { return id == kMapProbe ? _rg : _rgWin[id]; }
+    std::vector<uint32_t> &PSnap(int id) { return id == kMapProbe ? _rgSnap : _rgWinSnap[id]; }
+    const UiRegion::Rect &PTextR(int id) const { return id == kMapProbe ? _rgTextR : _rgWinTextR[id]; }
+    static const uint32_t kWinProbe = 0x7F3B5D29u;   // the probe colour (any value: see ProbeClassify)
+    UiRegion::Rect WinTextRect(int lx, int ly, int lw, int lh) const;
+    long long _winVerifyChecked = 0, _winVerifyBad = 0, _winVerifySkipped = 0;
+    uint64_t _uiArtGen = 1;
+    bool RgHeld(size_t t) const;             // held by any region (kept over the frame-start clear)
+    bool RgSkipUpload(size_t t);             // kept by any region (already on the GPU)
+    bool RgAnyHeld() const;
+    bool RgPlacedOverlap(const UiRegion::Rect &r) const;
+    void WinClearTiles(int id);
+    void ClearRetainedTile(int x, int y, int w, int h);
+    // a draw step failed during the current retained drawing (glyph render, blit, hi-density sheet, hi-res
+    // font): WinDrawn / RegionDrawn then keep nothing of it
+    bool _drawFail = false;
+    long long _rgWinDrawFails = 0;
+    enum { DRAWFAIL_GLYPH = 0, DRAWFAIL_SHEET = 1 };
+    bool DrawFailAid(int kind);
+    int _drawFailLeft[2] = {0, 0};
+public:
+    void ArmDrawFail(int glyphs, int sheets) { _drawFailLeft[0] += glyphs; _drawFailLeft[1] += sheets; }   // (test aid)
+private:
+    void WinStatsLine(double now);
+    void WinAbFrame();
+    bool _winAbMission = false;
+    double _winAbPeriod = -1.0;
+    uint64_t _winAb2D[3] = {0, 0, 0};
+    uint64_t _winAbBytes = 0;
+public:
+    void WinAbMissionFrame() { _winAbMission = true; }   // UA_WIN_AB: this frame is a mission frame
+    // UA_WIN_AB: CPU time of the 2D work (in-mission drawing, upload, layer clears) of this frame
+    bool WinAbOn() const { return _winAbPeriod > 0.0; }
+    void WinAbAdd2D(uint64_t ticks, int kind = 0) { _winAb2D[kind] += ticks; }   // 0 drawing, 1 upload, 2 clear
+    void WinAbAddBytes(uint64_t n) { _winAbBytes += n; }
 private:
 
     // Hi-res UI text layer: an RGBA surface the size of the real drawable that
@@ -999,19 +1359,64 @@ private:
     // fullscreen quad right after the (logical-resolution) screen quad.
     SDL_Surface *TextSurface = NULL;
     GLuint textTex = 0;
+
+    // retained panel (PanelShow)
+    uint64_t _panelKey = 0;
+    uint64_t _panelFailKey = 0;      // a panel that could not be made (too big, upload failed): old path
+    GLuint _panelTex[2] = {0, 0};      // bitmap layer density, text layer density (0 = none)
+    int _panelLw = 0, _panelLh = 0;
+    bool _panelReady = false;
+    bool _panelShowNow = false;        // PanelShow called this frame
+    int _panelX = 0, _panelY = 0;
+    GLuint _panelVbo = 0;              // the panel's own quad (the shared quad buffer is rewritten per draw: a GPU sync)
+    float _panelVtxKey[4] = {0, 0, 0, 0};
+    float _uiFootLastX = 0.0f, _uiFootLastY = 0.0f; // the screen layer's minify filter footprint (last frame)
+    int _uiLodLast = 0;
     Common::Point _textForDrawable;        // drawable TextSurface was sized for
     std::vector<SDL_Rect> _textDirtyCur;   // regions touched this frame
     std::vector<SDL_Rect> _textDirtyPrev;  // regions to clear at BeginFrame
+    TextCover::Drawn _textDrawn;           // exact text rects drawn this frame (system/text_cover.h)
+    int _textCoverOn = -1;                 // UA_TEXT_COVER=0: off (A/B)
+    int _textCoverStats = 0;               // UA_TEXT_COVER_STATS=1: time per frame on stdout
+    uint64_t _textCoverTicks = 0;
+    uint32_t _textCoverFrames = 0;
+    bool TextCoverOn();
+    void TextCoverStatsFrame();
 
     bool EnsureHiFont(int targetH);
     void TextLayerDirty(const SDL_Rect &r);
+    // A tile drawn into the bitmap layer after text: clear the glyphs under its opaque pixels,
+    // as the single 1998 surface did (system/text_cover.h).
+    void TextLayerCover(SDL_Surface *src, const Common::Rect &sRect, const Common::Rect &dRect);
     void ClearTextLayer();
 
     // Hi-density UI bitmap layer
-    int  _uiScale = 1;
+    int  _uiScale = 1;          // backing scale in use (may be below the wanted one, see RecreateScreenSurface)
+    int  _uiScaleWant = 1;      // the UI pack's / setting's scale
+    int  _maxTexSize = 0;
+    Common::Point _surfaceRes;  // the logical size ScreenSurface was made for
+    static const long long kUiBackingBudget;
+    int  MaxTextureSize();
     bool _uiScaleResolved = false;
     bool _uiLetterbox = false;
     bool _uiLetterboxResolved = false;
+    // Screen-fit settings
+#ifdef __ANDROID__
+    int  _aspectMode = 0;     // the Quest / phone: STRETCH (no AUTO there)
+    int  _aspectApplied = 0;
+    int  _aspectPlayer = 0;
+#else
+    int  _aspectMode = 3;     // DisplayLayout::ASPECT_AUTO until a profile says otherwise
+    int  _aspectApplied = 3;
+    int  _aspectPlayer = 3;
+#endif
+    int  _uiSizePlayer = 0;
+    int  _uiSizeSel = 0;
+    bool _tvSel = false;        // TV mode in use (the player's choice or UA_TV_MODE)
+    bool _tvPlayer = false;     // what the profile saves
+    bool _layoutMission = false;
+    void ResolveDisplayLayoutEnv();
+    Common::Point LayoutLogical(const GfxMode &picked, bool mission);
     void ResolveUiScale();
     void DrawLineUI(const Common::Line &line, uint8_t r, uint8_t g, uint8_t b);
 
@@ -1043,10 +1448,10 @@ public:
 
     
     
-    std::list<TRenderNode *> _renderSolidList;
-    std::list<TRenderNode *> _renderSkyBoxList;
-    std::list<TRenderNode *> _renderZeroTracyList;
-    std::list<TRenderNode *> _renderLumaTracyList;
+    std::vector<TRenderNode *> _renderSolidList;
+    std::vector<TRenderNode *> _renderSkyBoxList;
+    std::vector<TRenderNode *> _renderZeroTracyList;
+    std::vector<TRenderNode *> _renderLumaTracyList;
     
     Common::CacheStorage<TRenderNode> _renderNodesCache;
 
@@ -1085,6 +1490,14 @@ protected:
     uint32_t _stdPsShader = 0;
     uint32_t _stdVsShader = 0;
     TShaderProg _stdShaderProg;
+    // 2D layer shown smaller than its pixels (sharp UI at the game's own resolution:
+    // a 3x layer on a 1x screen): an area filter instead of one bilinear tap, which
+    // skipped texels and made thin icon lines crooked and soft. Compiled on first use.
+    static const std::string _uiDownPShaderText;
+    TShaderProg _uiDownProg;
+    int32_t _uiDownFootLoc = -1;
+    int32_t _uiDownLodLoc = -1;
+    int _uiDownState = 0;      // 0 not tried, 1 ready, -1 off / failed
 
     // Reforge renderer (UA_RENDER_V2=1). A second program used ONLY for
     // meshes that carry a TPbrMaterial; every original mesh stays on
@@ -1150,7 +1563,7 @@ protected:
     uint32_t _wxVs = 0, _wxPs = 0, _wxVbo = 0, _wxVao = 0;
     int _wxCount = 0, _wxKind = 0;
     struct { int32_t ViewRot = -1, CamPos = -1, Box = -1, Vel = -1, Time = -1, Color = -1, Streak = -1,
-             PtSize = -1; } _wxLoc;
+             PtSize = -1, RScale = -1; } _wxLoc;
     double _wxTime = 0.0;
     static const std::string _gndVShaderText;
     static const std::string _gndPShaderText;

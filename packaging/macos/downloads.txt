@@ -4,12 +4,16 @@
 links_url	https://uareforged.pages.dev/release/links.json
 help_url	https://uareforged.pages.dev/downloads/#nogame-h
 pack_help_url	https://uareforged.pages.dev/downloads/#install-h
+# "Get help" on the error and crash notices: the site's FAQ (it links the Discord community)
+support_url	https://uareforged.pages.dev/faq/
 # "Get the game": the OpenUA Standalone Package, fetched straight from the Metropolis Dawn community's own server
 # on the player's Mac (UA Reforged never hosts, mirrors or ships it). No checksum: the package gets updated.
 game_url	https://metropolisdawn.de/filebase/download/5/
 # game_bytes: the package's size as measured on 2026-11-02 (445,036,699 B). Only for the setup dialog and the progress
 # bar; the real size comes from the server (the package can change). Every size: docs/SIZES.md.
 game_bytes	445036699
+# game_disk_bytes: the game once unpacked (docs/SIZES.md), for the one disk-space check before the setup downloads
+game_disk_bytes	675000000
 game_min_bytes	100000000
 game_max_bytes	5000000000
 allow_host	metropolisdawn.de

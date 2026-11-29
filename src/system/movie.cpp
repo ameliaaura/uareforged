@@ -22,6 +22,7 @@ extern "C" {
 #endif
 #include "system.h"
 #include "sound.h"
+#include "../frame_limit.h"
 
 #if (LIBAVFORMAT_VERSION_INT < AV_VERSION_INT(57, 33, 100))
 #define OLDCTX 
@@ -85,6 +86,10 @@ struct TMovie::Context
     int dst_linesize[4];    
     
     bool dumpedFrameState = false;
+
+    // FRAME RATE LIMIT (src/frame_limit.h): a chosen number also limits how often frames are presented; 0 = all
+    int fpsCap = 0;
+    FrameLimit::MoviePacer pacer;
 
     bool AudioSetted = false;
     struct SwrContext *swr_ctx = NULL;
@@ -464,6 +469,13 @@ void TMovie::ProcessFrame(uint32_t tm)
         return;
     
     _ctx->vidFrames.pop_front();
+
+    // a frame due before the frame rate limit's next slot is dropped unseen; the clock is not touched
+    if ( !_ctx->pacer.Present(frmTime, _ctx->fpsCap) )
+    {
+        av_frame_free(&frm);
+        return;
+    }
 
     if (!_ctx->sws_ctx)
     {
@@ -949,6 +961,7 @@ void TMovie::PlayMovie(const std::string &fname, int volume)
     // prove which file the redirect picked.
     bool hd = false;
     bool wide = false;
+    _lastFrames = 0;
     std::string path = ResolveMoviePath(fname, &hd, &wide);
 
     if (hd)
@@ -987,8 +1000,18 @@ void TMovie::PlayMovie(const std::string &fname, int volume)
     // Nothing to watch off screen, and playback owns the main loop until the
     // film ends or a key is pressed — which would hang an unattended pass on
     // the intro movie forever.
-    if (System::WindowHidden())
+    // Dev aid UA_FMV_TEST_MS=<ms> (test runs): play in the hidden window too, stop after <ms> and save
+    // one frame half-way (fmv_<name>, like the UA_SHOT_DIR screenshots). Inert unless set.
+    static int testMs = -1;
+    if (testMs < 0)
+    {
+        const char *t = getenv("UA_FMV_TEST_MS");
+        testMs = (t && atoi(t) > 0) ? atoi(t) : 0;
+    }
+    if (System::WindowHidden() && testMs <= 0)
         return;
+    bool testShot = false;
+    int testFrames = 0;
 
     MovieGLDump("before-movie");
     _ctx->dumpedFrameState = false;
@@ -1011,6 +1034,13 @@ void TMovie::PlayMovie(const std::string &fname, int volume)
     
     for(size_t i = 0; i < 10; i++)
         ReadFrames();
+
+    _ctx->pacer = FrameLimit::MoviePacer();
+#if UA_FPSLIMIT_ROW
+    _ctx->fpsCap = FrameLimit::MovieCap(System::FrameLimitSetting());
+#else
+    _ctx->fpsCap = 0;   // VR builds: the VR runtime paces
+#endif
     
     int32_t stime = SDL_GetTicks();
     int32_t nextSync = 0;
@@ -1042,7 +1072,25 @@ void TMovie::PlayMovie(const std::string &fname, int volume)
         }
         
         if (!_ctx->vidFrames.empty())
+        {
             ProcessFrame(curPts);
+            testFrames++;
+        }
+
+        if (testMs > 0)
+        {
+            if (!testShot && curPts >= testMs / 2 && testFrames > 0)
+            {
+                testShot = true;
+                GFX::Engine.SaveScreenshot("fmv_" + MovieBaseName(fname));
+                printf("[FMV] test: frame saved at %d ms (%d frames shown)\n", curPts, testFrames);
+            }
+            if (curPts >= testMs)
+            {
+                printf("[FMV] test: stopped after %d ms, %d frames shown\n", curPts, testFrames);
+                _ctx->playing = false;
+            }
+        }
         
         if (_ctx->fileEOF)
         {
@@ -1067,6 +1115,9 @@ void TMovie::PlayMovie(const std::string &fname, int volume)
     
     System::EventsDeleteHandler(TMovie::EventsWatcher);
     SFXEngine::SFXe.AudioStream->stop();
+    _lastFrames = testFrames;
+    if ( _ctx->fpsCap > 0 )
+        printf("[FMV] frame rate limit %d: %d frames presented, %d skipped\n", _ctx->fpsCap, _ctx->pacer.shown, _ctx->pacer.skipped);
     
     Close();
 

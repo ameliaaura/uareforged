@@ -61,14 +61,39 @@ Testing: `UA_LINKS_FILE=<file>` (a local links.json, no request), `UA_UPDATE_AUT
 (answers the dialog, opens no browser); tests `tests/launcher/update_notice_test.sh` (Mac, CI) and `update_notice_test.ps1`
 (Windows PowerShell 5.1).
 
+**Pack updates (desktop, from 0.8.6).** Players who already have the pack get a new pack version as a small
+patch instead of the whole download. links.json may carry `pack_patches`, a list of steps
+`{"from": "0.8.0", "to": "0.8.1", "name": "<zip>", "url": "<release host>/<zip>", "bytes": N, "sha256": "...",
+"manifest": "<base64>", "sig": "<base64>"}`. The zip (`tools/make-pack-patch.py`) holds the changed files
+(`files/<path>`) and `PATCH.tsv` (every top-level file of the new pack with size + SHA-256, every file in the zip).
+The manifest (`UA Reforged pack patch 3`, `name`, `from`, `to`, `bytes`, `sha256`, `base_manifest`,
+`target_manifest`; `tools/sign-pack-patch.sh`) is signed with the same update key as the one-click update. A step is
+offered when the installed `MANIFEST.tsv` has the step's `base_manifest` (the label in `PACK-VERSION` is only corrected).
+The live pack is never changed: the new version is built in `reforge-pack.next` (unchanged files hard-linked from the
+live pack, copies where the disk has no hard links; changed files from the patch, each capped at its size), and the whole
+new folder is checked: its `MANIFEST.tsv` must have the signed `target_manifest`, every file must have the size and
+SHA-256 that `MANIFEST.tsv` (or `PATCH.tsv` for top-level files) gives, with no file more or less. Then two renames switch
+folders (`reforge-pack` -> `.prev`, `.next` -> `reforge-pack`) with a flushed `reforge-pack.switch` marker before and
+after. Recovery at start: no pack -> the checked `.next` or else `.prev` is put in place; leftovers are deleted. A file of
+the installed pack that does not check out stops the update (that version is not offered again). Locks the system
+releases on exit: `reforge-pack.use.lock` (shared, every launcher and its game) and `reforge-pack.update.lock` (one
+launcher: repair, full install, link repair, updates); the switch needs the use lock exclusively. Pack updates are
+fetched from their address only (no redirects, https only), never past their signed size, into a private copy that
+everything is read from. Names must be portable (no part ending in a dot, no Windows device names, no two that differ
+only in case). A bad `pack_patches` drops only that field; apps before 0.8.6 ignore it. New installs get the full pack.
+Checking a whole 2.3 GB pack took 9 s for the whole step on an M4 Mac mini, 6.6 s on an M-series laptop and 13.6 s on a Windows PC.
+Testing: `UA_PACKPATCH_AUTO=update|later|skip`, `UA_PACKPATCH_CRASH=download|copy|clone|apply|verify|marker|prev|switch|
+switched|cleanup`; tests `tests/launcher/pack_patch_test.sh` (Mac, Linux; CI) and `pack_patch_test.ps1` (Windows
+PowerShell 5.1, on the same fixtures: `pack_patch_test.sh --fixtures <dir>`).
+
 The campaign map always shows the 1998 picture (the pack carries no campaign-map pictures).
 
 ## Graphics presets
 
-*Options > Graphics* offers **Original** (the 1998 renderer, unchanged), Low, Medium, High
-and Ultra, with a first-launch benchmark that picks one. The choice is saved in
+*Options* offers **Look: 1998** (the 1998 renderer, unchanged) or **Look: Reforged** at **Quality** Low, Medium,
+High or Ultra, with a first-launch benchmark that picks the quality. The choice is saved in
 `SAVE/gfx.txt`. On Mac and Windows the benchmark runs once, on the first start with the
-Reforge pack installed and no `SAVE/gfx.txt` yet: about 20 seconds of level 75 flown by a
+Reforge pack installed and no `SAVE/gfx.txt` yet: about 15 seconds of level 75 flown by a
 fixed camera, sound off, measured at High; then the game opens with the preset that keeps
 60 fps. A saved choice is never replaced. Esc (or closing the game) during the benchmark
 saves nothing; it runs once more on the next start and then stops asking. `SAVE/gfx.bench`
@@ -95,9 +120,23 @@ folder (the macOS app sets it for you).
 
 ## Optional AI commander tuning
 
-The engine runs the 1998 enemy commander unless an `ai-tuning.txt` sits in the game
-folder. `docs/ai-tuning.example.txt` documents every key; with no file present the
-behaviour is the original one.
+Options > Game > Enemy commanders: **1998** (the default, the original commander, bit-identical to the
+1998 game) or **SMARTER** (the newer "influence" commander with the built-in values: it prefers
+fronts where it already outguns you and defends sectors under pressure; it changes where the
+enemy sends its forces, not how many it has; campaign budgets are untouched). Saved in the
+profile (`enemy_commander = 1998|smarter` in `user.txt`; older versions skip the line and play
+1998). Applies from the next mission start (a new mission or a loaded game; saved games carry
+no commander, so a game saved under one loads under the other).
+
+Tinkerers: Options > Advanced graphics and display > Display and compatibility > **Edit tuning file** makes `ai-tuning.txt` in the game
+folder (from the shipped `ai-tuning.example.txt`, else the built-in values with comments) and
+opens it in the system text editor (else its folder, else a box shows the full path). The file
+is read again at every mission start and wins over the switch (the row shows Custom (tuning
+file); clicking it offers to rename the file to `ai-tuning.off.txt`, which Edit tuning file
+brings back). `docs/ai-tuning.example.txt` documents every key. Broken values are skipped or put
+back in range with a warning in the log. Multiplayer always plays the 1998 commander with the
+built-in values on every machine, so both players see the same game (0.8.5 also applied a tuning file
+there); the row is greyed in a network game.
 
 ## Frame rate and game speed (desktop, since 0.8.5)
 
@@ -115,6 +154,36 @@ stations, the hand brake) stop in the same distance; AI host stations scan the m
 scraping costs the same energy per second; aircraft bank for their turn rate. `tests/frame_rate_test.cpp` checks
 each at 20 to 1000 fps against the 1998 code at 60 fps.
 
+## Saves (since 0.8.6)
+
+Every save (`SAVE/<profile>/user.txt`, mission saves `.sgm`, restart files `.rst`, won-mission files `.fin`, the
+profile name in `ENV/user.def`) is built completely in memory (every section must succeed, or nothing is written) and
+then put in place in one step: a temp file next to it, checked write, flush and sync, the old file's permissions, a
+rename over it, and on Mac/Linux the folder synced (`SaveSafety::WriteSaveEx`). An empty save, a read-only file and any
+create, write, sync or rename error remove the temp file and leave the old file exactly as it was; the log names the
+step. There is no other way to write: a folder that refuses new files cannot be saved to. When a save fails, a notice
+shows for 10 seconds at the top of the menu or mission (disk full / file in use / not writable) and the last good save
+is kept. Quit saves the profile while the menu is still up: if that fails the menu stays with the notice, and Quit
+again leaves without saving. The older-save marker (`sgisold.txt`) is removed only after the new mission save is on
+disk; if it cannot be created after a win, the notice shows. Save As and Restart work as in 0.8.5 (each file written
+in one step; Save As copies only real save files, never a leftover temp file).
+
+The player state an aborted mission returns to is kept in memory (the old `settings.tmp` is still written when it
+can be, but never read back), so a missing, stale or read-only `settings.tmp` cannot change a profile.
+
+A won mission played again loads its finished map (`<level>.fin`) exactly as in 1998 and asks at once, on a page of
+the in-mission menu (with the line "Replays don't change your campaign progress"): REPLAY FROM THE START or STAY ON
+THE FINISHED MAP (Esc, B or Start also stay). While staying, the main page has a REPLAY FROM START row (confirmed like
+RESTART). Staying is the 1998 game. Replaying from the start builds the level fresh (idea from DroidUA, GPLv2, commit
+86f02fd) as a practice replay: when it ends, won, lost or left, campaign progress (tech upgrades, beam energy, score
+and play time, contact flags, buddies) goes back to what it was before it started, the profile is not written by its
+win, the won end state of the real win is kept, and it cannot be saved (`SaveSafety::EndRules`). `UA_REPLAY_WON=fresh`
+always replays fresh (practice), `UA_REPLAY_WON=1998` is the 1998 behaviour without the question; the Quest and desktop
+VR sessions keep the 1998 behaviour. Test aid: `UA_WON_CHOICE=<frames>,<replay|stay|menu>` answers the question; an autostart test run (`UA_AUTOSTART_LEVEL`) without it plays a won mission as 1998 (nobody is there to answer).
+
+The mission time, the overall time (debriefing) and the play time in the save list are shown in real seconds: game
+ticks / 1084, the fixed-rate clock's ticks per real second (`GameClock::DisplaySeconds`).
+
 ## Useful variables
 
 | Variable | Effect |
@@ -124,6 +193,7 @@ each at 20 to 1000 fps against the 1998 code at 60 fps.
 | `UA_GFX_DEFAULT`, `UA_GFX_BENCH` | default preset, first-launch benchmark on/off |
 | `UA_WINDOW_SIZE=WxH` | window size |
 | `UA_MAXFPS` | frame cap for this run (0 = uncapped, at most 1000) |
-| `UA_GAME_CLOCK=1998` | the old game clock: one extra game tick per frame, so the game runs faster the higher the frame rate (comparison only) |
+| `UA_GAME_CLOCK=1998` | the old game clock: one extra game tick per frame, so the game runs faster the higher the frame rate (comparison only); the debriefing and the save list then also show the time the 1998 way (ticks / 1024 and / 1000) |
+| `UA_REPLAY_WON=fresh` / `1998` | a won mission played again: always a fresh practice replay / exactly as in 1998 without the question (default: finished map + the replay question) |
 | `UA_UBO_RING=0/1/2` | Windows/Linux uniform-buffer ring off / mapped / persistent (default 2 with ARB/EXT_buffer_storage, otherwise off; macOS default 0) |
 | `UA_AUTOSTART_LEVEL=<n>` | jump straight into level n (testing) |

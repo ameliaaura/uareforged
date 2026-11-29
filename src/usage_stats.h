@@ -24,6 +24,7 @@
 // The pure parts (state, records, body builder, perf maths, name clean-up) have no engine
 // dependencies and are unit-tested (tests/usage_stats_test.cpp).
 
+#include <atomic>
 #include <stddef.h>
 #include <stdint.h>
 #include <string>
@@ -141,6 +142,30 @@ bool OsRandom(uint8_t out[16]);     // getentropy / BCryptGenRandom / arc4random
 std::string OsName();               // "macOS 15.2", "Windows 11 23H2", "Quest OS 74"
 std::string DefaultSettingsDir();
 int DefaultSend(const std::string &url, const std::string &body, int timeoutMs); // platform sender (or -1)
+// The same request for the report box: also hands back the answer's body (resp, at most 16 KB; a larger or cut-short
+// answer is a failure, -1) and stops within about 100 ms when *cancel becomes true (-3). Every platform: a
+// Content-Length (no chunked upload), no redirect followed (a 3xx is returned as its status), normal TLS checks, and a
+// hard cap on the whole request of timeoutMs + 1 s (-2), connect, upload and answer together.
+// retryAfter (optional): the answer's Retry-After header in seconds, -1 when absent (RetryAfterSeconds).
+int DefaultSendEx(const std::string &url, const std::string &body, int timeoutMs, std::string *resp,
+                  const std::atomic<bool> *cancel, long *retryAfter = nullptr);
+// A GET with no body for the report box's "Your reports" (the status of a report on the board): the same rules as
+// DefaultSendEx (no redirect followed, at most 16 KB of answer, the hard deadline, cancel), no Content-Type. Linux: the
+// address goes to curl on its stdin (a config line), never on its command line, so other users cannot see it. Linux and
+// macOS run curl for it (macOS's own NSURLSession sends a GET again by itself when a connection closes unanswered).
+int DefaultGetEx(const std::string &url, int timeoutMs, std::string *resp, const std::atomic<bool> *cancel,
+                 long *retryAfter = nullptr);
+// A Retry-After header value: delta-seconds (digits; more than 9 digits = 999999999, callers cap it), else -1 (absent,
+// empty, an HTTP date or anything else).
+long RetryAfterSeconds(const std::string &value);
+#if defined(UA_CURL_SENDER_TEST) || defined(__APPLE__) || (defined(__linux__) && !defined(__ANDROID__))
+// the curl child process sender (Linux; macOS for the status lookups), also built on macOS for the tests of the Linux
+// sender (tests/report_sender_test.cpp)
+int CurlSend(const std::string &url, const std::string &body, int timeoutMs, std::string *resp,
+             const std::atomic<bool> *cancel, long *retryAfter = nullptr);
+int CurlGet(const std::string &url, int timeoutMs, std::string *resp, const std::atomic<bool> *cancel,
+            long *retryAfter = nullptr);
+#endif
 
 // Reads usage-stats.txt from <dir> (empty: UA_SETTINGS_DIR, else the platform default), makes the
 // install number if needed, picks up the queue and a crash file (sent if on, deleted if off) and
@@ -197,6 +222,14 @@ void SessionTick();
 typedef bool (*UrlOpenFn)(const std::string &url);
 void SetUrlOpener(UrlOpenFn fn); // desktop: SDL_OpenURL; Quest: an Android VIEW intent
 std::string ReportBug(const char *preset, int level);
+// The in-game report box's "Open the web form" (src/report_box.h): the site's form with no reference; nothing is
+// sent through the stats. false = the browser could not be opened.
+bool OpenBugForm();
+// The report box's "Your reports": a ticket's page on the board in the browser, the same opener as OpenBugForm. Only
+// https://uareforged.pages.dev/feedback/<number>/ (test runs: the same page of a board on this machine); false = not
+// such an address, or the browser could not be opened.
+bool OpenBoardPage(const std::string &url);
+bool BoardPageAllowed(const std::string &url);
 // What the crash handler records about "now" (cheap; any thread).
 void SetCrashContext(const char *preset, int level);
 // At quit: session_end, then waits up to 1 s for requests in flight, then keeps anything unsent in the queue.

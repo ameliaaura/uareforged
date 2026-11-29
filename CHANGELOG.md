@@ -6,6 +6,295 @@ Desktop apps (macOS, Windows) and the Quest app have their own version numbers.
 
 ## [Unreleased]
 
+## [0.8.7] - Desktop - 2026-11-29
+
+0.8.7 is the first desktop release since 0.8.5. 0.8.6 was never released on its own: everything listed under 0.8.6
+below is in 0.8.7 too, so updating from 0.8.5 brings both. The Quest app stays 0.9.2.
+
+### Added
+- **Desktop: Settings in a mission.** The Paused menu (*Game Menu* in multiplayer) has a **Settings** row under
+  *Controller Settings*. It opens a short page with **IN BACKGROUND**, **SCREEN SYNC** and **FRAME RATE LIMIT** (the
+  same choices as in Options, below). Each click changes the value at once; Esc (or B on a controller) goes back to
+  the menu.
+- **Desktop: FRAME RATE LIMIT (Options > Advanced graphics and display > Display and compatibility).** *SCREEN* (the
+  default: follows the screen's refresh rate, as before), *30*, *60*, *120* or *UNLIMITED*. Applies at once. A value
+  set by hand in `NUCLEUS.INI` (`gfx.maxfps`) still works and shows as its number; the game never writes that file.
+  Frames at a limit are now evenly spaced (at 30 fps every frame is about 33 ms, not a mix of short and long ones).
+- **Desktop: SCREEN SYNC: ON / OFF (Display and compatibility).** On (the default) matches frames to the screen.
+  Off can raise the frame rate on a fast screen (for example above 60 fps where sync held it at 60) but may show
+  tearing. Applies at once, no restart.
+- **Desktop: IN BACKGROUND (Display and compatibility).** What the game does while another window is in front or
+  the game is minimised: *KEEP RUNNING* (the default, as before), *MUTE*, or *PAUSE AND MUTE* (single player only;
+  a network game never pauses). The sound comes back at the level you had.
+- **Desktop: MONITOR (Display and compatibility, only with two or more screens).** The screen the game opens on,
+  shown by its name (on macOS the names the system gives the screens). Applies at the next start.
+- **Desktop: Render scale (Options > Advanced graphics, last row).** 100 % (the default in every quality) / 85 % /
+  75 % / 67 % / 50 %: draws the 3D world at fewer pixels and scales it up. Lower is softer; the HUD, map, windows,
+  text and cursor stay sharp. It helps most at high resolutions and on slower graphics hardware; on a fast graphics
+  card at 1080p it can be slightly slower. Applies from the next frame. Below 100 % the world is drawn without
+  anti-aliasing (the interface keeps it).
+- **Desktop: the screen's own size in the resolution list.** The entry equal to your screen's real pixel size is
+  marked **(native)**. On a scaled desktop (a high-resolution Mac screen set to a scaled size, a 4K screen
+  at 150 % on Windows) the list now goes up to the screen's real pixels with or without *High-DPI*, so the native size,
+  2560 x 1440 and 3840 x 2160 are offered whenever the screen has them. Choosing the native entry offers a restart;
+  from then on the game draws at exactly the screen's pixels. Picking any other size later turns it off again.
+- **Desktop: controller presets (CONTROLLER BUTTONS, in Options > Input and in a mission).** Three new rows at the
+  top: **CONTROLLER: 1998 / MODERN / CUSTOM** (MODERN: jump to the Host Station on B, add to squad on X, next squad
+  leader / next unit on D-pad left / right, the map on D-pad up, the Squadron Manager on D-pad down; your own buttons
+  show as CUSTOM and are kept aside when you switch away, also after a restart), **Aircraft nose: LEFT STICK /
+  RIGHT STICK / BOTH STICKS** (with RIGHT STICK the left stick's up and down sets the speed) and **Tank right stick:
+  TURN AND AIM / AIM ONLY / UP AND DOWN ONLY**. The page shows the controller's name, and Xbox pads show
+  *Menu (Start)* and *View (Back)*. The in-mission page adds two short hint lines. Existing profiles keep the 1998
+  buttons.
+- **Desktop: Send Feedback: a name to credit and Your reports.** The box has an optional *Name to credit* line
+  (shown on the board as "Raised by ..." only if we keep the report; remembered for that profile until you clear
+  it). **YOUR REPORTS** lists what you sent from that profile (date, kind, first words, status such as *On the board
+  as #12: planned* or *Fixed in 0.8.7*) and asks the board for the status only when you open it or press *Refresh*;
+  *Forget this list* deletes it. The list is a file only you can read.
+
+### Changed
+- **Desktop: Interface size and the big map cost less above 1x.** At Interface size 1.5x, 2x, 3x, Auto and in TV mode,
+  the big map and the in-mission windows (Squadron Manager, messages, Paused menu, tool bar, energy bar, build list)
+  are only drawn again when something in them changes, as they already were at 1x (a big map at 1080p and 1.5x ran
+  about a fifth faster in our test). The picture is the same.
+- **Desktop: Options > Display and compatibility says where and when Interface size shows** (hover hint). Interface
+  size and TV mode already apply without a restart.
+- **Desktop: Reset to defaults on CONTROLLER BUTTONS** goes back to 1998 and keeps your own buttons aside (the
+  CONTROLLER row brings them back). Cars steer with the right stick's left / right in every Tank right stick choice.
+  A button held while a TV-mode menu closes, or while its action changes, acts only after you let go of it once.
+- **Desktop: controller action names and button labels in every language** on the CONTROLLER BUTTONS page (they were
+  English, or the 1998 key list's words, before).
+- **Desktop: beginner tip cards and the F10 hint keep clear of message lines, the frame rate, tooltips and the
+  saving-failed notice.** With no free place a card waits instead of covering them.
+- **Windows: a copy unpacked from the zip** gets *Download* instead of *Update now* in the new-version notice, with a
+  line saying that installing once with Setup gives one-click updates.
+- **Windows: `engine.log` is current while the game runs** (it lagged up to 4 KB behind until the game ended).
+
+### Fixed
+- **The situation analyzer's advice** (inherited from the original code): *Beam to your strongest power station* was
+  given while you already stood on it, *Conquer sectors to bump up efficiency* almost never came, and *Conquer and
+  stabilize land* never did. All three now come when they should (reported by the community).
+- **Multiplayer: a player who joined after the host pressed Start** stopped the game; the session now closes to new
+  players when the game starts, as the original game did (a late join times out).
+- **Language and save files with stray NUL bytes** no longer glue the next line on or read past the end; mission
+  briefings of any length the game can draw load as before.
+- **The Input page's intro** is no longer wrapped onto extra lines when it already fits.
+
+## [0.8.6] - Desktop - not released on its own (included in 0.8.7)
+
+### Added
+- **Desktop: Look and Quality, two simple choices (Options).** *Look* is 1998 or Reforged: units, buildings, sky,
+  icons, menus and cutscenes all switch together. *Quality* is Low, Medium, High or Ultra: only how much work the
+  graphics card does; it never changes the look. Players whose saved setting was the Original preset open in the
+  1998 look and keep it until they pick Reforged.
+- **Desktop: choose your look at the first start.** A new player picks 1998 or Reforged once, before anything else.
+  With Reforged a short benchmark follows (about 15 seconds, with a caption saying what it does; Esc skips it and
+  nothing is saved) and sets the quality. With 1998 there is no benchmark. Players who already have saves are not
+  asked.
+- **Desktop: starts at your screen's own size.** A new player starts at the screen's own resolution instead of
+  640 x 480, so icons, menus and units are sharp from the first mission. Players already at 640 x 480 are asked once
+  on the title screen (*Use* the screen's size or *Keep* 640 x 480); nobody else's setting changes.
+- **Desktop: "New to Urban Assault? Start here".** On a new player's first start (after the look choice and the
+  benchmark) the title screen offers *START HERE*, which opens Training Mission 1, or *NO THANKS*.
+- **Desktop: beginner tips.** In the three training missions and the first campaign missions, short cards explain
+  the basics the moment they matter: the Host Station, creating a squad, jumping into a vehicle, the map, the
+  Squadron Manager, energy, conquering sectors, and how to win: when the Transporter Gate opens (you hold its sector
+  and all its key sectors), beam your Host Station into it. Each card shows once per profile, names your own keys and
+  never pauses the game. *Options > Game*: **Beginner tips** (on for new players) and **Reset tips** (show them again).
+- **Desktop: the Options page in two parts.** The main page has the choices most players need: Look and Quality,
+  Display Resolution, Windowed Mode and TV mode, a **Sound** group (volumes, Music, Swap left/right sound) and a
+  **Game** group (explosion effects, Enemy indicators, Wall signatures, **Show frame rate**, Beginner tips, Reset tips,
+  Enemy commanders), then usage stats and *Report a bug (F12)*. **Advanced graphics and display** opens the
+  **Advanced graphics** page (every graphics feature in plain words: Reforged units, HD textures, Lighting, Shadows,
+  Glow, View distance, Fog edge, Sharp menus & icons, Cutscenes and more, with *Reset to quality defaults*), and from
+  its top right the **Display and compatibility** page (graphics device, 16-bit textures, software cursor, horizon
+  depth, draw the sky, fullscreen movies, Aspect, Interface size, High-DPI, Edit tuning file).
+- **Desktop: Show frame rate (Options > Game).** Off by default; on, a mission shows its frame rate ("142 fps") in
+  the top-right corner, kept clear of open windows and messages.
+- **Desktop: Cutscenes: Match look / Sharper / 1998 (Advanced graphics).** *Match look* (the default) plays the
+  restored HD videos in the Reforged look and the original ones in the 1998 look; *Sharper* always plays the HD
+  videos, *1998* always the originals.
+- **Desktop: Restart now.** When a change only takes effect after a restart (the look, some Advanced rows), the game
+  offers *Restart now* and starts itself again. From a mission, the mission comes back where you left it, as if loaded
+  from the campaign map, so winning it still shows the debriefing and the map. If the game keeps asking to restart,
+  the launcher stops after a few times and says so; a crash is still reported as a crash.
+- **Desktop: switch between the 1998 look and the Reforged look in a mission (F10)**, or from the Paused menu. The
+  mission reloads from where you are in the other look (a few seconds), with the battle as it was: units, missiles in
+  flight and buildings going up; your save slot, restart point and profile are untouched. It is a preview: *Keep This
+  Look* (Paused menu) makes it your look, then *Restart now* finishes the switch and brings the mission back. Needs
+  the Reforge pack; single player only. The first three missions in the Reforged look show a short hint with the key
+  (the Paused menu can turn it off), and a one-time tip after your first win says which key switches the look.
+- **Desktop: compare screenshot (Shift+F10, or Paused menu > Save Side-by-Side Screenshot)**: the same moment in
+  both looks, side by side with a small "1998 | REFORGED" label, saved as `compare_0001.png` (then 0002, ...) in your
+  Pictures folder under `UA Reforged` (or in the game's `ENV/SNAPS` if that is not possible); a short message shows
+  the folder. The mission holds still while both pictures are taken.
+- **Desktop: Cinema on the title screen**: watch the game's videos again: the intro, the training briefings, the
+  first contact with each faction, and the victory and defeat endings once you have reached them.
+- **Desktop: Send Feedback from inside the game.** Press **F12** on any screen (or choose *Send Feedback* in the
+  Paused menu, or *Report a bug* in Options), pick Bug, Confusing or Idea, write it in your own words and press Send.
+  A screenshot of the game as it was (without the box) is included unless you untick it, and the box lists exactly
+  what is sent before you send it: no names, file paths or saves. Reports go to the site's open feedback board, where
+  we read every one before anything is public; screenshots are only seen by us. Single-player missions wait while the
+  box is open. If it cannot be sent, your words stay in the box: try again, or open the web form instead. F12 is only
+  given where your profile does not use it already; the key can be changed in Input Settings (*SEND FEEDBACK*).
+- **Desktop: WASD keys (Options > Input > KEYS).** The button shows which keys you use (*KEYS: 1998*, *MODERN (WASD)*
+  or *CUSTOM*). One click (after a question) moves driving and flying to W A S D: W forward / faster, S back / slower, A
+  and D turn, for tanks and aircraft alike. The gun goes up and down with R and F, brake is Ctrl, *Add vehicle to
+  squad* moves from A to E and the *Squadron Manager* from S to Q; aircraft still lift and dip the nose with the arrow
+  keys or the mouse. Only those keys change. If one of the new keys is already yours for something else, the game
+  asks: *KEEP MINE* or *REPLACE*. *Reset Defaults* gives the factory keys of the layout you use (it asks which if your
+  keys are your own mix). The keys are physical positions, the same on AZERTY or QWERTZ keyboards, and the key list
+  and hints show the letters printed on your keyboard. Existing profiles keep their keys.
+- **Desktop: new players choose their keys once.** On the first start, after the look choice (and its benchmark), the
+  title screen asks *Which keys do you want to play with?*: **1998 KEYS** (the default; Enter and Esc too) or
+  **MODERN (WASD)**. The box lists what the modern layout moves, with the keys of your own keyboard: W A S D drive and
+  fly, and the Squadron Manager, Add vehicle, aircraft speed, gun height and brake keys, each with its old key. MODERN
+  is exactly the WASD switch above; 1998 KEYS changes nothing. It is asked once per profile and can be changed any
+  time under Input > KEYS. Only a profile with no progress anywhere and untouched factory keys is asked: returning
+  players, imported saves and profiles with any key of their own never are, and keep their keys. `UA_KEYS_ASK=0` turns
+  the question off.
+- **Desktop: Shift adds to route (Options > Input, off by default).** In 1998 a new Shift-click on the map after letting
+  go of Shift started a new route. With this option on, every Shift-click adds a stop at the end of the selected squad's route; the squad
+  drives the stops in order and the route is drawn on the map. A route holds 32 points (the game says when it is
+  full). Shift-clicking a squad that is attacking gives it a new route. A plain click still sends the squad straight
+  to one place. Routes are kept in saved games as they always were.
+- **Desktop: flight sticks, throttles and pedals.** Joysticks that are not game controllers now work, several at once
+  (a HOTAS stick and throttle, pedals, a wheel), plugged in before or during the game. Nothing moves until you move
+  it: idle devices, parked wheels and throttles never steer or drive on their own. Without setup the stick steers and
+  pitches, a twist or pedals add to steering, a throttle lever sets an aircraft's speed where you leave it (its
+  resting end = no thrust), the trigger fires and the hat aims; the throttle input you used last (lever or R1/L1) is
+  in charge. The new **STICK AND THROTTLE** page (*Options > Input*) binds every axis and button by moving it, with
+  invert, dead zone, response and "throttle lever" per axis, and shows conflicts. Bindings are kept per device. A
+  stick set up in `joyconf.txt` or chosen in `sdlJoy.txt` keeps its 1998 behaviour until you change it on the page.
+  VR and the Quest are unchanged.
+- **Invert the mouse and the controller's steering.** Invert mouse up/down, invert mouse left/right and invert
+  steering (controller), next to the vertical aim inverts on the Input page and the in-mission controller settings
+  page. All off by default.
+- **Desktop: Enemy commanders: 1998 or Smarter (Options > Game).** *1998* (the default) plays exactly as the
+  original game. *Smarter* turns on the newer enemy commander: it changes where the enemy sends its forces (fronts
+  where it already outnumbers you, sectors under pressure), not how many it has; campaign difficulty is untouched. It
+  applies from the next mission you start or load, is saved with your settings, and is single player only:
+  multiplayer always uses the 1998 commanders, so every player's game stays the same.
+- **Desktop: Edit tuning file (Options > Advanced graphics and display > Display and compatibility).** For
+  tinkerers: makes `ai-tuning.txt` in the game's folder from the example and opens it in your text editor (or its
+  folder, or shows the full path). Changes apply at the next mission, no restart needed. While the file exists it
+  decides, and Options shows *Custom (tuning file)*; clicking the switch then offers to rename the file to
+  `ai-tuning.off.txt` (never deleted). A broken value no longer stops the game: it is skipped or put back in range,
+  with a warning in the log.
+- **Desktop: TV mode (Options, under Display Resolution: *TV MODE: ON*).** For playing on a TV from the sofa: the
+  interface in a mission becomes as big as the 1998 layout allows (twice its pixel size on a 1080p TV, four times on
+  4K; about a third bigger than the normal *Auto* size), the small energy numbers use the larger font, and the whole
+  picture keeps a small margin from the screen edges, so a TV that cuts off its edges still shows everything. With a
+  controller, the stick or D-pad moves the pointer in the menus and the Paused menu, A clicks and B goes back. Its
+  honest limit: this is the biggest the 1998 layout allows, and on a big TV far away the text is still small; sit
+  closer or turn down the TV's zoom / overscan. Off by default; the menus change at once, a mission at its next start.
+- **Desktop: fit the game to your screen (Options > Advanced graphics and display > Display and compatibility).**
+  *Aspect*: **Auto** (the default: missions fill the screen as before; on screens wider than 16:9 the menus keep their
+  shape in the middle and the sides show a blurred, darkened copy of the menu picture instead of black bars),
+  *Stretch*, *Keep 4:3* (the whole picture in a centred 4:3 frame) or *Fill* (missions use the screen's own shape, no
+  stretching, so ultrawide works). *Interface size*: **Auto** or 1x / 1.5x / 2x / 3x, the size of the in-mission
+  interface (HUD, map, squad manager) on your real screen, whatever resolution is chosen. On Mac and Linux
+  *High-DPI* lets the game draw at a Retina or scaled display's real pixels (sharper, more work for the graphics
+  chip); off by default, it applies at the next start.
+- **More resolutions**: 16:10, ultrawide (2560x1080, 3440x1440, 3840x1600) and super-ultrawide (5120x1440,
+  5120x2160) sizes and your display's own modes; with High-DPI on, the list goes up to the screen's real pixel size.
+  The list follows the display the game is on. A resolution older versions don't have is saved so that going back
+  to an older version still opens at a size it knows, in the same windowed or full-screen mode.
+- **Desktop: View shape (Advanced graphics > Fog edge).** *Round (1998)*, the default in every preset: the view fades
+  out with the true distance from you, as in the original game. *Wide*: the fade of earlier versions, which reached
+  about 1.4 times farther at the sides of the screen. Applies at once.
+- **Desktop: View distance MAX** (33 sectors), used by the Ultra quality; FAR stays 25.
+- **Desktop: Import saves.** *Save/Load > IMPORT SAVES* brings your campaign profiles over from an old Urban Assault:
+  the 1998 CD game, the Metropolis Dawn package, a repack, OpenUA, or an older UA Reforged data folder on another
+  disk. Choose the folder (the game folder, its SAVE folder or one profile), see each profile with its play time,
+  missions won and date, and import the ones you want. They come in as copies: your old folder is only read, a
+  profile is never overwritten (a second *SDU7* becomes *SDU7 2*), and a damaged profile or save file is left out with
+  a plain reason. The folder can also be typed, pasted or dropped on the window.
+- **Desktop: one simple setup dialog.** The first start shows one dialog, *Get Urban Assault and play*: what it
+  downloads (2.1 GB with the new look), about how long that takes and how much free disk space it needs. *Download
+  and play* gets the game and the Reforge pack with one progress window and starts the game straight away. *I already
+  have the game* uses your own copy.
+- **Desktop: Help opens the How to play page.** Help on the title screen, in Options, F1 and the in-mission `?` open
+  the How to play page on the UA Reforged site in your browser. If no browser can be opened, the game shows the
+  address to type.
+- **Desktop: small updates for the Reforge pack.** When a new version of the Reforge pack comes out, players who
+  already have the pack are asked once at start-up and download only the files that changed (a few MB instead of
+  1.6 GB). Each update is signed with the UA Reforged update key. The new pack is built next to the current one and
+  every file is checked before it replaces the current pack in one step; if anything goes wrong (even a crash or a
+  power cut), the current pack stays as it was. New players still get the whole current pack.
+
+### Changed
+- **Desktop: Interface size Auto keeps the HUD readable at high resolutions.** At resolutions taller than 800 pixels
+  the map, energy bars and icon bar are enlarged (1.5x, 2x, 3x or 4x) to about the size they have at 1280 x 720,
+  instead of shrinking with the resolution. Up to 1280 x 720 / 1366 x 768 nothing changes. *Interface size: 1X* gives
+  one interface pixel per screen pixel (the old size).
+- **Desktop: the Reforged title screen** shows the 1998 painting and the worn 1998 wordmark with eight even buttons
+  (Cinema like the others) and easier-to-read captions. The 1998 look's title is unchanged.
+- **Desktop: the in-mission menu is called Paused** (*Game Menu* in multiplayer), with *Continue* first, the look rows
+  written as actions, *Send Feedback* and *Controller Settings*. The title screen says *Language* and *Cinema* and
+  shows the version. Some menu words are plainer: *Graphics device*, *Draw the sky*, *Swap left/right sound*.
+- **Desktop: Replaying a won mission: you choose.** Playing a mission you have already won still takes you to its
+  finished map, as in 1998, and now asks right away: *Replay from the start* or *Stay on the finished map* (Esc
+  stays). While you stay, the Paused menu has a *REPLAY FROM START* row. A replay from the start is practice: when it
+  ends, your campaign progress (technology, beam energy, score and play time) is exactly what it was before. The
+  fresh start is an idea from DroidUA. The Quest app keeps the 1998 behaviour.
+- **Mission time, overall time and the play time in the save list now match a stopwatch.** They ran 6 % or 8 % fast
+  and disagreed with each other. Only the shown time changed: the game speed and your saved times are the same.
+- **Desktop: the F10 hint no longer slows the game** (it is drawn once and reused).
+- **Desktop: a big map no longer costs frame rate with Sharpening on.** The map is only drawn again when something
+  on it changes, and its moving units up to 30 times a second (with a big map on a 1080p screen: about two to four
+  times faster in our tests). Orders, waypoints and units appearing or disappearing still show at once.
+- **Desktop: the Squadron manager, the messages, the menus and the tool bar cost less with Sharpening on.** Like the
+  map, each one is only drawn again when something in it changes, and in that same frame, so selecting, scrolling
+  and live numbers still show at once.
+- **Desktop: Sharpening Off is faster too.** Only the parts of the classic interface layer that hold something are
+  sent to the graphics card. The picture is the same.
+- **Desktop: clearer launcher messages.** A failed download, a full disk or a file that could not be saved now says
+  what really went wrong (connection, disk space, or this computer) with a *Get help* button. The free disk space is
+  checked once, before anything downloads, and counts what is already downloaded. A download that cannot be unpacked
+  is kept unless it is really damaged, and a problem with the Reforge pack never stops the game: it starts with the
+  1998 look.
+- **Windows: the installer no longer asks about shortcuts**: a new install makes the Start menu and desktop
+  shortcuts; an update leaves your desktop as you had it. If Windows Security removed or blocked the game file, the
+  launcher says so and shows how to restore it.
+- **Windows: the program files say who made them.** The engine and `UA Reforged.exe` carry version information
+  (UA Reforged, Amelia Aura, GPL-2.0, the source address), a standard Windows manifest and a real build date. Every
+  Windows release is now checked with Microsoft Defender before it is published (0.8.5 was briefly flagged by a false
+  alarm that newer Defender signatures no longer give).
+- **A tuning file no longer applies in multiplayer** (change from 0.8.5): every player there plays the 1998
+  commanders, so both players see the same game.
+
+### Fixed
+- **Boxes and lists drawn over a menu now hide the menu text under them** (the Cinema list, the resolution question
+  and other boxes showed the labels of the page underneath), and the Cinema page no longer has a red title bar.
+  Long lines in the question boxes and in the STICK AND THROTTLE / CONTROLLER BUTTONS messages are split to fit
+  instead of being cut off in the 1998 look's wider font.
+- **Damaged mission saves are refused instead of crashing the game.** A mission save, restart file or won end state
+  that the game cannot read is no longer offered by *Load Mission*, *Restart* or the in-mission *Load*; one that fails
+  while loading brings back the campaign map with a message, and a damaged won end state starts the mission fresh as
+  a practice replay.
+- **Your progress is safe when saving fails.** Every save (profile, mission save, restart and won-mission files) is
+  built completely first and then put in place in one step, so a save that fails part way (full disk, file in use,
+  read-only folder) can no longer leave a profile empty or cut short. If a save cannot be written, the game says why
+  and keeps your last good save. Quitting with an unsaved profile keeps the menu up and tells you (Quit again leaves
+  anyway).
+- **Desktop: Options > Input > Reset Defaults in German and Russian** gives the real 1998 keys again.
+- **Mission messages no longer cover the map window.** Messages such as the F10 tip now start beside an open map,
+  squadron or message window, or below it when there is no room.
+- **Helicopter rotors no longer glow.** With the Reforge pack, spinning rotors are a faint translucent blur like the
+  1998 rotors, and Glow leaves them alone. The 1998 look is unchanged.
+- **Desktop: crooked, blurry interface icons with Sharpening on** at the screen's own resolution: the sharp interface
+  is now scaled down smoothly.
+- **Desktop: View distance works on its own.** A view distance you pick in this version applies even with the
+  original game's *Far view* option off. Profiles from earlier versions and the presets keep the view they had until
+  you pick one.
+- **Multiplayer on very large maps: no more units jumping across the map** (positions wrapped around on maps wider or
+  deeper than about 54 sectors).
+- **Linux: Help and Report a bug show the address when the browser cannot be opened** (on a desktop without
+  `xdg-open` they did nothing), and the launcher's *Get help* buttons do the same.
+- **Windows: the engine log reaches `engine.log` line by line again**, so the last lines before a crash are no longer
+  lost.
+
 ## [0.8.5] - Desktop - 2026-11-24
 
 ### Added
@@ -179,7 +468,8 @@ The first public release of the desktop apps.
   SmartScreen needs *Run anyway*.
 - Intel Macs and Linux are not supported in this release.
 
-[Unreleased]: https://github.com/ameliaaura/uareforged/compare/v0.8.5...HEAD
+[Unreleased]: https://github.com/ameliaaura/uareforged/compare/v0.8.7...HEAD
+[0.8.7]: https://github.com/ameliaaura/uareforged/releases/tag/v0.8.7
 [0.8.5]: https://github.com/ameliaaura/uareforged/releases/tag/v0.8.5
 [0.8.4]: https://github.com/ameliaaura/uareforged/releases/tag/v0.8.4
 [0.8.3]: https://github.com/ameliaaura/uareforged/releases/tag/v0.8.3

@@ -3,9 +3,11 @@
 
 #include "includes.h"
 #include "yw.h"
+#include "game_clock.h"
 #include "yw_internal.h"
 #include "lstvw.h"
 #include "font.h"
+#include "look_switch.h"
 #include "env.h"
 
 extern GuiList stru_5C91D0;
@@ -1717,7 +1719,7 @@ void yw_DebriefRenderTime(NC_STACK_ypaworld *yw, TBriefengScreen *brf, CmdStream
         v30[0].flags = 36;
         v30[0].fontID = 15;
 
-        int v12 = brf->LastFrameTimeStamp / 1024;
+        int v12 = GameClock::DisplaySeconds(brf->LastFrameTimeStamp, 1024); // game_clock.h
 
         v30[1].txt = fmt::sprintf("%02d:%02d:%02d", v12 / 60 / 60, v12 / 60 % 60, v12 % 60);
         v30[1].fontID = 15;
@@ -1741,7 +1743,7 @@ void yw_DebriefRenderTime(NC_STACK_ypaworld *yw, TBriefengScreen *brf, CmdStream
         a4a[0].flags = 36;
         a4a[0].fontID = 15;
 
-        int v19 = brf->LastFrameTimeStamp / 1024;
+        int v19 = GameClock::DisplaySeconds(brf->LastFrameTimeStamp, 1024);
 
         a4a[1].txt = fmt::sprintf("%02d:%02d:%02d", v19 / 60 / 60, v19 / 60 % 60, v19 % 60);
         a4a[1].width = a4 * 0.3;
@@ -1763,7 +1765,7 @@ void yw_DebriefRenderTime(NC_STACK_ypaworld *yw, TBriefengScreen *brf, CmdStream
         a4a[0].postfixChar = 0;
         a4a[0].fontID = 15;
 
-        v19 = (brf->LastFrameTimeStamp + brf->StatsGlobal[yw->_playerOwner].ElapsedTime) / 1024;
+        v19 = GameClock::DisplaySeconds((uint64_t)brf->LastFrameTimeStamp + (uint32_t)brf->StatsGlobal[yw->_playerOwner].ElapsedTime, 1024);
 
         a4a[1].txt = fmt::sprintf("%02d:%02d:%02d", v19 / 60 / 60, v19 / 60 % 60, v19 % 60);
         a4a[1].fontID = 15;
@@ -1993,6 +1995,7 @@ void yw_DebriefRunDebrief(NC_STACK_ypaworld *yw, TInputState *struc, TBriefengSc
     uint32_t lastFrameTimeStamp = 0;
 
     GFX::Engine.ProcessDrawSeq(cmdbuf);
+    LookSwitch::DrawWinTip(yw); // once per profile: F10 shows the battle in the other look
 
     int v26 = 0;
     

@@ -121,6 +121,9 @@ namespace HDTex
     // 1 = modern pilot (hd-textures/ui-modern/ pictures + an OFL UI font).
     // gfxLevel("UISTYLE", 0), read once; only honoured at UI >= 2.
     int  UiStyle();
+    // The Reforged menu style's title picture (src/title_picture.h) is composed at load and the title buttons
+    // are spaced evenly: true at UI >= 2 with STYLE MODERN unless UA_TITLELOOK=0 (never on the Quest). Read once (logs which).
+    bool TitlePictureOn();
     // Background-picture twin directories to search, best first, for this run's
     // UI level/style (empty below UI 2). Each holds art_<w>x<h>_<fnv1a>.png.
     const std::vector<std::string> &UiArtDirs();
@@ -129,6 +132,13 @@ namespace HDTex
     // via UA_UI_DIR, so the game dir shared with other launchers is never touched). UA_UI_DIR is
     // only read at UI >= 1; at UI 0 this is "hd-textures/" with no env read (the 1998 path).
     const std::string &UiRoot();
+    // The interface the graphics settings ask for now (UI / UISTYLE, e.g. after a LOOK change) is not the one
+    // this run loaded (read once per run): only a restart shows it. Levels that draw the same (UI 3 without a
+    // 4x pack = UI 2, the style below UI 2, any level without a pack) count as the same.
+    // styleOnly: only a change of the art (1998 sheets <-> the pack, classic <-> modern) counts, not its sharpness.
+    bool UiRestartPending(bool styleOnly = false);
+    // the same for an interface level / style given (Options > Graphics, before OK applies them)
+    bool UiRestartPendingFor(int lv, int st, bool styleOnly = false);
 
     // ---- Wall signatures ("Wall Signatures" checkbox) ----------------------
     // The HD city-wall sheets shrttwnd/fhrttwnd carried the TerraTools artists'

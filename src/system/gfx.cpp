@@ -1,12 +1,16 @@
+#include "../dev_input.h"
 #include "../reforge_fx.h"
+#include "../newcomer.h"
 #include "../reforge_sky.h"
 #include "../reforge_trails.h"
 #include "../gfxsettings.h"
+#include "../display_layout.h"
 #include "../fmtlib/printf.h"
 #include "glapi.h"
 #ifdef UA_VR_ENABLED
 #include "../vr/vr.h" // perf sub-timers
 #endif
+#include "../common/inorder.h"
 #include <SDL2/SDL_image.h>
 
 #if defined(__APPLE__) && defined(__MACH__)
@@ -24,6 +28,11 @@
 #include <condition_variable>
 #include <atomic>
 #include "gfx.h"
+#include "../display_modes.h"
+#include "../render_scale.h"
+#include "../screen_sync.h"
+#include "../frame_limit.h"
+#include "fade_shape.h"
 #include "../game_clock.h"
 #include "gfx_glow.h"
 #include "atmos.h"
@@ -34,6 +43,8 @@
 
 extern std::atomic<int> g_statsShaderFailures; // main.cpp (anonymous usage stats)
 #include "../gui/root.h"
+#include "../title_picture.h"
+#include "../backdrop.h"
 #include "../bitmap.h"
 #include "../ilbm.h"
 #include "../log.h"
@@ -42,6 +53,16 @@ extern std::atomic<int> g_statsShaderFailures; // main.cpp (anonymous usage stat
 #include "glfuncs.h"
 #include "tform.h"
 #include "perf.h"
+
+// Every SDL blit of this file goes through these: a blit into the 2D layer with a blend mode other than
+// NONE is destination-dependent, and the tiles it touched are never composed by the window/map reuse
+// (GFXEngine::NoteBlit). They behave exactly like SDL_UpperBlit / SDL_UpperBlitScaled otherwise.
+namespace GFX { int UaBlit(SDL_Surface *s, const SDL_Rect *sr, SDL_Surface *d, SDL_Rect *dr);
+                int UaBlitScaled(SDL_Surface *s, const SDL_Rect *sr, SDL_Surface *d, SDL_Rect *dr); }
+#undef SDL_BlitSurface
+#define SDL_BlitSurface GFX::UaBlit
+#undef SDL_BlitScaled
+#define SDL_BlitScaled GFX::UaBlitScaled
 
 namespace GFX
 {   
@@ -162,18 +183,14 @@ static void TexImageFromSurface(SDL_Surface *s, GLenum fmt, GLenum type)
 
 bool TRenderNode::CompareSolid(TRenderNode *a, TRenderNode *b)
 {
-    if ( !a->Mesh )
-        return true;
-    
-    if ( !b->Mesh )
-        return false;
-    
-    return a->Tex < b->Tex;
+    // grouped by texture (common/inorder.h); queued nodes always have a mesh
+    return Common::TexOrderLess(a, b);
 }
 
 bool TRenderNode::CompareTransparent(TRenderNode* a, TRenderNode* b)
 {
-    return a->Distance > b->Distance;
+    // back to front, NaN distances last (common/inorder.h)
+    return Common::DistanceOrderGreater(a, b);
 }
 
 bool TRenderNode::CompareDistance(TRenderNode* a, TRenderNode* b)
@@ -306,6 +323,16 @@ void out_yes_no_status(const char *filename, int val)
     }
 }
 
+int GFXEngine::TextWidth(const std::string &text)
+{
+    if ( !_font.ttfFont )
+        return -1;
+    int cx = 0, cy = 0;
+    if ( TTF_SizeUTF8(_font.ttfFont, text.c_str(), &cx, &cy) != 0 )
+        return -1;
+    return cx;
+}
+
 void GFXEngine::DrawTextEntry(const ScreenText *txt)
 {
     if ( _font.ttfFont )
@@ -411,6 +438,8 @@ void GFXEngine::DrawTextEntry(const ScreenText *txt)
                     hiDst = Screen();
                     hsx = hsy = (double)_uiScale;
                 }
+                if ( !hiDst && (TextSurface || UiScale() > 1) )
+                    _drawFail = true;   // the hi-res font could not be made: the classic fallback is not what a good frame shows
 
                 if ( hiDst )
                 {
@@ -453,14 +482,18 @@ void GFXEngine::DrawTextEntry(const ScreenText *txt)
                             dst.h = (int)((ly + h1) * sy + 0.5) - dst.y;
                             if ( SDL_Surface *strip = HiTextStripFor(txt->string, clr, dst.w, dst.h, hiDst->format->format) )
                             {
-                                SDL_BlitSurface(strip, NULL, hiDst, &dst);
+                                if ( SDL_BlitSurface(strip, NULL, hiDst, &dst) < 0 )
+                                    _drawFail = true;
                                 continue;
                             }
                         }
 
-                        SDL_Surface *hi = TTF_RenderUTF8_Blended(_font.ttfFontHi, txt->string.c_str(), clr);
+                        SDL_Surface *hi = DrawFailAid(DRAWFAIL_GLYPH) ? NULL : TTF_RenderUTF8_Blended(_font.ttfFontHi, txt->string.c_str(), clr);
                         if (!hi)
+                        {
+                            _drawFail = true;   // this pass is missing: a retained window or map must not keep this drawing
                             continue;
+                        }
 
                         SDL_SetSurfaceBlendMode(hi, SDL_BLENDMODE_BLEND);
 
@@ -475,7 +508,8 @@ void GFXEngine::DrawTextEntry(const ScreenText *txt)
 
                         if ( hiDst == ScreenSurface )
                             MarkScreen(dst);
-                        SDL_BlitScaled(hi, NULL, hiDst, &dst);
+                        if ( SDL_BlitScaled(hi, NULL, hiDst, &dst) < 0 )
+                            _drawFail = true;
                         SDL_FreeSurface(hi);
                     }
 
@@ -505,7 +539,9 @@ void GFXEngine::DrawTextEntry(const ScreenText *txt)
 
                 SDL_Surface *tmp;
 
-                if (_solidFont)
+                if ( DrawFailAid(DRAWFAIL_GLYPH) )
+                    tmp = NULL;
+                else if (_solidFont)
                 {
                     tmp = TTF_RenderUTF8_Solid(_font.ttfFont, txt->string.c_str(), clr);
                     SDL_SetSurfaceBlendMode(tmp, SDL_BLENDMODE_NONE);
@@ -515,7 +551,9 @@ void GFXEngine::DrawTextEntry(const ScreenText *txt)
                     tmp = TTF_RenderUTF8_Blended(_font.ttfFont, txt->string.c_str(), clr);
                     SDL_SetSurfaceBlendMode(tmp, SDL_BLENDMODE_BLEND);
                 }
-                
+                if ( !tmp )
+                    _drawFail = true;
+
                 if (tmp)
                 {
                     SDL_Rect want;
@@ -524,8 +562,9 @@ void GFXEngine::DrawTextEntry(const ScreenText *txt)
                     want.x = p1 + 2;
                     want.y = v10 + 1;
 
-                    SDL_BlitSurface(tmp, NULL, Screen(), &want);
-                    MarkScreen(want);
+                    MarkScreen(want);   // before the write (the retained map region clears on first mark)
+                    if ( SDL_BlitSurface(tmp, NULL, Screen(), &want) < 0 )
+                        _drawFail = true;
 
                     clr.a = 255;
                     clr.r = _font.r;
@@ -539,22 +578,27 @@ void GFXEngine::DrawTextEntry(const ScreenText *txt)
                     else
                     {
                         SDL_FreeSurface(tmp);
-                        tmp = TTF_RenderUTF8_Blended(_font.ttfFont, txt->string.c_str(), clr);
-                        SDL_SetSurfaceBlendMode(tmp, SDL_BLENDMODE_BLEND);
+                        tmp = DrawFailAid(DRAWFAIL_GLYPH) ? NULL : TTF_RenderUTF8_Blended(_font.ttfFont, txt->string.c_str(), clr);
+                        if ( tmp )
+                            SDL_SetSurfaceBlendMode(tmp, SDL_BLENDMODE_BLEND);
                     }
 
-                    want.w = tmp->w;
-                    want.h = tmp->h;
-                    want.x = p1 + 1;
-                    want.y = v10;
+                    if ( tmp )
+                    {
+                        want.w = tmp->w;
+                        want.h = tmp->h;
+                        want.x = p1 + 1;
+                        want.y = v10;
 
-                    SDL_BlitSurface(tmp, NULL, Screen(), &want);
-                    MarkScreen(want);
-                    SDL_FreeSurface(tmp);
-
-
-                    SDL_SetClipRect(Screen(), NULL);
+                        MarkScreen(want);   // before the write (the retained map region clears on first mark)
+                        if ( SDL_BlitSurface(tmp, NULL, Screen(), &want) < 0 )
+                            _drawFail = true;
+                        SDL_FreeSurface(tmp);
+                    }
+                    else
+                        _drawFail = true;   // (the coloured pass could not be rendered; it used to be read anyway)
                 }
+                SDL_SetClipRect(Screen(), NULL);   // also when a render failed (the clip used to stay installed)
             }
         }
     }
@@ -650,6 +694,7 @@ void GFXEngine::DrawScreenText()
     _font.g = 255;
     _font.b = 0;
 
+
     for ( std::list<ScreenText *>::iterator it = _font.entries.begin(); it != _font.entries.end(); it++ )
     {
         DrawTextEntry(*it);
@@ -724,6 +769,7 @@ int GFXEngine::LoadFontByDescr(const std::string &fontname)
 
     _font.height = height;
     _font.face = facename;
+    _uiArtGen++;
     _font.ttfFont = System::LoadFont(facename, height);
 
     if ( _font.ttfFont )
@@ -785,36 +831,7 @@ size_t GFXEngine::windd_func0(IDVList &stak)
 
     _solidFont = System::IniConf::GfxSolidFont.Get<bool>();
 
-    // An off-screen window is never composited, so a vsynced SDL_GL_SwapWindow
-    // waits for a vblank that never arrives and the frame loop crawls
-    // (measured: <300 frames in 30s). Hidden mode therefore runs unsynced.
-    int vsync = System::WindowHidden() ? 0 : System::IniConf::GfxVsync.Get<int>();
-
-    switch( vsync )
-    {
-        case 0:
-            SDL_GL_SetSwapInterval(0);
-            break;
-
-        default:
-        case 1:
-            SDL_GL_SetSwapInterval(1);
-            break;
-
-        case 2:
-            {
-                if ( SDL_GL_SetSwapInterval(-1) == -1)
-                    SDL_GL_SetSwapInterval(1);
-            }
-            break;
-    }
-
-    fpsLimitter(System::IniConf::GfxMaxFps.Get<int>());
-
-    // Dev/perf aid: UA_MAXFPS=<n> overrides gfx.maxfps for this run only
-    // (0 = uncapped), without touching the shared config file.
-    if ( const char *mf = getenv("UA_MAXFPS") )
-        fpsLimitter(atoi(mf));
+    ApplyFramePacing();
 
     LoadFontByDescr("MS Sans Serif,12,400,0");
 
@@ -841,6 +858,8 @@ bool GFXEngine::SetResVariables(Common::Point res)
 size_t GFXEngine::func0(IDVList &stak)
 {
     System::IniConf::ReadFromNucleusIni();
+    ResolveDisplayLayoutEnv();
+    _aspectApplied = _aspectMode;
 
     if ( !windd_func0(stak) )
         return 0;
@@ -877,6 +896,14 @@ void GFXEngine::UpdateAspectCorrection()
     Common::Point real = System::GetResolution();
     if (!real)
         real = _resolution;
+    else if ( FrameBoxed() )
+    {
+        // Keep 4:3 / Fill / TV mode: the 3D view is the frame box, not the whole drawable.
+        int bx, by, bw, bh;
+        FrameBox(&bx, &by, &bw, &bh);
+        if ( bw > 0 && bh > 0 )
+            real = Common::Point(bw, bh);
+    }
 
     if ( (float)real.x / (float)real.y >= 1.4 )
     {
@@ -1112,6 +1139,37 @@ static void uiBlitScaled(SDL_Surface *src, SDL_Rect *srcR, SDL_Surface *dst, SDL
 }
 
 
+// The title picture of the Reforged menu style (src/title_picture.h): composed once, when the modern twin of
+// the 1998 title painting loads, from that twin and the classic twin at the same density. Returns the new
+// surface (RGBA) or NULL (then the baked modern picture is used). Logs the time it took.
+static SDL_Surface *uiTitleCompose(SDL_Surface *modern, const std::string &classicPath)
+{
+    const uint64_t t0 = SDL_GetPerformanceCounter();
+    SDL_Surface *craw = IMG_Load(classicPath.c_str());
+    if ( !craw )
+        return NULL;
+    SDL_Surface *res = NULL;
+    SDL_Surface *m = SDL_ConvertSurfaceFormat(modern, SDL_PIXELFORMAT_RGBA32, 0);
+    SDL_Surface *c = SDL_ConvertSurfaceFormat(craw, SDL_PIXELFORMAT_RGBA32, 0);
+    SDL_FreeSurface(craw);
+    if ( m && c && c->w == m->w && c->h == m->h && m->w * 3 == m->h * 4 )
+    {
+        res = SDL_CreateRGBSurfaceWithFormat(0, m->w, m->h, 32, SDL_PIXELFORMAT_RGBA32);
+        if ( res )
+            TitlePicture::Compose((const uint8_t *)m->pixels, m->pitch, (const uint8_t *)c->pixels, c->pitch,
+                                  m->w, m->h, (uint8_t *)res->pixels, res->pitch);
+    }
+    else if ( m && c )
+        fmt::printf("title picture: %s is %dx%d, the modern twin %dx%d - keeping the baked picture\n",
+                    classicPath, c->w, c->h, m->w, m->h);
+    if ( m ) SDL_FreeSurface(m);
+    if ( c ) SDL_FreeSurface(c);
+    if ( res )
+        fmt::printf("title picture: composed %dx%d in %.1f ms (once, at load)\n", res->w, res->h,
+                    (SDL_GetPerformanceCounter() - t0) * 1000.0 / SDL_GetPerformanceFrequency());
+    return res;
+}
+
 // UI graphics, UI level >= 2: a background picture's hi-density twin. The 2D
 // pictures (shell menus, campaign map, briefing/debrief backgrounds, loading
 // art) are 640x480-class palette paintings that uiBlitScaled() resamples
@@ -1153,7 +1211,23 @@ static SDL_Surface *uiArtFor(ResBitmap *bm, SDL_Surface *like, int *k)
                 const int kx = raw->w / src->w;
                 if ( kx >= 2 && kx <= 6 && raw->w == src->w * kx && raw->h == src->h * kx )
                 {
-                    SDL_Surface *cv = SDL_ConvertSurfaceFormat(raw, like->format->format, 0);
+                    SDL_Surface *cv = NULL;
+                    const size_t mpos = path.find("ui-modern/");
+                    if ( HDTex::TitlePictureOn() && base == "art_640x480_9782a39a.png" && mpos != std::string::npos )
+                    {
+                        // the classic twin at the same density: ui-modern/art4/ -> ui-art4/, ui-modern/art/ -> ui-art/
+                        const std::string cpath = path.substr(0, mpos) + "ui-" + path.substr(mpos + 10);
+                        SDL_Surface *tl = HDTex::FileExists(cpath) ? uiTitleCompose(raw, cpath) : NULL;
+                        if ( tl )
+                        {
+                            cv = SDL_ConvertSurfaceFormat(tl, like->format->format, 0);
+                            SDL_FreeSurface(tl);
+                        }
+                        else
+                            fmt::printf("title picture: no classic twin %s - keeping the baked picture\n", cpath);
+                    }
+                    if ( !cv )
+                        cv = SDL_ConvertSurfaceFormat(raw, like->format->format, 0);
                     if ( cv )
                     {
                         uint8_t am = 255;
@@ -1285,6 +1359,7 @@ size_t GFXEngine::raster_func200(const Common::FLine &arg)
 
 size_t GFXEngine::raster_func201(const Common::Line &l)
 {
+    VHash(&l, sizeof(l));   // (UA_WIN_VERIFY: the map's drawing)
     sub_420EDC( Common::Line( _field_54c + l.x1
                             , _field_550 + l.y1
                             , _field_54c + l.x2
@@ -1319,6 +1394,8 @@ size_t GFXEngine::raster_func202(rstr_arg204 *arg)
     // 640x480 and then by the GL_LINEAR screen quad).
     MarkScreen(dst);
     uiBlitArt(arg->pbitm, &src, Screen(), &dst, n);
+    if ( r2.left <= 0 && r2.top <= 0 && r2.right >= _resolution.x && r2.bottom >= _resolution.y )
+        NoteBackdrop(arg->pbitm);   // a full-screen picture: the menus' side fill uses it
 
     return 1;
 }
@@ -1336,6 +1413,7 @@ size_t GFXEngine::raster_func204(rstr_arg204 *arg)
     r2.top    = _field_558 * (arg->float14.top    + 1.0);
     r2.right  = _field_554 * (arg->float14.right  + 1.0);
     r2.bottom = _field_558 * (arg->float14.bottom + 1.0);
+    const bool fullScreen = r2.left <= 0 && r2.top <= 0 && r2.right >= _resolution.x && r2.bottom >= _resolution.y;
     
     if ( _clip.IsIntersects(r2) )
     {
@@ -1369,6 +1447,8 @@ size_t GFXEngine::raster_func204(rstr_arg204 *arg)
         SDL_Rect dst = Common::Rect(r2.left * n, r2.top * n, r2.right * n, r2.bottom * n);
         MarkScreen(dst);
         uiBlitArt(arg->pbitm, &src, Screen(), &dst, n);
+        if ( fullScreen )
+            NoteBackdrop(arg->pbitm);   // a full-screen picture (campaign map, briefing): the menus' side fill
     }
 
     return 1;
@@ -1468,13 +1548,15 @@ void GFXEngine::SetRenderStates(int setAll)
             _vboStatesChanged = true;
         }
         
+        // Fog.x / AlphaFog.x: 0 off, 1 fade by view depth, 2 by true distance (View shape, gfx.h _fogFlag)
         if ((forceSetShader || (newStates->Fog != _lastStates.Fog) ||
             (newStates->FogLength != _lastStates.FogLength) ||
-            (newStates->FogStart != _lastStates.FogStart)) )
+            (newStates->FogStart != _lastStates.FogStart) ||
+            (newStates->Fog && _vboStatesBlock.Fog != _fogFlag)) )
         {
             if (newStates->Fog)
             {
-                _vboStatesBlock.Fog = 1.0;
+                _vboStatesBlock.Fog = _fogFlag;
                 _vboStatesBlock.FogStart = newStates->FogStart;
                 _vboStatesBlock.FogLength = newStates->FogLength;
             }
@@ -1487,11 +1569,12 @@ void GFXEngine::SetRenderStates(int setAll)
         
         if ((forceSetShader || (newStates->AFog != _lastStates.AFog) ||
             (newStates->AFogLength != _lastStates.AFogLength) ||
-            (newStates->AFogStart != _lastStates.AFogStart)) )
+            (newStates->AFogStart != _lastStates.AFogStart) ||
+            (newStates->AFog && _vboStatesBlock.AFog != _fogFlag)) )
         {
             if (newStates->AFog)
             {
-                _vboStatesBlock.AFog = 1.0;
+                _vboStatesBlock.AFog = _fogFlag;
                 _vboStatesBlock.AFogStart = newStates->AFogStart;
                 _vboStatesBlock.AFogLength = newStates->AFogLength;
             }
@@ -2149,17 +2232,30 @@ void GFXEngine::QueueRenderMesh(TRenderNode *nod)
         _renderSolidList.push_back(nod);
 }
 
+// Render queues are vectors sorted with std::stable_sort (the old std::list sort
+// was stable too, so the draw order is unchanged); they keep their capacity
+// between frames instead of allocating one list node per queued mesh.
+// Vector queues + stable sort as in DroidUA (eightiesjapan), GPL-2.
+void GFXEngine::DrainQueue(std::vector<TRenderNode *> &queue, bool glow)
+{
+    // Indexed with a live size: a node queued while drawing is still drawn,
+    // as with the old front()/pop_front() loop.
+    for (size_t i = 0; i < queue.size(); i++)
+    {
+        TRenderNode *node = queue[i];
+        if (glow)
+            GlowPass::Collect( node );
+        RenderNode( node );
+    }
+    queue.clear();
+}
+
 void GFXEngine::Rasterize(uint32_t RasterEtapes)
 {
     if (RasterEtapes & RASTER_SKY)
     {
-        _renderSkyBoxList.sort(TRenderNode::CompareSolid);
-        
-        while(!_renderSkyBoxList.empty())
-        {
-            RenderNode( _renderSkyBoxList.front() );
-            _renderSkyBoxList.pop_front();
-        }
+        std::stable_sort(_renderSkyBoxList.begin(), _renderSkyBoxList.end(), TRenderNode::CompareSolid);
+        DrainQueue(_renderSkyBoxList, false);
     }
     
     if (RasterEtapes & RASTER_SOLID)
@@ -2167,46 +2263,30 @@ void GFXEngine::Rasterize(uint32_t RasterEtapes)
         if (_shadowWorld) // reforge shadows: world frame, level > 0 only
             ShadowPass();
 
-        _renderSolidList.sort(TRenderNode::CompareSolid);
-        
-        while(!_renderSolidList.empty())
-        {
-            RenderNode( _renderSolidList.front() );
-            _renderSolidList.pop_front();
-        }
+        std::stable_sort(_renderSolidList.begin(), _renderSolidList.end(), TRenderNode::CompareSolid);
+        DrainQueue(_renderSolidList, false);
     }
     
     if (RasterEtapes & RASTER_ZEROTR)
     {
-        _renderZeroTracyList.sort(TRenderNode::CompareSolid);
-        
-        while(!_renderZeroTracyList.empty())
-        {
-            RenderNode( _renderZeroTracyList.front() );
-            _renderZeroTracyList.pop_front();
-        }
+        std::stable_sort(_renderZeroTracyList.begin(), _renderZeroTracyList.end(), TRenderNode::CompareSolid);
+        DrainQueue(_renderZeroTracyList, false);
     }
     
     if (RasterEtapes & RASTER_LUMATR)
     {
-        _renderLumaTracyList.sort(TRenderNode::CompareTransparent);
-        
-        while(!_renderLumaTracyList.empty())
-        {
-            GlowPass::Collect( _renderLumaTracyList.front() );
-            RenderNode( _renderLumaTracyList.front() );
-            _renderLumaTracyList.pop_front();
-        }
+        std::stable_sort(_renderLumaTracyList.begin(), _renderLumaTracyList.end(), TRenderNode::CompareTransparent);
+        DrainQueue(_renderLumaTracyList, true);
     }
 }
 
 
 void GFXEngine::RasterizePasses(int passes, const std::function<void(int)> &before, const std::function<void(int)> &after)
 {
-    _renderSkyBoxList.sort(TRenderNode::CompareSolid);
-    _renderSolidList.sort(TRenderNode::CompareSolid);
-    _renderZeroTracyList.sort(TRenderNode::CompareSolid);
-    _renderLumaTracyList.sort(TRenderNode::CompareTransparent);
+    std::stable_sort(_renderSkyBoxList.begin(), _renderSkyBoxList.end(), TRenderNode::CompareSolid);
+    std::stable_sort(_renderSolidList.begin(), _renderSolidList.end(), TRenderNode::CompareSolid);
+    std::stable_sort(_renderZeroTracyList.begin(), _renderZeroTracyList.end(), TRenderNode::CompareSolid);
+    std::stable_sort(_renderLumaTracyList.begin(), _renderLumaTracyList.end(), TRenderNode::CompareTransparent);
 
     // reforge shadows - one shadow map per frame for both eyes. Rasterize() runs this before its solid
     // list; the map is view-independent (camera-relative world, the centre eye's pose: the eye offset only
@@ -2289,6 +2369,8 @@ void GFXEngine::SetVRClipPlanes(const float *planes16)
 
 void GFXEngine::raster_func207(int id, TileMap *t)
 {
+    if ( _tiles[id] != t )
+        _uiArtGen++;   // window keys (WinSlot) never reuse a drawing made with another sheet
     _tiles[id] = t;
 }
 
@@ -2312,6 +2394,15 @@ int GFXEngine::raster_func208(TileMap *t)
 
 void GFXEngine::ProcessDrawSeq(const CmdStream &drawSeq, const CmdIncludes *includes)
 {
+#ifdef UA_TEST_HOOKS
+    if ( _vHashOn )
+    {
+        VHash(drawSeq.data(), drawSeq.size());
+        if ( includes )
+            for (const CmdStream *inc : *includes)
+                inc ? VHash(inc->data(), inc->size()) : VHash("", 1);
+    }
+#endif
     struct CmdStkEntr
     {
         const CmdStream &seq;
@@ -2395,7 +2486,9 @@ void GFXEngine::ProcessDrawSeq(const CmdStream &drawSeq, const CmdIncludes *incl
             // destination are multiplied by the SAME factor, edge to edge, so
             // DrawFill's repeat maths (dw/sw, dw%sw, the sh row wrap) comes out
             // identical - the pattern is the classic one at uiN x the density.
-            SDL_Surface *sheet = UiSheetFor(tile);
+            SDL_Surface *sheet = DrawFailAid(DRAWFAIL_SHEET) ? NULL : UiSheetFor(tile);
+            if ( !sheet && uiN > 1 )
+                _drawFail = true;   // the hi-density sheet could not be made: a 1x fallback is drawn
 
             if ( sheet )
             {
@@ -2626,6 +2719,7 @@ void GFXEngine::raster_func210(const Common::FRect &arg)
 
 void GFXEngine::raster_func211(const Common::Rect &arg)
 {
+    VHash(&arg, sizeof(arg));
     _clip = Common::Rect(   _field_54c + arg.left,
                             _field_550 + arg.top,
                             _field_54c + arg.right,
@@ -2661,6 +2755,7 @@ void GFXEngine::EndScene()
 
 size_t GFXEngine::raster_func217(SDL_Color color)
 {
+    VHash(&color, sizeof(color));
     //if ( !ColorCmp(color, Color(255, 255, 255, 255) ) )
     _field_4 = color;
 
@@ -2840,9 +2935,19 @@ void GFXEngine::BeginFrame()
         _statClearMs += (SDL_GetPerformanceCounter() - tClear0) * 1000.0 / SDL_GetPerformanceFrequency();
 
     ClearTextLayer();
+    _bdFrameSet = false;   // the menus' side fill: this frame's picture is noted as it is drawn
     
     Common::Point scrSz = System::GetResolution();
     glViewport(0, 0, scrSz.x, scrSz.y);
+    // Aspect Keep 4:3 / Fill: the 3D view in the same box as the 2D layer (the
+    // clear below still covers the whole drawable, so the bars are black).
+    bool boxed3D = false;
+    int fbX = 0, fbY = 0, fbW = scrSz.x, fbH = scrSz.y;
+    if ( FrameBoxed() )
+    {
+        FrameBox(&fbX, &fbY, &fbW, &fbH);
+        boxed3D = (fbW != scrSz.x || fbH != scrSz.y);
+    }
     
     bool saved = _states.Zwrite;
     
@@ -2864,6 +2969,9 @@ void GFXEngine::BeginFrame()
     
     _states.Zwrite = saved;
     SetRenderStates(0);
+
+    if ( boxed3D ) // GL counts y from the bottom: the bottom bar's height
+        glViewport(fbX, scrSz.y - fbY - fbH, fbW, fbH);
     
 #ifndef UA_GLES
     if (!_vbo)
@@ -2876,6 +2984,167 @@ void GFXEngine::BeginFrame()
     _states.Prog = _stdShaderProg;
 }
 
+// ---------------------------------------------------------------------------
+// The menus' side fill (src/backdrop.h). With the menu frame boxed (Aspect AUTO on a screen wider than 1.8:1,
+// KEEP 4:3, FILL) the bars beside it show the screen's own background picture instead of black: the first
+// full-screen picture the shell drew this frame (title, Options and its pages, Input, Save/Load, Cinema,
+// Language, campaign map, briefing / debriefing). BLUR (default): the picture covers the screen, centre-
+// cropped, blurred and shaded (src/backdrop.h SideFill: brightness matched to the picture's own edge columns,
+// a gentle vignette towards the screen's outer edges; UA_SIDEFILL / UA_SIDEFILL_BLUR tune it); MIRROR (UA_BACKDROP=mirror): each bar shows the picture's edge
+// mirrored outward, softened and darkened. Built once per picture (one small texture), then one quad (two for
+// MIRROR) a frame. The bars stay inert to the mouse (winp.cpp). Never in a mission, never in VR; a screen
+// with no picture keeps black; movies have their own player. UA_BACKDROP=off = black bars.
+// ---------------------------------------------------------------------------
+int GFXEngine::BackdropMode()
+{
+    static int mode = -1;
+    if ( mode < 0 )
+    {
+        const char *v = getenv("UA_BACKDROP");
+        mode = (v && !strcmp(v, "off")) ? Backdrop::MODE_OFF : ((v && !strcmp(v, "mirror")) ? Backdrop::MODE_MIRROR : Backdrop::MODE_BLUR);
+    }
+    return mode;
+}
+
+void GFXEngine::NoteBackdrop(ResBitmap *bm)
+{
+    if ( _bdFrameSet || _layoutMission || _vrMode || !bm )
+        return;
+    _bdFrameSet = true;
+    _bdSrc = bm;
+    _bdSeenMs = SDL_GetTicks();
+}
+
+void GFXEngine::DrawBackdrop()
+{
+#ifdef __ANDROID__
+    return;   // the Quest / phone: STRETCH, no bars
+#else
+    if ( _layoutMission || _vrMode || !_bdSrc || AspectMode() == DisplayLayout::ASPECT_STRETCH )
+        return;
+    const int mode = BackdropMode();
+    if ( mode == Backdrop::MODE_OFF )
+        return;
+    // a frame that kept the picture's tiles from the last one did not redraw it: the same picture for a second
+    if ( !_bdFrameSet && SDL_GetTicks() - _bdSeenMs > 1000 )
+        return;
+    int bx, by, bw, bh;
+    FrameBox(&bx, &by, &bw, &bh);
+    const Common::Point scrSz = System::GetResolution();
+    if ( bw <= 0 || bh <= 0 || (bx <= 0 && by <= 0 && bw >= scrSz.x && bh >= scrSz.y) )
+        return;   // the box covers the screen: no bars
+
+    ResBitmap *bm = _bdSrc;
+    SDL_Surface *pic = bm->uiArt ? bm->uiArt : bm->swTex;
+    if ( !pic )
+        return;
+    // the look (src/backdrop.h SideFill): kSideFillVariant, or UA_SIDEFILL_VARIANT=a..d (comparison runs);
+    // UA_SIDEFILL=0..100 = a fixed brightness in %, UA_SIDEFILL_BLUR=8..512 = the blur size. Read once, logged once.
+    static Backdrop::SideFill look;
+    static char lookName = 0;
+    if ( !lookName )
+    {
+        const char *v = getenv("UA_SIDEFILL_VARIANT");
+        lookName = (v && v[0] >= 'a' && v[0] <= 'd') ? v[0] : Backdrop::kSideFillVariant;
+        look = Backdrop::Variant(lookName);
+        if ( const char *b = getenv("UA_SIDEFILL") )
+            look.bright = std::max(0, std::min(100, atoi(b)));
+        if ( const char *b = getenv("UA_SIDEFILL_BLUR") )
+            look.blurW = std::max(8, std::min(512, atoi(b)));
+        printf("sidefill: variant %c, brightness %s%d %%, blur %d, gradient %d %%, vignette %d %%\n", lookName,
+               look.bright > 0 ? "" : "matched to the picture's edge, ", look.bright, look.blurW, look.shadePct, look.vignette);
+    }
+    if ( !_bdTex || _bdKeyBm != bm || _bdKeyArt != bm->uiArt || _bdKeyMode != mode ||
+         _bdKeyW != scrSz.x || _bdKeyH != scrSz.y || _bdKeyBox != bx * 65536 + bw )
+    {
+        // built once per picture (and screen size): RGBA copy, box-average down, smooth, shade, one texture
+        const uint64_t t0 = SDL_GetPerformanceCounter();
+        SDL_Surface *rgba = SDL_ConvertSurfaceFormat(pic, SDL_PIXELFORMAT_ABGR8888, 0);
+        if ( !rgba )
+            return;
+        int tw = 0, th = 0, bright = 0;
+        std::vector<uint8_t> px;
+        if ( SDL_MUSTLOCK(rgba) )
+            SDL_LockSurface(rgba);
+        if ( mode == Backdrop::MODE_MIRROR )
+            px = Backdrop::MakeMirror((const uint8_t *)rgba->pixels, rgba->w, rgba->h, rgba->pitch, &tw, &th);
+        else
+            px = Backdrop::MakeSideFill((const uint8_t *)rgba->pixels, rgba->w, rgba->h, rgba->pitch, scrSz.x, scrSz.y,
+                                        bx, bw, look, &tw, &th, &bright);
+        if ( SDL_MUSTLOCK(rgba) )
+            SDL_UnlockSurface(rgba);
+        SDL_FreeSurface(rgba);
+        if ( !_bdTex )
+            glGenTextures(1, &_bdTex);
+        glBindTexture(GL_TEXTURE_2D, _bdTex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        _states.Tex = 0;   // the state cache must bind again
+        SetRenderStates(0);
+        _bdKeyBm = bm;
+        _bdKeyArt = bm->uiArt;
+        _bdKeyMode = mode;
+        _bdKeyW = scrSz.x;
+        _bdKeyH = scrSz.y;
+        _bdKeyBox = bx * 65536 + bw;
+        _bdTexW = tw;
+        _bdTexH = th;
+        printf("backdrop: %s fill built from a %dx%d picture (%dx%d texture, brightness %d %%, %.1f ms)\n",
+               mode == Backdrop::MODE_MIRROR ? "mirror" : "blur", pic->w, pic->h, tw, th, bright,
+               (SDL_GetPerformanceCounter() - t0) * 1000.0 / SDL_GetPerformanceFrequency());
+    }
+
+    GfxStates save = _states;
+    glViewport(0, 0, scrSz.x, scrSz.y);
+    SetProjectionMatrix( mat4x4f() );
+    SetModelViewMatrix( mat4x4f() );
+    _states.DepthTest = false;
+    _states.Zwrite = false;
+    _states.AlphaBlend = false;
+    _states.Tex = _bdTex;
+    _states.TexMip = false;
+    _states.TexBlend = 2;
+    _states.Prog = _stdShaderProg;
+    _states.AlphaTest = false;
+    _states.Shaded = true;
+    _states.LinearFilter = true;
+    SetRenderStates(0);
+    // pixel x / y -> NDC (GL y up)
+    auto nx = [&](int x) { return -1.0f + 2.0f * x / scrSz.x; };
+    auto ny = [&](int y) { return 1.0f - 2.0f * y / scrSz.y; };
+    auto quad = [&](int x0, int y0, int x1, int y1, const Backdrop::UV &uv) {
+        std::array<TVertex, 4> vtx = {
+            GFX::TVertex( vec3f(nx(x0), ny(y0), 0.0), tUtV(uv.u0, uv.v0) ),
+            GFX::TVertex( vec3f(nx(x0), ny(y1), 0.0), tUtV(uv.u0, uv.v1) ),
+            GFX::TVertex( vec3f(nx(x1), ny(y1), 0.0), tUtV(uv.u1, uv.v1) ),
+            GFX::TVertex( vec3f(nx(x1), ny(y0), 0.0), tUtV(uv.u1, uv.v0) )
+        };
+        DrawVtxQuad(vtx);
+    };
+    if ( mode == Backdrop::MODE_MIRROR )
+    {
+        if ( bx > 0 )
+            quad(0, by, bx, by + bh, Backdrop::MirrorLeft(bx, bw));
+        if ( bx + bw < scrSz.x )
+            quad(bx + bw, by, scrSz.x, by + bh, Backdrop::MirrorRight(scrSz.x - bx - bw, bw));
+    }
+    else
+        quad(0, 0, scrSz.x, scrSz.y, Backdrop::Cover(pic->w, pic->h, scrSz.x, scrSz.y));
+    _states = save;
+    SetRenderStates(0);
+    if ( !_bdLogged )
+    {
+        _bdLogged = true;
+        printf("backdrop: side fill on (box %d,%d %dx%d of %dx%d)\n", bx, by, bw, bh, scrSz.x, scrSz.y);
+    }
+#endif
+}
+
 // The 2D tail of EndFrame / draw2DandFlush. perf: sub-timed when VR is active
 // (VR::HudT0 is 0 otherwise, so the flat build runs the same four calls untimed).
 void GFXEngine::TimedEndFrame2D()
@@ -2885,25 +3154,99 @@ void GFXEngine::TimedEndFrame2D()
     double t = VR::HudT0();
     Gui::Root::Instance.Draw(Screen());
     VR::HudAdd(VR::HUD_GUIROOT, t);
+    DrawBackdrop();   // the menus' side fill (desktop with VR off; returns at once in VR)
     t = VR::HudT0();
     DrawScreenSurface();
     VR::HudAdd(VR::HUD_SURFACE, t);
     t = VR::HudT0();
     DrawTextLayer();
     VR::HudAdd(VR::HUD_TEXT, t);
+    DrawPanel();
     t = VR::HudT0();
     Gui::Root::Instance.HwCompose();
     VR::HudAdd(VR::HUD_COMPOSE, t);
 #else
+    // UA_2D_STATS=1 (measurements): the 2D tail's CPU time per frame, one line a second
+    static int stats = -1;
+    if ( stats < 0 ) { const char *v = getenv("UA_2D_STATS"); stats = (v && v[0] == '1') ? 1 : 0; }
+    const bool ab = WinAbOn();
+    const uint64_t t0 = stats ? SDL_GetPerformanceCounter() : 0;
     Gui::Root::Instance.Draw(Screen());
+    DrawBackdrop();   // the menus' side fill behind a boxed frame (nothing in a mission or a full frame)
+    const uint64_t t1 = (stats || ab) ? SDL_GetPerformanceCounter() : 0;
     DrawScreenSurface();
+    const uint64_t t2 = stats ? SDL_GetPerformanceCounter() : 0;
     DrawTextLayer();
+    const uint64_t t3 = (stats || ab) ? SDL_GetPerformanceCounter() : 0;
+    if ( ab )
+        WinAbAdd2D(t3 - t1, 1);
+    DrawPanel();
+    const uint64_t t4 = stats ? SDL_GetPerformanceCounter() : 0;
     Gui::Root::Instance.HwCompose();
+    if ( stats )
+    {
+        static double sum = 0, sScr = 0, sTxt = 0, sPan = 0, last = 0;
+        static int n = 0;
+        const uint64_t t5 = SDL_GetPerformanceCounter();
+        const double f = 1000.0 / SDL_GetPerformanceFrequency();
+        sum += (t5 - t0) * f;
+        sScr += (t2 - t1) * f;
+        sTxt += (t3 - t2) * f;
+        sPan += (t4 - t3) * f;
+        n++;
+        const double now = t5 * f;
+        if ( now - last >= 1000.0 )
+        {
+            printf("2d-stats: t=%.0f tail %.3f ms/frame over %d frames (screen layer %.3f, text layer %.3f, panel %.3f)\n",
+                   now, sum / n, n, sScr / n, sTxt / n, sPan / n);
+            sum = sScr = sTxt = sPan = 0;
+            n = 0;
+            last = now;
+        }
+    }
 #endif
 }
 
 void GFXEngine::EndFrame()
 {       
+#ifdef UA_TEST_HOOKS
+    // test aid: UA_CLREFF_PROBE=<from>,<every> reads the colour effects' target as floats before its transform every
+    // <every> frames from frame <from>: pixels with a channel above 1.0 and the largest value (render scale range
+    // checks; the same frame numbers at 100 % and below). Inert unless set.
+    if (_colorEffects && _fbo)
+    {
+        static int from = -2, every = 0, n = 0;
+        if ( from == -2 )
+        {
+            from = -1;
+            if ( const char *e = getenv("UA_CLREFF_PROBE") )
+                if ( sscanf(e, "%d,%d", &from, &every) != 2 || every <= 0 )
+                    from = -1;
+        }
+        ++n;
+        if ( from >= 0 && n >= from && (n - from) % every == 0 )
+        {
+            const Common::Point r = System::GetResolution();
+            std::vector<float> px((size_t)r.x * r.y * 4);
+            Glext::GLBindFramebuffer(GL_READ_FRAMEBUFFER, _fbo);
+            glReadPixels(0, 0, r.x, r.y, GL_RGBA, GL_FLOAT, px.data());
+            Glext::GLBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+            Glext::GLBindFramebuffer(GL_FRAMEBUFFER, _fbo);
+            size_t over = 0, overA = 0;
+            float mx = 0.0f, mxA = 0.0f;
+            for (size_t i = 0; i < (size_t)r.x * r.y; i++)
+            {
+                const float m = std::max(px[i * 4], std::max(px[i * 4 + 1], px[i * 4 + 2]));
+                if ( m > 1.0f ) over++;
+                if ( px[i * 4 + 3] > 1.0f ) overA++;
+                mx = std::max(mx, m);
+                mxA = std::max(mxA, px[i * 4 + 3]);
+            }
+            printf("clreff probe: frame %d %dx%d rgb>1.0 %zu px (max %.3f), alpha>1.0 %zu px (max %.3f)\n", n, r.x, r.y,
+                   over, mx, overA, mxA);
+        }
+    }
+#endif
     if (_colorEffects > 1)
     {
         Glext::GLBindFramebuffer(GL_FRAMEBUFFER, DefaultFBO());   
@@ -2913,6 +3256,7 @@ void GFXEngine::EndFrame()
     if ( _scrTiled && Gui::Root::Instance.SoftDrawsAnything() )
         MarkScreen(0, 0, ScreenSurface->w, ScreenSurface->h);   // software widgets: whole surface
     TimedEndFrame2D();
+    RegionFrameEnd();     // retained region: choose the tiles BeginFrame's clear keeps
     
     if (_colorEffects == 1)
     {
@@ -2962,6 +3306,12 @@ void GFXEngine::MaybeSaveShot()
         std::string trShot = ReforgeTrails::PendingShot(); // gfx TRAILS UA_TRAILS_STAGE_SHOT
         if (!trShot.empty())
             SaveScreenshot(trShot);
+        std::string tipShot = Newcomer::PendingShot(); // beginner tips UA_TIPS_SHOT (empty unless set)
+        if (!tipShot.empty())
+            SaveScreenshot(tipShot);
+        std::string inShot = DevInput::PendingShot(); // UA_GAME_INPUT "shot" (empty unless set)
+        if (!inShot.empty())
+            SaveScreenshot(inShot);
     }
 
     static int shotEvery = -1;
@@ -3334,6 +3684,7 @@ void GFXEngine::setW3D_texFilt(int arg)
 void GFXEngine::SetPalette(UA_PALETTE &newPal)
 {
     _palette = newPal;
+    _uiArtGen++;   // window keys (WinSlot): nothing drawn with another palette is reused
     
     _normClr = vec3d(1.0, 1.0, 1.0);
     _invClr = vec3d(0.0, 0.0, 0.0);
@@ -3363,8 +3714,14 @@ void GFXEngine::draw2DandFlush()
 
     MaybeSaveShot();
 
-    ClearScreenSurface();
-    ClearTextLayer();
+    RegionFrameEnd();     // retained region: keep its tiles for the next frame when nothing else touched them
+    {
+        const uint64_t c0 = WinAbOn() ? SDL_GetPerformanceCounter() : 0;
+        ClearScreenSurface();
+        ClearTextLayer();
+        if ( c0 )
+            WinAbAdd2D(SDL_GetPerformanceCounter() - c0, 2);   // (counted with the next frame)
+    }
 
     if (_colorEffects)
         Glext::GLBindFramebuffer(GL_FRAMEBUFFER, _fbo);
@@ -3508,36 +3865,98 @@ SDL_Surface * GFXEngine::ConvertSDLSurface(SDL_Surface *src, const SDL_PixelForm
 #endif
 }
 
-// Graphics benchmark: run uncapped (no vsync, no fps limiter) to measure the real
-// frame cost; off restores the configured cap (gfx.vsync / gfx.maxfps / UA_MAXFPS).
+// Graphics benchmark: run uncapped (no vsync, no fps limiter) to measure the real frame cost; off
+// restores the player's pacing (ApplyFramePacing). Where the driver keeps sync on, the log says the
+// measured frames are paced by the screen.
 void GFXEngine::BenchUncap(bool on)
 {
     if (on)
     {
-        SDL_GL_SetSwapInterval(0);
+        if ( SetScreenSync(ScreenSync::OFF) != ScreenSync::OFF )
+            printf("gfx: benchmark: screen sync stays on (the driver refused interval 0): its frame times include the screen's pacing\n");
         fpsLimitter(0);
         return;
     }
-    int vsync = System::WindowHidden() ? 0 : System::IniConf::GfxVsync.Get<int>();
-    if (vsync == 0)
-        SDL_GL_SetSwapInterval(0);
-    else if (vsync == 2 && SDL_GL_SetSwapInterval(-1) != -1)
-        ;
-    else
-        SDL_GL_SetSwapInterval(1);
-    fpsLimitter(System::IniConf::GfxMaxFps.Get<int>());
-    if ( const char *mf = getenv("UA_MAXFPS") )
-        fpsLimitter(atoi(mf));
+    ApplyFramePacing();
 }
 
-void GFXEngine::fpsLimitter(int value)
+// Asks for a screen-sync value (src/screen_sync.h: 0 off, 1 on, 2 adaptive with plain sync where the
+// driver has none), checks every SDL result and reads back the interval really in effect. Returns the
+// value in effect (ScreenSync::Resolve). An off-screen window is never composited, so a vsynced
+// SDL_GL_SwapWindow waits for a vblank that never arrives and the frame loop crawls (measured: <300
+// frames in 30s): hidden mode is always unsynced, and there the value asked for counts as in effect.
+int GFXEngine::SetScreenSync(int value)
+{
+    const bool hidden = System::WindowHidden();
+    const int want = hidden ? 0 : ScreenSync::Request(value);
+    const int rc = SDL_GL_SetSwapInterval(want);
+    if ( rc != 0 )
+        printf("gfx: swap interval %d refused: %s\n", want, SDL_GetError());
+    int rcFallback = 0;
+    if ( !hidden && ScreenSync::NeedsFallback(value, rc) )
+    {
+        rcFallback = SDL_GL_SetSwapInterval(1);
+        if ( rcFallback != 0 )
+            printf("gfx: swap interval 1 refused: %s\n", SDL_GetError());
+    }
+    const int readback = SDL_GL_GetSwapInterval();
+    const ScreenSync::Applied a = ScreenSync::Resolve(hidden, value, rc, rcFallback, readback);
+    _syncInEffect = a.inEffect;
+    printf("gfx: screen sync %s asked, %s in effect, swap interval %d%s\n", ScreenSync::Key(value), ScreenSync::Key(a.inEffect),
+           readback, hidden ? " (hidden window: always unsynced)" : (a.refused ? " (refused by the driver)" : ""));
+    return a.inEffect;
+}
+
+// The frame cap for the interval in effect (fpsLimitter reads it back: one above the refresh rate with
+// sync, the refresh rate without), the FRAME RATE LIMIT setting (System::FrameLimitSetting: gfx.maxfps or
+// the Options row's choice, src/frame_limit.h) and UA_MAXFPS.
+void GFXEngine::ApplyFrameCap()
+{
+#if UA_FPSLIMIT_ROW
+    const int limit = System::FrameLimitSetting();
+    fpsLimitter(FrameLimit::Cap(limit), true);
+    if ( limit != FrameLimit::SCREEN )
+    {
+        // the screen's own rate is logged by fpsLimitter; with sync on the screen still paces (never above it)
+        const bool sync = !System::WindowHidden() && _syncInEffect != ScreenSync::OFF;
+        if ( FpsMaxHz )
+            printf("gfx: frame cap %u fps (frame rate limit %s%s)\n", FpsMaxHz, FrameLimit::Key(limit).c_str(),
+                   sync ? "; screen sync on: never above the screen's rate" : "");
+        else
+            printf("gfx: frame cap off (frame rate limit unlimited%s)\n",
+                   sync ? "; screen sync on: the screen's rate" : "; at most 1000 fps");
+    }
+#else
+    fpsLimitter(System::IniConf::GfxMaxFps.Get<int>());   // VR builds: gfx.maxfps as it always was
+#endif
+
+    // Dev/perf aid: UA_MAXFPS=<n> overrides gfx.maxfps for this run only
+    // (0 = uncapped), without touching the shared config file.
+    if ( const char *mf = getenv("UA_MAXFPS") )
+    {
+        fpsLimitter(atoi(mf));
+        printf("gfx: frame cap %u fps (UA_MAXFPS = %s, over the setting)\n", FpsMaxHz, mf);
+    }
+}
+
+// The screen-sync setting in force (System::VsyncSetting: gfx.vsync or the Options SCREEN SYNC row's
+// choice, checked against gfx.vsync each time), then the frame cap. Run when the window is set up and
+// when the benchmark ends; Options OK uses the two steps itself.
+void GFXEngine::ApplyFramePacing()
+{
+    SetScreenSync(System::VsyncSetting());
+    ApplyFrameCap();
+}
+
+void GFXEngine::fpsLimitter(int value, bool exact)
 {
 #ifndef __ANDROID__
     // Desktop: the game speed no longer depends on the frame rate (game_clock.h), so the
     // frame cap follows the screen. gfx.maxfps = 60 (the old default, in the game package's
     // NUCLEUS.INI) or -1 = the display's refresh rate (vsync paces it); other values are kept;
-    // never above GameClock::kMaxFps. UA_MAXFPS (tests) is taken as given, within that limit.
-    if ( value == 60 && !getenv("UA_MAXFPS") )
+    // never above GameClock::kMaxFps. UA_MAXFPS (tests) is taken as given, within that limit, and so is
+    // an exact value (the FRAME RATE LIMIT row's 60 is a real 60, src/frame_limit.h).
+    if ( value == 60 && !exact && !getenv("UA_MAXFPS") )
         value = -1;
     FpsCapFollowsDisplay = value < 0;
     if ( value < 0 )
@@ -3569,9 +3988,171 @@ void GFXEngine::fpsLimitter(int value)
     FpsMaxHz = FpsMaxTicks ? (uint32_t)value : 0;
 }
 
+// The resolution list for the display the window is on, at its current pixel scale. Built
+// at start-up and again whenever Options or its dropdown opens (UserData::SyncModeList);
+// a display or scale change only marks it stale (ModeListStale), so it is never replaced
+// under an open dropdown.
+void GFXEngine::RebuildModeList()
+{
+    System::RefreshWindowSize();
+    const int disp = System::WindowDisplay();
+    graphicsModes.clear();
+    _modeListDisplay = disp;
+    _modeListRatio = System::PixelRatio();
+    _modeListStale = false;
+    // The mode list defines the LOGICAL 2D/game resolutions. Rendering uses
+    // borderless fullscreen (SDL_WINDOW_FULLSCREEN_DESKTOP) or a window, and
+    // the 2D surface is scaled to the drawable, so a mode does not need a
+    // matching physical display mode. Snapping requests through
+    // SDL_GetClosestDisplayMode() collapsed the whole list into one or two
+    // huge modes on macOS (640x480 -> 3456x2234), which left the shell UI
+    // microscopic and made the resolution setting appear to do nothing.
+    // Keep the REQUESTED size as the mode identity; store the closest real
+    // display mode only as metadata for exclusive-fullscreen platforms.
+    // Which sizes, and which one is native: display_modes.h.
+    SDL_DisplayMode desktop;
+    bool hasDesktop = (SDL_GetDesktopDisplayMode(disp, &desktop) == 0);
+    {
+        // the same size the start-up resolution choice uses (UA_DESKTOP_SIZE in tests)
+        Common::Point d;
+        if ( System::DesktopSize(&d) )
+        {
+            if ( !hasDesktop )
+            {
+                SDL_zero(desktop);
+                desktop.format = _pixfmt->format;
+            }
+            desktop.w = d.x;
+            desktop.h = d.y;
+            hasDesktop = true;
+        }
+    }
+
+    DisplayModes::Input in;
+    in.hasDesktop = hasDesktop;
+    if ( hasDesktop )
+        in.desktop = DisplayModes::Size(desktop.w, desktop.h);
+    // The desktop mode is in window units; on a high-DPI drawable (Retina, a 4K panel at
+    // 200 %) the real pixel size is larger, and so are the sizes worth offering.
+    in.pixelRatio = System::PixelRatio();
+    {
+        Common::Point n;
+        if ( System::NativeSize(disp, &n) )
+            in.native = DisplayModes::Size(n.x, n.y);
+    }
+    // The display's own modes (ultrawide and 4K panels report theirs here).
+    std::vector<SDL_DisplayMode> displayModes;
+    {
+        const int n = SDL_GetNumDisplayModes(disp);
+        for (int i = 0; i < n; i++)
+        {
+            SDL_DisplayMode dm;
+            if ( SDL_GetDisplayMode(disp, i, &dm) != 0 )
+                continue;
+            displayModes.push_back(dm);
+            in.displayModes.push_back(DisplayModes::Size(dm.w, dm.h));
+        }
+    }
+    // Additional sizes from the settings (gfx.additional_modes), never limited
+    for (const std::string &mod : Stok::Split(System::IniConf::GfxAdditionalModes.Get<std::string>(), ","))
+    {
+        std::vector<std::string> vals = Stok::Split(mod, ":-x \t");
+        if (vals.size() >= 2)
+            in.extra.push_back(DisplayModes::Size(std::stoi(vals[0]), std::stoi(vals[1])));
+    }
+
+    for (const Common::Point &k : _keptModes)
+        in.extra.push_back(DisplayModes::Size(k.x, k.y));
+    _modeListNativeNeedsPixels = DisplayModes::NativeNeedsPixels(in);
+    for (const DisplayModes::Entry &e : DisplayModes::Build(in))
+    {
+        GfxMode mode;
+        mode.w = e.size.w;
+        mode.h = e.size.h;
+        mode.bpp = _pixfmt->BytesPerPixel;
+        mode.native = e.native;
+        mode.name = GfxMode::GenName(mode.w, mode.h);
+        mode.mode.w = mode.w;
+        mode.mode.h = mode.h;
+        mode.mode.format = _pixfmt->format;
+        if ( e.source == DisplayModes::SRC_DESKTOP || e.source == DisplayModes::SRC_DESKTOP_PX ||
+             e.source == DisplayModes::SRC_NATIVE )
+            mode.mode = desktop;
+        else if ( e.source == DisplayModes::SRC_DISPLAY )
+        {
+            for (const SDL_DisplayMode &dm : displayModes)
+                if ( dm.w == mode.w && dm.h == mode.h )
+                {
+                    mode.mode = dm;
+                    break;
+                }
+        }
+        else
+        {
+            SDL_DisplayMode target, closest;
+            target.w = mode.w;
+            target.h = mode.h;
+            target.format = _pixfmt->format;
+            target.refresh_rate = 0;
+            target.driverdata   = 0;
+            if ( SDL_GetClosestDisplayMode(disp, &target, &closest) )
+            {
+                mode.mode = closest;
+                if ( e.source == DisplayModes::SRC_EXTRA )
+                    mode.bpp = SDL_BYTESPERPIXEL(closest.format) * 8;
+            }
+        }
+        AddGfxMode(mode);
+        if ( e.native )
+            fmt::printf("gfx: native resolution %dx%d (%s; desktop %dx%d, pixel ratio %.2f)\n", mode.w, mode.h,
+                        in.native.Valid() ? "the screen's own size" : "the desktop's pixel size",
+                        in.desktop.w, in.desktop.h, in.pixelRatio);
+    }
+
+    std::sort(graphicsModes.begin(), graphicsModes.end(), GfxMode::SortCompare);
+    _modeListGen++;
+    printf("gfx: %d resolutions for display %d\n", (int)graphicsModes.size(), disp);
+    {
+        // the rows as the list shows them (bug reports, tests)
+        std::string rows;
+        for (const GfxMode &m : graphicsModes)
+            rows += (rows.empty() ? "" : ", ") + fmt::sprintf("%dx%d%s", m.w, m.h, m.native ? " native" : "");
+        printf("gfx: resolution list: %s\n", rows.c_str());
+    }
+}
+
+// Shell or mission: set on every transition, whether or not the resolution changes (a
+// mission can start at the shell's own logical size). Fill is the whole drawable in a
+// mission and a centred 4:3 box in the menus, so the box, the 3D aspect correction and
+// the text layer follow the phase; a window resize recomputes the box live (FrameBox
+// reads the drawable each frame, the resize event refreshes the aspect correction).
+void GFXEngine::SetLayoutPhase(bool mission)
+{
+    if ( _layoutMission == mission )
+        return;
+    _layoutMission = mission;
+    UpdateAspectCorrection();
+    _textForDrawable = Common::Point(0, 0);   // the text layer re-fits to the new box
+}
+
+bool GFXEngine::ModeListStale()
+{
+    if ( !_modeListStale && !_vrMode )
+    {
+        const float r = System::PixelRatio();
+        if ( System::WindowDisplay() != _modeListDisplay || std::fabs(r - _modeListRatio) > 0.01f )
+            _modeListStale = true;
+    }
+    return _modeListStale;
+}
+
 void GFXEngine::DisplayChanged()
 {
 #ifndef __ANDROID__
+    // The window moved to another display: its resolution list is rebuilt when Options or
+    // its dropdown next opens (an open dropdown is closed, see UserData).
+    if ( !_vrMode && System::WindowDisplay() != _modeListDisplay )
+        _modeListStale = true;
     // The window moved to another display: a cap that follows the refresh rate follows it there.
     if ( FpsCapFollowsDisplay && !_vrMode && !GfxSettings::BenchRunning() )
         fpsLimitter(-1);
@@ -3690,6 +4271,7 @@ GfxMode::GfxMode(GfxMode &&g)
     mode = std::move(g.mode);
     name = std::move(g.name);
     windowed = std::move(g.windowed);
+    native = g.native;
 }
 
 GfxMode::GfxMode(const GfxMode &g)
@@ -3700,6 +4282,7 @@ GfxMode::GfxMode(const GfxMode &g)
     mode = g.mode;
     name = g.name;
     windowed = g.windowed;
+    native = g.native;
 }
 
 GfxMode::GfxMode(const Common::Point &sz)
@@ -3716,6 +4299,7 @@ GfxMode& GfxMode::operator=(const GfxMode &g)
     mode = g.mode;
     name = g.name;
     windowed = g.windowed;
+    native = g.native;
     return *this;
 }
 
@@ -3762,6 +4346,30 @@ std::string GfxMode::GenName(int w, int h)
 
 
 
+
+void GFXEngine::KeepMode(int w, int h)
+{
+    if ( w < 320 || h < 200 || w > 16384 || h > 16384 )
+        return;
+    bool known = false;
+    for (const Common::Point &k : _keptModes)
+        known = known || k == Common::Point(w, h);
+    if ( !known )
+        _keptModes.push_back(Common::Point(w, h));
+    if ( GetGfxModeIndex(Common::Point(w, h)) >= 0 )
+        return;   // listed here: remembered for the next rebuild only
+    GfxMode mode;
+    mode.w = w;
+    mode.h = h;
+    mode.bpp = _pixfmt ? _pixfmt->BytesPerPixel : 4;
+    mode.name = GfxMode::GenName(w, h);
+    mode.mode.w = w;
+    mode.mode.h = h;
+    AddGfxMode(mode);
+    std::sort(graphicsModes.begin(), graphicsModes.end(), GfxMode::SortCompare);
+    _modeListGen++;
+    printf("display: the profile's %dx%d is not listed for this display: kept in the list as saved\n", w, h);
+}
 
 void GFXEngine::AddGfxMode(const GfxMode &md)
 {
@@ -3984,104 +4592,7 @@ void GFXEngine::Init()
         Glext::GLBindBufferBase(GL_UNIFORM_BUFFER, _vboParamsBlockBinding, _vboParams);
     }
     
-    std::array<Common::Point, 17> checkModes
-    {{
-        {640, 480},     {800, 600},     {1024, 768},    {1280, 1024}, 
-        {1440, 1050},   {1600, 1200},   {720, 480},     {852, 480}, 
-        {1280, 720},    {1366, 768},    {1600, 900},    {1920, 1080}, 
-        {1920, 1200},   {2560, 1080},   {2560, 1440},   {3440, 1440},
-        {3840, 2160}
-     }};
-    
-    graphicsModes.reserve(checkModes.size());
-
-    // The mode list defines the LOGICAL 2D/game resolutions. Rendering uses
-    // borderless fullscreen (SDL_WINDOW_FULLSCREEN_DESKTOP) or a window, and
-    // the 2D surface is scaled to the drawable, so a mode does not need a
-    // matching physical display mode. Snapping requests through
-    // SDL_GetClosestDisplayMode() collapsed the whole list into one or two
-    // huge modes on macOS (640x480 -> 3456x2234), which left the shell UI
-    // microscopic and made the resolution setting appear to do nothing.
-    // Keep the REQUESTED size as the mode identity; store the closest real
-    // display mode only as metadata for exclusive-fullscreen platforms.
-    SDL_DisplayMode desktop;
-    bool hasDesktop = (SDL_GetDesktopDisplayMode(0, &desktop) == 0);
-
-    for(Common::Point m : checkModes)
-    {
-        if (hasDesktop && (m.x > desktop.w || m.y > desktop.h))
-            continue;
-
-        SDL_DisplayMode target, closest;
-
-        target.w = m.x;
-        target.h = m.y;
-        target.format = _pixfmt->format;
-        target.refresh_rate = 0;
-        target.driverdata   = 0;
-
-        GfxMode mode;
-        mode.w = target.w;
-        mode.h = target.h;
-        mode.mode = target;
-        mode.bpp = _pixfmt->BytesPerPixel;
-        mode.name = GfxMode::GenName(mode.w, mode.h);
-
-        if (SDL_GetClosestDisplayMode(0, &target, &closest) )
-            mode.mode = closest;
-
-        AddGfxMode(mode);
-    }
-
-    // Native desktop resolution is always a valid logical mode.
-    if (hasDesktop)
-    {
-        GfxMode mode;
-        mode.w = desktop.w;
-        mode.h = desktop.h;
-        mode.mode = desktop;
-        mode.bpp = _pixfmt->BytesPerPixel;
-        mode.name = GfxMode::GenName(mode.w, mode.h);
-
-        AddGfxMode(mode);
-    }
-    
-    // Force to add custom resolutions
-    std::vector<std::string> customModes = Stok::Split(System::IniConf::GfxAdditionalModes.Get<std::string>(), ",");
-    for (std::string mod : customModes)
-    {
-        std::vector<std::string> vals = Stok::Split(mod, ":-x \t");
-        if (vals.size() >= 2)
-        {
-            SDL_DisplayMode target, closest;
-            
-            target.w = std::stoi(vals[0]);
-            target.h = std::stoi(vals[1]);
-            target.format = _pixfmt->format;
-            target.refresh_rate = 0;
-            target.driverdata   = 0;
-
-            GfxMode mode;
-            mode.w = target.w;
-            mode.h = target.h;
-            mode.mode = target;
-            mode.bpp = _pixfmt->BytesPerPixel;
-            mode.name = GfxMode::GenName(mode.w, mode.h);
-                
-            if (SDL_GetClosestDisplayMode(0, &target, &closest) )
-            {
-                mode.mode = closest;
-                mode.bpp = SDL_BYTESPERPIXEL(closest.format) * 8;
-                mode.name = GfxMode::GenName(mode.w, mode.h);
-            }
-            
-            AddGfxMode(mode);
-        }
-    }
-    
-    
-
-    std::sort(graphicsModes.begin(), graphicsModes.end(), GfxMode::SortCompare);
+    RebuildModeList();
     
     cursors[0] = LoadCursor("Pointer");
     cursors[1] = LoadCursor("Cancel");
@@ -4265,6 +4776,15 @@ void GFXEngine::InitV2Program()
 
 void GFXEngine::Deinit()
 {
+#if !defined(__ANDROID__) && !defined(UA_GLES)
+    if ( _rtFbo )
+    {
+        Glext::GLBindFramebuffer(GL_FRAMEBUFFER, 0);
+        FreeRenderTarget();
+    }
+    System::SetRenderSize(Common::Point(), NULL);   // a new context starts without the old target or presenter
+#endif
+    DropWorldTarget();   // render scale: released while the context is live
     GlowPass::Free();
 
     if ( _font.ttfFont )
@@ -4291,6 +4811,10 @@ void GFXEngine::Deinit()
 
     TextSurface = NULL;
 
+    // the retained panel: released by main before SDL goes (PanelRelease); here only if that never ran
+    if ( _panelTex[0] || _panelTex[1] || _panelVbo )
+        PanelRelease();
+
     if (_stdQuadDataBuf)
     {
         ForgetBuffer(_stdQuadDataBuf);
@@ -4309,6 +4833,11 @@ void GFXEngine::Deinit()
     
     if (_stdShaderProg.ID)
         Glext::GLDeleteProgram(_stdShaderProg.ID);
+
+    if (_uiDownProg.ID)
+        Glext::GLDeleteProgram(_uiDownProg.ID);
+    _uiDownProg = TShaderProg();
+    _uiDownState = 0;
     
     if (_stdVsShader)
         Glext::GLDeleteShader(_stdVsShader);
@@ -4367,6 +4896,9 @@ int GFXEngine::EventsWatcher(void *, SDL_Event *event)
         {
         case SDL_WINDOWEVENT_RESIZED:
         case SDL_WINDOWEVENT_SIZE_CHANGED:
+            System::RefreshWindowSize();
+            if ( Instance.GfxSelectedMode )
+                Instance.UpdateRenderTarget(Instance.GfxSelectedMode);
             Instance.UpdateFBOSizes();
             Instance.UpdateAspectCorrection();
             break;
@@ -4471,10 +5003,13 @@ int GFXEngine::GetGfxModeIndex(const Common::Point &res)
     return -1;
 }
 
-void GFXEngine::SetResolution(const Common::Point &res, bool windowed)
+bool GFXEngine::SetResolution(const Common::Point &res, bool windowed, bool mission)
 {
-    if (GfxSelectedMode == res && GfxSelectedMode.windowed == windowed)
-        return;
+    if (GfxSelectedMode == res && GfxSelectedMode.windowed == windowed && !LayoutStale(mission))
+    {
+        _layoutMission = mission;
+        return true;
+    }
     
     UA_PALETTE *screen_palette = GetPalette();
 
@@ -4518,8 +5053,11 @@ void GFXEngine::SetResolution(const Common::Point &res, bool windowed)
         picked = windd_func0__sub0("env/vid.def");
     }
     
+    bool videoOk = !res || (picked.w == res.x && picked.h == res.y); // a size not offered here: a fallback was picked
+    if ( !videoOk )
+        fmt::printf("display: %dx%d is not offered on this display\n", res.x, res.y);
     if (!picked.windowed)
-        System::SetVideoMode(Common::Point(picked.w, picked.h), SDL_WINDOW_FULLSCREEN_DESKTOP, &picked.mode);
+        videoOk = System::SetVideoMode(Common::Point(picked.w, picked.h), SDL_WINDOW_FULLSCREEN_DESKTOP, &picked.mode) && videoOk;
     else
     {
         // The logical resolution stays picked.w/h; the OS window may be an
@@ -4533,7 +5071,7 @@ void GFXEngine::SetResolution(const Common::Point &res, bool windowed)
             scale = 1;
 
             SDL_DisplayMode desktop;
-            if (SDL_GetDesktopDisplayMode(0, &desktop) == 0)
+            if (SDL_GetDesktopDisplayMode(System::WindowDisplay(), &desktop) == 0)
             {
                 while ( scale < 4 &&
                         picked.w * (scale + 1) <= desktop.w &&
@@ -4545,17 +5083,88 @@ void GFXEngine::SetResolution(const Common::Point &res, bool windowed)
         if (scale > 8)
             scale = 8;
 
-        System::SetVideoMode(Common::Point(picked.w * scale, picked.h * scale), 0, NULL);
+        // A mode larger than the desktop in window units only exists on a
+        // high-DPI display (the list offers its real pixel modes): size the
+        // window in window units so the drawable has the mode's pixels instead
+        // of opening a window several times the size of the screen.
+        Common::Point win(picked.w * scale, picked.h * scale);
+        SDL_DisplayMode desk;
+        const float dpi = System::PixelRatio();
+        if ( scale == 1 && dpi > 1.0f && SDL_GetDesktopDisplayMode(System::WindowDisplay(), &desk) == 0 &&
+             (picked.w > desk.w || picked.h > desk.h) )
+            win = Common::Point((int)(picked.w / dpi + 0.5f), (int)(picked.h / dpi + 0.5f));
+        // The native entry in a window: it fits the display's usable area with its frame (the
+        // taskbar / menu bar and the title bar stay visible), same shape. Before the restart
+        // that gives it its pixels the window would otherwise be larger than the screen; with
+        // them (Windows DPI aware) its client area would equal the whole monitor. Other sizes
+        // (gfx.custommodes too) keep the size they ask for, as before.
+        if ( picked.native && scale == 1 )
+        {
+            SDL_Rect area;
+            if ( SDL_GetDisplayUsableBounds(System::WindowDisplay(), &area) == 0 && area.w > 0 && area.h > 0 )
+            {
+                int top = 0, left = 0, bottom = 0, right = 0;
+                if ( SDL_GetWindowBordersSize(SDL_GL_GetCurrentWindow(), &top, &left, &bottom, &right) != 0 )
+                    top = 32;   // a title bar's worth when the platform does not say
+                const int maxW = std::max(640, area.w - left - right), maxH = std::max(480, area.h - top - bottom);
+                if ( win.x > maxW || win.y > maxH )
+                {
+                    const double f = std::min((double)maxW / win.x, (double)maxH / win.y);
+                    win = Common::Point((int)(win.x * f), (int)(win.y * f));
+                    fmt::printf("display: the native %dx%d window fitted to the usable area: %dx%d window units\n",
+                                picked.w, picked.h, win.x, win.y);
+                }
+            }
+        }
+
+        videoOk = System::SetVideoMode(win, 0, NULL) && videoOk;
+        if ( picked.native && scale == 1 )
+            System::KeepWindowInUsableArea();   // a resize keeps the old corner: the grown window can leave the area
     }
     
-    SetResVariables(picked);        
+    _layoutMission = mission;
+    UpdateRenderTarget(picked);   // the native entry on a larger drawable: drawn at its own size
+    {
+        const Common::Point logical = LayoutLogical(picked, mission);
+        SetResVariables(logical);
+        // every mission start prints it (an interface change between missions shows in the log even when the
+        // logical size equals the mode, 1x)
+        if ( logical != Common::Point(picked.w, picked.h) || mission )
+            fmt::printf("gfx: layout %dx%d -> logical %dx%d (aspect %s, interface %s, drawable %dx%d%s%s)\n",
+                        picked.w, picked.h, logical.x, logical.y, DisplayLayout::AspectKey(_aspectMode),
+                        DisplayLayout::UiSizeKey(_uiSizeSel), System::GetResolution().x, System::GetResolution().y,
+                        _rtFbo ? fmt::sprintf(", offscreen, window drawable %dx%d", System::DrawableSize().x,
+                                              System::DrawableSize().y).c_str() : "",
+                        TvMode() ? ", tv mode" : "");
+    }
     ApplyResolution();
     
-    RecreateScreenSurface();
+    bool surfaceOk = RecreateScreenSurface();
+    {
+        // test aid: UA_MODE_FAIL=WxH makes that size's change fail as an allocation failure would
+        static const char *mf = getenv("UA_MODE_FAIL");
+        int fw = 0, fh = 0;
+        if ( mf && sscanf(mf, "%dx%d", &fw, &fh) == 2 && fw == picked.w && fh == picked.h )
+        {
+            fmt::printf("display: test aid UA_MODE_FAIL: %dx%d fails\n", fw, fh);
+            surfaceOk = false;
+        }
+    }
     
     BeginFrame();
     SetPalette(palette_copy);
     
+    if ( !videoOk || !surfaceOk )
+    {
+        // not recorded: the caller goes back to a size that worked (SetResolution again re-applies it fully)
+        fmt::printf("display: %dx%d could not be used (%s); not recorded\n", picked.w, picked.h,
+                    !videoOk ? "the window change failed" : "the UI surface could not be allocated");
+        GfxSelectedMode = GfxMode();
+        Gui::Instance.SetScreenSize(GetScreenSize());
+        UpdateFBOSizes();
+        return false;
+    }
+
     GfxSelectedMode = picked;
     
     FSMgr::FileHandle *fil = uaOpenFileAlloc("env/vid.def", "w");
@@ -4572,6 +5181,7 @@ void GFXEngine::SetResolution(const Common::Point &res, bool windowed)
     Gui::Instance.SetScreenSize(GetScreenSize());
     
     UpdateFBOSizes();
+    return true;
 }
 
 const std::vector<GfxMode> &GFXEngine::GetAvailableModes()
@@ -4650,9 +5260,19 @@ uint8_t *GFXEngine::MakeScreenCopy(int *ow, int *oh)
         free(rgba);
     }
 #else
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glReadBuffer(GL_FRONT);
+    // Rows of w * 3 bytes, tightly packed: the read-back (PACK) alignment decides the row stride
+    // (UNPACK only affects uploads). At the default 4 a width like 1002 (3006 bytes) would be
+    // written with 3008-byte rows, past the end of buf.
+    GLint packAlign = 4;
+    glGetIntegerv(GL_PACK_ALIGNMENT, &packAlign);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    if ( _rtFbo )
+        BindFrameForRead();   // the offscreen frame (no front buffer of its own)
+    else
+        glReadBuffer(GL_FRONT);
     glReadPixels(0, 0, res.x, res.y, GL_RGB, GL_UNSIGNED_BYTE, buf);
+    UnbindFrameForRead();
+    glPixelStorei(GL_PACK_ALIGNMENT, packAlign);
 #endif
 
     *ow = res.x;
@@ -4674,8 +5294,13 @@ uint8_t *GFXEngine::MakeDepthScreenCopy(int *ow, int *oh)
     memset(buf, 0, res.x * res.y); // depth read-back does not exist in GLES
 #else
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glReadBuffer(GL_FRONT);
-    glReadPixels(0, 0, res.x, res.y, GL_DEPTH_COMPONENT, GL_UNSIGNED_BYTE, buf);
+    if ( _rtFbo )
+        memset(buf, 0, res.x * res.y);   // the offscreen target's depth is not kept readable
+    else
+    {
+        glReadBuffer(GL_FRONT);
+        glReadPixels(0, 0, res.x, res.y, GL_DEPTH_COMPONENT, GL_UNSIGNED_BYTE, buf);
+    }
 #endif
 
     *ow = res.x;
@@ -5294,6 +5919,9 @@ void GFXEngine::GetGlPixTypeFmt(GLint *format, GLint *type)
 // (hd-textures/ui/pack.txt) rather than something derived from the drawable.
 // ---------------------------------------------------------------------------
 static const int UI_SCALE_MAX = 4;
+// The UI backing surface's memory budget (CPU surface; the GPU texture is the same size).
+// 512 MiB keeps every 0.8.5 case unchanged (4K with the 3x pack: 298 MiB).
+const long long GFXEngine::kUiBackingBudget = 512LL << 20;
 static const int SCR_TILE_W = 64;
 static const int SCR_TILE_H = 32;
 
@@ -5319,6 +5947,7 @@ void GFXEngine::ResolveUiScale()
         _uiScale = 1;
     if ( _uiScale > UI_SCALE_MAX )
         _uiScale = UI_SCALE_MAX;
+    _uiScaleWant = _uiScale;   // RecreateScreenSurface may lower _uiScale to fit (BackingScale)
 
     if ( _uiScale > 1 )
         fmt::printf("ui-hd: UI bitmap scale %dx%s\n", _uiScale,
@@ -5466,6 +6095,7 @@ SDL_Surface *GFXEngine::UiSheetFor(TileMap *tileset)
         SDL_FreeSurface(tileset->hiTex);
         tileset->hiTex = NULL;
     }
+    _uiArtGen++;
 
     SDL_Surface *src = tileset->img ? tileset->img->GetSwTex() : NULL;
     if ( !src )
@@ -5556,19 +6186,27 @@ void GFXEngine::AttachUiSheet(TileMap *tileset, const std::string &sheetName)
 
     tileset->hiTex = hi;
     tileset->hiScale = n;
+    _uiArtGen++;   // window keys (WinSlot): a sheet's look changed
 }
 
-void GFXEngine::RecreateScreenSurface()
+int GFXEngine::MaxTextureSize()
+{
+    if ( _maxTexSize <= 0 )
+    {
+        GLint v = 0;
+        glGetIntegerv(GL_MAX_TEXTURE_SIZE, &v);
+        _maxTexSize = v > 0 ? v : 4096;
+        if ( const char *t = getenv("UA_MAX_TEX") ) // test aid: pretend a smaller GPU limit
+            if ( atoi(t) > 0 && atoi(t) < _maxTexSize )
+                _maxTexSize = atoi(t);
+    }
+    return _maxTexSize;
+}
+
+bool GFXEngine::RecreateScreenSurface()
 {
     FlushFills();
-    if ( ScreenSurface )
-        SDL_FreeSurface(ScreenSurface);
-
     ResolveUiScale();
-
-    ScreenSurface = SDL_CreateRGBSurface(0, _resolution.x * _uiScale, _resolution.y * _uiScale, _pixfmt->BitsPerPixel, _pixfmt->Rmask, _pixfmt->Gmask, _pixfmt->Bmask, _pixfmt->Amask);
-    _screenHashValid = false;
-    _screenNzValid = false;
 
     if ( !screenTex )
         glGenTextures(1, &screenTex);
@@ -5582,8 +6220,85 @@ void GFXEngine::RecreateScreenSurface()
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
-    // SDL_CreateRGBSurface zero-fills, so this is a cleared texture.
-    TexImageFromSurface(ScreenSurface, _glPixfmt, _glPixtype);
+    // The UI backing surface is logical x scale, as a CPU surface AND one GL texture. Start
+    // at the scale that fits the GPU's texture limit and the memory budget (LayoutLogical
+    // already clamped the logical size, at 1x too); allocate both and check GL; on failure
+    // step the scale down, then try the classic 640x480. The previous surface stays in use
+    // until a new pair is valid, so the HUD never has a missing surface. Scale >= 2 keeps
+    // the dirty-tile uploads. Sheets built at another scale are rebuilt on use (UiSheetFor).
+    SDL_Surface *old = ScreenSurface;
+    const int oldScale = _uiScale;
+    const Common::Point oldRes = _surfaceRes;
+    int start = DisplayLayout::BackingScale(_uiScaleWant, DisplayLayout::Size(_resolution.x, _resolution.y),
+                                            MaxTextureSize(), kUiBackingBudget);
+    if ( start != _uiScaleWant )
+        fmt::printf("ui-hd: UI bitmap scale %dx -> %dx for %dx%d (texture limit %d, budget %d MiB)\n", _uiScaleWant,
+                    start, _resolution.x, _resolution.y, MaxTextureSize(), (int)(kUiBackingBudget >> 20));
+
+    // One candidate pair: a zero-filled CPU surface becomes ScreenSurface and its GL texture
+    // is made from that surface (a cleared texture, never uninitialised GPU memory; the one
+    // upload call below is what tests/gl_texture_init_test.cpp checks). A GL error puts the
+    // previous surface back and frees the candidate.
+    auto tryAdopt = [&](const Common::Point &res, int s) -> bool {
+        if ( (long long)res.x * s > MaxTextureSize() || (long long)res.y * s > MaxTextureSize() )
+            return false;
+        SDL_Surface *n = SDL_CreateRGBSurface(0, res.x * s, res.y * s, _pixfmt->BitsPerPixel, _pixfmt->Rmask,
+                                              _pixfmt->Gmask, _pixfmt->Bmask, _pixfmt->Amask);
+        if ( !n )
+        {
+            fmt::printf("ui-hd: %dx%d UI surface failed (%s)\n", res.x * s, res.y * s, SDL_GetError());
+            return false;
+        }
+        ScreenSurface = n;
+        while ( glGetError() != GL_NO_ERROR ) {}
+        TexImageFromSurface(ScreenSurface, _glPixfmt, _glPixtype);
+        GLenum e = glGetError();
+        static int failAid = getenv("UA_UI_ALLOC_FAIL") ? atoi(getenv("UA_UI_ALLOC_FAIL")) : 0; // test aid
+        if ( failAid > 0 && e == GL_NO_ERROR )
+        {
+            failAid--;
+            e = GL_OUT_OF_MEMORY;
+        }
+        if ( e != GL_NO_ERROR )
+        {
+            fmt::printf("ui-hd: %dx%d UI texture failed (GL error 0x%x)\n", res.x * s, res.y * s, (unsigned)e);
+            ScreenSurface = old;
+            SDL_FreeSurface(n);
+            return false;
+        }
+        return true;
+    };
+
+    bool ok = false;
+    for ( int s = start; s >= 1 && !ok; s-- )
+        if ( (ok = tryAdopt(_resolution, s)) )
+            _uiScale = s;
+    const bool requested = ok; // the layout asked for (any scale); the fallbacks below report false
+    if ( !ok && _resolution != Common::Point(DEFAULT_WIDTH, DEFAULT_HEIGHT) )
+    {
+        fmt::printf("ui-hd: falling back to the classic %dx%d layout\n", DEFAULT_WIDTH, DEFAULT_HEIGHT);
+        SetResVariables(Common::Point(DEFAULT_WIDTH, DEFAULT_HEIGHT));
+        if ( (ok = tryAdopt(_resolution, 1)) )
+            _uiScale = 1;
+    }
+    if ( !ok )
+    {
+        // nothing could be allocated: keep the working surface (ScreenSurface == old) and its
+        // layout, and make its texture from it again (a failed attempt may have replaced it)
+        fmt::printf("ui-hd: no new UI surface; keeping the previous one\n");
+        if ( old )
+        {
+            _uiScale = oldScale;
+            SetResVariables(oldRes);
+            TexImageFromSurface(old, _glPixfmt, _glPixtype);
+        }
+        return false;
+    }
+    if ( old && old != ScreenSurface )
+        SDL_FreeSurface(old);
+    _surfaceRes = _resolution;
+    _screenHashValid = false;
+    _screenNzValid = false;
     CheckNewLayerTexture("screen layer", ScreenSurface->w, ScreenSurface->h);
 
     // Tiled upload only for the hi-density UI (UI pack on); the classic 1x path
@@ -5601,8 +6316,85 @@ void GFXEngine::RecreateScreenSurface()
         _scrTileGpu.assign(_scrTilesX * _scrTilesY, 1);   // conservative: re-upload every tile once
         _scrGpuAny = true;
     }
+    {
+        const char *sv = getenv("UA_UI_1XSCAN");
+        _scr1x = !_scrTiled && !_vrMode && ScreenSurface && ScreenSurface->format->BytesPerPixel == 4 &&
+                 !(sv && sv[0] == '0');
+        if ( _scr1x )
+        {
+            _scrTilesX = (ScreenSurface->w + SCR_TILE_W - 1) / SCR_TILE_W;
+            _scrTilesY = (ScreenSurface->h + SCR_TILE_H - 1) / SCR_TILE_H;
+            _scrTileGpu.assign(_scrTilesX * _scrTilesY, 1);   // unknown GPU content: send every tile once
+            _scrGpuAny = true;
+        }
+    }
+    {
+        static int hz = -1;
+        if ( hz < 0 )
+        {
+            const char *v = getenv("UA_MAP_HZ");
+            hz = v ? std::max(0, atoi(v)) : 30;
+        }
+        _rg.Setup(_scrTiled ? ScreenSurface->w : 0, _scrTiled ? ScreenSurface->h : 0, SCR_TILE_W, SCR_TILE_H, _scrTiled ? hz : 0);
+        _rgHz = hz;
+        std::vector<uint8_t>().swap(_blendTiles);
+        if ( _scrTiled && WinOverWanted() )
+        {
+            try { _blendTiles.assign((size_t)_scrTilesX * _scrTilesY, 0); }
+            catch ( const std::bad_alloc & ) { std::vector<uint8_t>().swap(_blendTiles); }
+        }
+        _blendTrack = false;
+        std::vector<uint32_t>().swap(_rgSnap);
+        std::vector<uint32_t>().swap(_rgA);
+        std::vector<uint32_t>().swap(_rgTextSnap);
+        std::vector<uint32_t>().swap(_rgTextA);
+        _rgTextRects.clear();
+        _rgTextRectsA.clear();
+        _rgTextDrawing = 0;
+        std::vector<uint8_t>().swap(_rgWinPass[kMapProbe]);
+        std::vector<uint8_t>().swap(_rgWinTileOk[kMapProbe]);
+        _rgWinComp[kMapProbe] = false;
+        _rgWinUnderRecent[kMapProbe] = 0;
+        _winProbePending[kMapProbe] = 0;
+        _winProbeDefer[kMapProbe] = false;
+        {
+            const char *v = getenv("UA_WIN_CACHE");
+            _winCacheOn = !(v && v[0] == '0');
+#ifdef UA_TEST_HOOKS
+            v = getenv("UA_WIN_VERIFY");   // (test builds only)
+            _winVerify = v && v[0] == '1';
+#endif
+        }
+        // off (UA_WIN_CACHE=0) or no tiled layer: the window trackers get no tile masks and are never walked
+        _winTrackersOn = _scrTiled && _winCacheOn;
+        for (int i = 0; i < kWinRegions; i++)
+        {
+            _rgWin[i].SetKeyOnly(true);
+            _rgWin[i].Setup(_winTrackersOn ? ScreenSurface->w : 0, _winTrackersOn ? ScreenSurface->h : 0, SCR_TILE_W, SCR_TILE_H,
+                            _winTrackersOn ? 1 : 0);
+            std::vector<uint32_t>().swap(_rgWinSnap[i]);
+            std::vector<uint32_t>().swap(_rgWinTextSnap[i]);
+            _rgWinTextRects[i].clear();
+            std::vector<uint8_t>().swap(_rgWinPass[i]);
+            std::vector<uint8_t>().swap(_rgWinTileOk[i]);
+            _rgWinComp[i] = false;
+            _rgWinUnderRecent[i] = 0;
+            _winProbePending[i] = 0;
+            _winProbeDefer[i] = false;
+            _rgGate[i].Reset();
+        }
+        _rgGate[kMapProbe].Reset();
+        _winProbeDirty = false;
+        std::vector<uint32_t>().swap(_winProbeSave);
+        std::vector<uint32_t>().swap(_winProbeTextSave);
+        _rgPlaced.clear();
+        _textRectsFrame.clear();
+        _winDrawing = -1;
+        _uiArtGen++;
+    }
 
     RecreateTextSurface();
+    return requested;
 }
 
 // Tiled screen surface (see gfx.h). Marks every tile holding a non-zero pixel.
@@ -5612,12 +6404,1478 @@ void GFXEngine::MarkScreen(int x, int y, int w, int h)
         return;
     int x0 = std::max(0, x), y0 = std::max(0, y);
     int x1 = std::min(ScreenSurface->w, x + w), y1 = std::min(ScreenSurface->h, y + h);
-    if ( x1 <= x0 || y1 <= y0 )
+    if ( x1 <= x0 || y1 <= y0 || _rgVerifyMute )
         return;
+    auto clearTile = [this](int tx, int ty, int tw, int th) { ClearRetainedTile(tx, ty, tw, th); };
+    _rg.OnMark(x0, y0, x1 - x0, y1 - y0, clearTile);
+    for (int i = 0; i < kWinRegions && _winTrackersOn; i++)
+        if ( _rgWinIdle[i] <= 1 )   // only windows placed last frame (an idle one holds nothing)
+            _rgWin[i].OnMark(x0, y0, x1 - x0, y1 - y0, clearTile);
     for (int ty = y0 / SCR_TILE_H; ty <= (y1 - 1) / SCR_TILE_H; ty++)
         for (int tx = x0 / SCR_TILE_W; tx <= (x1 - 1) / SCR_TILE_W; tx++)
             _scrTileNow[ty * _scrTilesX + tx] = 1;
 }
+
+// Retained UI region (gfx.h RegionSlot, rules in ui_region.h).
+static double RegionNowMs()
+{
+    return SDL_GetPerformanceCounter() * 1000.0 / SDL_GetPerformanceFrequency();
+}
+
+void GFXEngine::RegionClearTiles()
+{
+    _rg.ForEachHeld([this](int x, int y, int w, int h) { ClearRetainedTile(x, y, w, h); });
+    _rg.DropHeld();
+}
+
+// A retained tile given up (map or window): zeroed whole, never through SDL_FillRect, which obeys
+// the clip a text draw may have installed at that moment (ui_region.h ClearPixels32).
+void GFXEngine::ClearRetainedTile(int x, int y, int w, int h)
+{
+#ifdef UA_TEST_HOOKS
+    // test aid UA_UI_OLDCLEAR=1: the clipped fill this replaced (to reproduce what it left behind)
+    static int oldClear = -1;
+    if ( oldClear < 0 ) { const char *v = getenv("UA_UI_OLDCLEAR"); oldClear = (v && v[0] == '1') ? 1 : 0; }
+    if ( oldClear )
+    {
+        SDL_Rect r = {x, y, w, h};
+        SDL_FillRect(ScreenSurface, &r, 0);
+    }
+    else
+#endif
+        UiRegion::ClearPixels32((uint8_t *)ScreenSurface->pixels, ScreenSurface->pitch, ScreenSurface->w, ScreenSurface->h, x, y, w, h);
+    if ( _scrVerify )
+    {
+        // UA_UI_TILED=2: a tile given up must be empty now, whatever clip is installed
+        static long long released = 0, notClear = 0;
+        released++;
+        bool clean = true;
+        for (int yy = std::max(0, y); yy < std::min(ScreenSurface->h, y + h) && clean; yy++)
+        {
+            const uint32_t *row = (const uint32_t *)((const uint8_t *)ScreenSurface->pixels + (size_t)yy * ScreenSurface->pitch);
+            for (int xx = std::max(0, x); xx < std::min(ScreenSurface->w, x + w); xx++)
+                if ( row[xx] ) { clean = false; break; }
+        }
+        if ( !clean )
+            notClear++;
+        if ( !clean || released % 500 == 0 )
+            printf("ui-region clear check: %lld retained tiles given up, %lld not fully cleared%s\n", released, notClear,
+                   clean ? "" : " (this one)");
+    }
+}
+
+int UaBlit(SDL_Surface *s, const SDL_Rect *sr, SDL_Surface *d, SDL_Rect *dr)
+{
+    SDL_Rect whole;
+    if ( !dr && d ) { whole = SDL_Rect{0, 0, d->w, d->h}; }
+    const int rc = SDL_UpperBlit(s, sr, d, dr);
+    if ( rc == 0 )
+        Engine.NoteBlit(s, d, dr ? dr : &whole);
+    return rc;
+}
+
+int UaBlitScaled(SDL_Surface *s, const SDL_Rect *sr, SDL_Surface *d, SDL_Rect *dr)
+{
+    SDL_Rect whole;
+    if ( !dr && d ) { whole = SDL_Rect{0, 0, d->w, d->h}; }
+    const int rc = SDL_UpperBlitScaled(s, sr, d, dr);
+    if ( rc == 0 )
+        Engine.NoteBlit(s, d, dr ? dr : &whole);
+    return rc;
+}
+
+void GFXEngine::NoteBlit(SDL_Surface *src, SDL_Surface *dst, const SDL_Rect *dr)
+{
+    if ( !_blendTrack || _rgVerifyMute || dst != ScreenSurface || !src || !dr || dr->w <= 0 || dr->h <= 0 || _blendTiles.empty() )
+        return;
+    SDL_BlendMode bm = SDL_BLENDMODE_NONE;
+    if ( SDL_GetSurfaceBlendMode(src, &bm) == 0 && bm == SDL_BLENDMODE_NONE )
+        return;   // a replacement (colour-keyed or not): composable
+    const int x0 = std::max(0, (int)dr->x), y0 = std::max(0, (int)dr->y);
+    const int x1 = std::min(ScreenSurface->w, dr->x + dr->w), y1 = std::min(ScreenSurface->h, dr->y + dr->h);
+    for (int ty = y0 / SCR_TILE_H; ty <= (y1 - 1) / SCR_TILE_H && x1 > x0 && y1 > y0; ty++)
+        for (int tx = x0 / SCR_TILE_W; tx <= (x1 - 1) / SCR_TILE_W; tx++)
+            _blendTiles[(size_t)ty * _scrTilesX + tx] = 1;
+}
+
+bool GFXEngine::RgMayProbe(int id, bool timerOnly) const
+{
+    double fpp = id == kMapProbe ? (1000.0 / std::max(1, _rgHz)) / std::max(0.5, _frameMsAvg) : -1.0;
+#ifdef UA_TEST_HOOKS
+    // test aid UA_PROBE_ANYRATE=1 (test builds): the map's frames-per-period rule off, so that a verifier run (slow frames)
+    // still exercises the map composed over markers; every other rule stays
+    static int anyRate = -1;
+    if ( anyRate < 0 ) { const char *v = getenv("UA_PROBE_ANYRATE"); anyRate = (v && v[0] == '1') ? 1 : 0; }
+    if ( anyRate )
+        fpp = -1.0;
+#endif
+    return _rgGate[id].MayProbe(timerOnly, _rgFrame, fpp);
+}
+
+void GFXEngine::WinProbeAbort(int id)
+{
+    if ( id >= 0 && id <= kMapProbe && _winProbeDefer[id] )
+        _winProbeOk[id] = false;   // WinProbeBegin then finishes without composing
+}
+
+// 4K at 3x, half the screen: 2 x 75 MB. Bigger maps are drawn every frame as before.
+const size_t GFXEngine::kRegionBudget = 160u << 20;
+const uint32_t GFXEngine::kWinProbe;
+
+void GFXEngine::SetFadeRound(bool round)
+{
+#ifndef UA_GLES
+    _fogFlag = round ? 2.0f : 1.0f;   // RenderStates refreshes Fog.x / AlphaFog.x on the next draw
+#else
+    (void)round;                      // Quest: depth fade as before
+#endif
+}
+
+// Exact-size storage for a region copy (no geometric growth past the cap); false = no memory.
+static bool RegionBuf(std::vector<uint32_t> &buf, size_t n)
+{
+    if ( buf.size() == n && buf.capacity() == n )
+        return true;
+    std::vector<uint32_t>().swap(buf);
+#ifdef UA_TEST_HOOKS
+    // test aid UA_UI_ALLOC_FAIL=region:<n> (test builds only): the next n map / window copy allocations fail
+    static int failAid = -1;
+    if ( failAid < 0 )
+    {
+        const char *v = getenv("UA_UI_ALLOC_FAIL");
+        failAid = (v && !strncmp(v, "region:", 7)) ? atoi(v + 7) : 0;
+    }
+    if ( failAid > 0 )
+    {
+        failAid--;
+        printf("ui-region: copy of %zu px not made (test aid)\n", n);
+        return false;
+    }
+#endif
+    try
+    {
+        std::vector<uint32_t>(n).swap(buf);
+    }
+    catch ( const std::bad_alloc & )
+    {
+        std::vector<uint32_t>().swap(buf);
+        return false;
+    }
+    return true;
+}
+
+static void RectListAdd(std::vector<SDL_Rect> &list, const SDL_Rect &r);   // (text layer, below)
+
+int GFXEngine::RegionSlot(int lx, int ly, int lw, int lh, uint64_t key, uint64_t keyA)
+{
+    if ( !RegionEligible() )
+        return 1;   // no slot this frame: the tracker drops what it holds
+    Screen();   // any queued tile fills land first
+    const int n = _uiScale;
+    int x0 = std::max(0, lx * n), y0 = std::max(0, ly * n);
+    int x1 = std::min(ScreenSurface->w, (lx + lw) * n), y1 = std::min(ScreenSurface->h, (ly + lh) * n);
+    UiRegion::Rect r(x0, y0, std::max(0, x1 - x0), std::max(0, y1 - y0));
+    const UiRegion::Rect T = TextSurface ? WinTextRect(lx, ly, lw, lh) : UiRegion::Rect();
+    // one budget for every saved copy: its own copies, its probe mask (if any) and everything the windows keep
+    if ( ((size_t)r.w * r.h + (size_t)T.w * T.h) * 4 * 2 + _rgWinPass[kMapProbe].capacity() + RgWindowsResident() > kRegionBudget )
+    {
+        // over the memory cap: no slot this frame, so the tracker drops what it holds
+        std::vector<uint32_t>().swap(_rgSnap);
+        std::vector<uint32_t>().swap(_rgA);
+        std::vector<uint32_t>().swap(_rgTextSnap);
+        std::vector<uint32_t>().swap(_rgTextA);
+        return 1;
+    }
+    // a retained window already placed under it this frame: drawn as before (no slot), so two
+    // regions never hold the same tile
+    if ( RgPlacedOverlap(r) )
+        return 1;
+    _rgPlaced.push_back(r);
+    _rgIdleFrames = 0;
+    // layer or window changes (surface scale, drawable size) never reuse an old drawing
+    const Common::Point drw = System::GetResolution();
+    bool textUnder = false;
+    if ( !TextSurface )
+    {
+        const int geo[] = {n, ScreenSurface->w, ScreenSurface->h, drw.x, drw.y};
+        key = UiRegion::Fnv(key, geo, sizeof(geo));
+        keyA = UiRegion::Fnv(keyA, geo, sizeof(geo));
+    }
+    else
+    {
+        // with the text layer also its size, the logical size and the interface art (tile sheets, fonts,
+        // palette: the map's text is kept as drawn with the hi-res font of that moment)
+        const int geo[] = {n, ScreenSurface->w, ScreenSurface->h, drw.x, drw.y, _resolution.x, _resolution.y,
+                           TextSurface->w, TextSurface->h};
+        key = UiRegion::FnvV(UiRegion::Fnv(key, geo, sizeof(geo)), _uiArtGen);
+        keyA = UiRegion::FnvV(UiRegion::Fnv(keyA, geo, sizeof(geo)), _uiArtGen);
+        // text drawn under the map this frame: its saved drawing would cover those glyphs where the
+        // fresh one clears them (text cover); drawn as before (the tracker sees it as drawn under)
+        const UiRegion::Rect U = UnderTextRect(r, T);   // (the text cover's own mapping, as WinSlot)
+        for (const SDL_Rect &q : _textRectsFrame)
+            if ( q.x < U.x + U.w && U.x < q.x + q.w && q.y < U.y + U.h && U.y < q.y + q.h )
+            {
+                _rg.NoteBefore(r.x, r.y, r.w, r.h);
+                textUnder = true;
+                break;
+            }
+    }
+    static int reuse = -1;
+    if ( reuse < 0 ) { const char *v = getenv("UA_MAP_LAYER"); reuse = (v && v[0] == '0') ? 0 : 1; }
+    const double now = RegionNowMs();
+    {
+        // UA_MAP_STATS=1: one line every 5 s (measurements).
+        static int on = -1;
+        static double last = 0;
+        if ( on < 0 ) { const char *v = getenv("UA_MAP_STATS"); on = (v && v[0] == '1') ? 1 : 0; last = now; }
+        if ( on && now - last >= 5000.0 )
+        {
+            const UiRegion::Tracker::Stats &st = _rg.GetStats();
+            long long tpx = 0;
+            for (const SDL_Rect &q : _rgTextRects)
+                tpx += (long long)q.w * q.h;
+            printf("ui-region: map %dx%d px, drawn %lld, reused %lld, tiles copied back %lld, uploads skipped %lld, held dropped %lld; drawing %.2f ms avg; units only %lld (tiles restored %lld); last other write %d,%d %dx%d; text rects %zu (%lld px, layer part %zu); slots with: no valid drawing %ld, drew outside %ld, text %ld, rect change %ld, key change %ld, timer %ld, drawn under %ld, under in the saved drawing %ld (last box drawn under it %d,%d %dx%d); reused over an underlay %ld; probed copy %s (%d of its tiles blend or were left out, %ld probe drawings)\n",
+                   r.w, r.h, st.fresh, st.replay, st.copied, st.keptSkips, st.dropped, st.fresh ? _rgDrawMs / st.fresh : 0.0, st.unitsOnly, st.restored,
+                   _rg.LastForeign().x, _rg.LastForeign().y, _rg.LastForeign().w, _rg.LastForeign().h, _rgTextRects.size(), tpx, _rgTextRectsA.size(),
+                   _rgWhy[0], _rgWhy[1], _rgWhy[2], _rgWhy[3], _rgWhy[4], _rgWhy[5], _rgWhy[6], _rgWhy[7],
+                   _rgUnderBox.x, _rgUnderBox.y, _rgUnderBox.w, _rgUnderBox.h, _rgWinOver[kMapProbe],
+                   _rgWinComp[kMapProbe] ? "in use" : "none", RgBlendTiles(kMapProbe), _rgWinProbeDraws[kMapProbe]);
+            last = now;
+        }
+    }
+    const size_t tn = (size_t)T.w * T.h;
+    if ( _rg.Valid() && (_rgSnap.size() != (size_t)_rg.R().w * _rg.R().h ||
+                         (TextSurface && !_rgTextRects.empty() && _rgTextSnap.size() != tn)) )
+        _rg.Invalidate();   // (never: a valid drawing has its copies) drawn anew rather than copied from nothing
+    if ( TextSurface && _rg.Valid() )
+    {
+        // putting its text back (REPLAY / unit-layer drawing) must not run out of memory half way
+        bool room = TextPutReserve(std::max(_rgTextRects.size(), _rgTextRectsA.size()) + 1);
+        if ( room )
+        {
+            try { _rgTextRects.reserve(_rgTextRectsA.size()); }
+            catch ( const std::bad_alloc & ) { room = false; }
+        }
+        if ( !room )
+            _rg.Invalidate();   // drawn instead
+    }
+    // the window/sector layer is reused only with its text copy (when it drew any text)
+    const bool aText = !TextSurface || _rgTextRectsA.empty() || (_rgTextA.size() == tn && T == _rgTextR);
+    // units' markers drawn under the map (drawn before the windows): its last drawing is reused over them where it
+    // composes with them exactly (as a window's, WinSlot); the probes need the window switch on too
+    const bool overOn = WinOverOn() && _winCacheOn;
+    const bool compBefore = _rgWinComp[kMapProbe];
+    const UiRegion::Tracker::Action act = _rg.SlotOver(r, key, keyA, now, reuse && _rgA.size() == (size_t)r.w * r.h && aText,
+        [&](const UiRegion::Rect &rr) { return overOn && !textUnder && WinUnderComposable(kMapProbe, rr); });
+    _winTextUnder[kMapProbe] = textUnder;
+    if ( _rg.UnderNow() && !textUnder && overOn )
+        _rgWinUnderRecent[kMapProbe] = 600;   // drawings of the next ~10 s are probed (RegionDrawn)
+    (void)compBefore;
+    {
+        // probe gating (gfx.h): key stability and gap, the pay-off of a probed copy, a timed redraw alone never probes
+        const bool keyChanged = key != _rgMapLastKey;
+        _rgMapLastKey = key;
+        _rgGate[kMapProbe].KeySeen(keyChanged);
+        _rgGate[kMapProbe].Outcome(act != UiRegion::Tracker::REPLAY, _rgFrame);
+        _rgFrameKind[kMapProbe] = act == UiRegion::Tracker::REPLAY ? UiRegion::ProbeGate::FRAME_REUSED : UiRegion::ProbeGate::FRAME_DRAWN;
+        _rgMapTimerOnly = _rg.LastWhy() == 32;
+    }
+    for (int b = 0; b < 8; b++)
+        if ( _rg.LastWhy() & (1 << b) )
+            _rgWhy[b]++;   // (UA_MAP_STATS)
+    if ( _rg.UnderNow() )
+        _rgUnderBox = _rg.BeforeBox();
+    _drawFail = false;   // this frame's map drawing steps (RegionLayerDone / RegionDrawn)
+    if ( act != UiRegion::Tracker::REPLAY )
+        _rgWinComp[kMapProbe] = false;   // its saved pixels change (a unit-layer drawing too): composed again only after new probes
+    if ( act == UiRegion::Tracker::DRAW )
+    {
+        RegionClearTiles();   // the old drawing, wherever it was
+        _rgDrawT0 = now;
+        _rgTextR = T;
+        _rgTextRects.clear();
+        _rgTextRectsA.clear();
+        _rgTextDrawing = TextSurface ? 1 : 0;   // its text is recorded (TextLayerDirty)
+#ifdef UA_TEST_HOOKS
+        _vHashOn = _winVerify;
+        _vHash = UiRegion::kFnvSeed;
+#endif
+        BlendTrackStart();
+        _probeClip[kMapProbe] = _clip;
+        _probePen[kMapProbe] = _field_4;
+        return 1;
+    }
+    const UiRegion::Rect &R = _rg.R();
+    if ( act == UiRegion::Tracker::DRAW_UNITS )
+    {
+        _rgDrawT0 = now;
+        if ( TextSurface )
+        {
+            // the window/sector layer's text back in place (the unit layer's text is drawn now, recorded)
+            RgTextPutBack(_rgTextRectsA, _rgTextA);
+            _rgTextRects = _rgTextRectsA;   // (capacity reserved before the slot: RgTextReserve)
+            _rgTextDrawing = 2;
+        }
+#ifdef UA_TEST_HOOKS
+        _vHashOn = _winVerify;
+        _vHash = _rgHashA;   // what the kept window/sector layer drew, then the unit layer
+#endif
+        _rg.ForEachRestore([this, &R](int x, int y, int w, int h) {
+            MarkScreen(x, y, w, h);
+            uint8_t *dst = (uint8_t *)ScreenSurface->pixels;
+            for (int yy = y; yy < y + h; yy++)
+                memcpy(dst + (size_t)yy * ScreenSurface->pitch + (size_t)x * 4,
+                       &_rgA[(size_t)(yy - R.y) * R.w + (x - R.x)], (size_t)w * 4);
+        });
+        return 2;
+    }
+    const bool over = _rg.UnderNow();   // reused over units' markers drawn under it (composable tiles only: SlotOver)
+    _mapVerifyOver = false;
+    if ( over )
+    {
+        _rgWinOver[kMapProbe]++;
+#ifdef UA_TEST_HOOKS
+        if ( _winVerify )
+        {
+            // what lies under it now (a kept tile holds only the map's own last drawing: nothing under there)
+            _mapVerifyUnder.resize((size_t)R.w * R.h);
+            for (int yy = 0; yy < R.h; yy++)
+            {
+                const uint32_t *row = (const uint32_t *)((const uint8_t *)ScreenSurface->pixels + (size_t)(R.y + yy) * ScreenSurface->pitch) + R.x;
+                for (int xx = 0; xx < R.w; xx++)
+                    _mapVerifyUnder[(size_t)yy * R.w + xx] =
+                        _rg.Keep((size_t)((R.y + yy) / SCR_TILE_H) * _scrTilesX + (R.x + xx) / SCR_TILE_W) ? 0 : row[xx];
+            }
+            _mapVerifyOver = true;
+        }
+#endif
+    }
+    const std::vector<uint8_t> &pass = _rgWinPass[kMapProbe];
+    _rg.ForEachCopyBack([this, &R, over, &pass](int x, int y, int w, int h) {
+        uint8_t *dst = (uint8_t *)ScreenSurface->pixels;
+        for (int sx = x; sx < x + w; )
+        {
+            // per tile: copied back, or composed over what was drawn under it there
+            const int ex = std::min(x + w, (sx / SCR_TILE_W + 1) * SCR_TILE_W);
+            const bool compose = over && _rg.BeforeTile((size_t)(y / SCR_TILE_H) * _scrTilesX + sx / SCR_TILE_W);
+            for (int yy = y; yy < y + h; yy++)
+            {
+                const size_t o = (size_t)(yy - R.y) * R.w + (sx - R.x);
+                uint32_t *d = (uint32_t *)(dst + (size_t)yy * ScreenSurface->pitch) + sx;
+                if ( compose )
+                    UiRegion::ComposeOver(d, &_rgSnap[o], &pass[o], ex - sx);
+                else
+                    memcpy(d, &_rgSnap[o], (size_t)(ex - sx) * 4);
+            }
+            sx = ex;
+        }
+        MarkScreen(x, y, w, h);
+    });
+    if ( TextSurface )
+        RgTextPutBack(_rgTextRects, _rgTextSnap);   // and its text, as drawn
+    return 0;
+}
+
+// The map's text rects back into the text layer (cleared at frame start) from a copy taken right after
+// the drawing (RgTextKeep), and counted as drawn now: uploaded, cleared next frame, under the text cover
+// of later tiles and seen by later windows' text-under test (as WinSlot does for a window's text).
+bool GFXEngine::RgTextPutBack(const std::vector<SDL_Rect> &rects, const std::vector<uint32_t> &px)
+{
+    const UiRegion::Rect &TR = _rgTextR;
+    if ( !TextSurface || rects.empty() || px.size() != (size_t)TR.w * TR.h )
+        return false;
+    uint8_t *dst = (uint8_t *)TextSurface->pixels;
+    for (const SDL_Rect &q : rects)
+    {
+        for (int yy = q.y; yy < q.y + q.h; yy++)
+            memcpy(dst + (size_t)yy * TextSurface->pitch + (size_t)q.x * 4, &px[(size_t)(yy - TR.y) * TR.w + (q.x - TR.x)], (size_t)q.w * 4);
+        RectListAdd(_textDirtyCur, q);
+        if ( _textRectsFrame.size() < 4096 )
+            _textRectsFrame.push_back(q);
+        if ( TextCoverOn() )
+            _textDrawn.Add(TextCover::Rect(q.x, q.y, q.w, q.h));
+    }
+    return true;
+}
+
+// Copy the given text rects (all inside _rgTextR) out of the text layer; false = no memory.
+bool GFXEngine::RgTextKeep(const std::vector<SDL_Rect> &rects, std::vector<uint32_t> &px)
+{
+    const UiRegion::Rect &TR = _rgTextR;
+    if ( rects.empty() )
+        return true;
+    if ( !TextSurface || !RegionBuf(px, (size_t)TR.w * TR.h) )
+        return false;
+    const uint8_t *src = (const uint8_t *)TextSurface->pixels;
+    for (const SDL_Rect &q : rects)
+        for (int yy = q.y; yy < q.y + q.h; yy++)
+            memcpy(&px[(size_t)(yy - TR.y) * TR.w + (q.x - TR.x)], src + (size_t)yy * TextSurface->pitch + (size_t)q.x * 4, (size_t)q.w * 4);
+    return true;
+}
+
+void GFXEngine::RegionFrameEnd()
+{
+    WinAbFrame();
+    _rgFrame++;
+    {
+        const double now = RegionNowMs();
+        if ( _frameEndLast > 0 )
+        {
+            _frameMsAvg = _frameMsAvg * 0.9 + std::min(200.0, now - _frameEndLast) * 0.1;
+            // what each region did this frame, against how long the frame took (the pay-off of its probes)
+            for (int i = 0; i <= kMapProbe; i++)
+                _rgGate[i].FrameTime(_rgFrameKind[i], now - _frameEndLast);
+        }
+        for (int i = 0; i <= kMapProbe; i++)
+            _rgFrameKind[i] = -1;
+        _frameEndLast = now;
+    }
+    _rg.FrameEnd();
+    for (int i = 0; i < kWinRegions && _winTrackersOn; i++)
+    {
+        _rgWin[i].FrameEnd();
+        if ( _rgWinUnderRecent[i] > 0 )
+            _rgWinUnderRecent[i]--;
+        if ( ++_rgWinIdle[i] == 600 )   // ~10 s without that window: give its copies back
+        {
+            std::vector<uint32_t>().swap(_rgWinSnap[i]);
+            std::vector<uint32_t>().swap(_rgWinTextSnap[i]);
+            std::vector<uint8_t>().swap(_rgWinPass[i]);
+            _rgWinComp[i] = false;
+        }
+    }
+    _rgPlaced.clear();
+    _textRectsFrame.clear();
+    _winVerifyOver = false;
+    _mapVerifyOver = false;
+    if ( _rgWinUnderRecent[kMapProbe] > 0 )
+        _rgWinUnderRecent[kMapProbe]--;
+    if ( _rgFrame - _winProbeLast == 600 )   // ~10 s without a probe drawing: give its working copies back
+    {
+        std::vector<uint32_t>().swap(_winProbeSave);
+        std::vector<uint32_t>().swap(_winProbeTextSave);
+    }
+    if ( ++_rgIdleFrames == 600 )   // ~10 s without the map: give the buffers back
+    {
+        std::vector<uint32_t>().swap(_rgSnap);
+        std::vector<uint32_t>().swap(_rgA);
+        std::vector<uint32_t>().swap(_rgTextSnap);
+        std::vector<uint32_t>().swap(_rgTextA);
+        std::vector<uint8_t>().swap(_rgWinPass[kMapProbe]);
+        _rgWinComp[kMapProbe] = false;
+    }
+    _rgTextDrawing = 0;
+    _vHashOn = false;
+}
+
+void GFXEngine::RegionLayerDone()
+{
+    if ( !_scrTiled || !_rg.On() || !_rg.Inside() || _rg.UnitsPath() )
+        return;
+    // the unit layer's text follows; the layer's own text rects so far
+    _rgTextDrawing = _rgTextDrawing ? 2 : 0;
+#ifdef UA_TEST_HOOKS
+    _rgHashA = _vHash;
+#endif
+    _rgTextRectsA.clear();
+    static int reuse = -1;
+    if ( reuse < 0 ) { const char *v = getenv("UA_MAP_LAYER"); reuse = (v && v[0] == '0') ? 0 : 1; }
+    if ( !reuse || _rg.Spilled() || _rg.TextSeen() || _rg.UnderNow() || _drawFail )
+        return;   // the copy could not be reused (or a draw step failed): don't make it
+    if ( TextSurface && !RgTextKeep(_rgTextRects, _rgTextA) )
+        return;   // no memory for its text: the layer is not reused
+    if ( TextSurface )
+    {
+        try { _rgTextRectsA = _rgTextRects; }
+        catch ( const std::bad_alloc & ) { std::vector<SDL_Rect>().swap(_rgTextRectsA); return; }   // the layer is not reused
+    }
+    Screen();
+    const UiRegion::Rect &R = _rg.R();
+    if ( !RegionBuf(_rgA, (size_t)R.w * R.h) )
+        return;   // no memory: the layer is not reused
+    const uint8_t *src = (const uint8_t *)ScreenSurface->pixels;
+    for (int y = 0; y < R.h; y++)
+        memcpy(&_rgA[(size_t)y * R.w], src + (size_t)(R.y + y) * ScreenSurface->pitch + (size_t)R.x * 4, (size_t)R.w * 4);
+    _rg.LayerDone();
+}
+
+void GFXEngine::RegionDrawn()
+{
+    if ( !_scrTiled || !_rg.On() || !_rg.Inside() )
+        return;
+    Screen();   // the map's queued fills are part of its drawing
+    static int told = 0;
+    if ( (_rg.Spilled() || _rg.TextSeen()) && told < 3 )
+    {
+        told++;
+        printf("ui-region: map drew %s; drawn every frame while that lasts\n",
+               _rg.Spilled() ? "outside its window" : "into the text layer");
+    }
+    const UiRegion::Rect &R = _rg.R();
+    const uint8_t *src = (const uint8_t *)ScreenSurface->pixels;
+    bool copied = !_drawFail;   // a failed draw step: not kept
+    _rgTextDrawing = 0;
+#ifdef UA_TEST_HOOKS
+    _rgHashFull = _vHash;
+    _vHashOn = false;
+#endif
+    // units' markers drawn under it lately (and no text under it now): its copy is made from probe drawings
+    // (WinProbeBegin with kMapProbe), which also tell how it composes with them; not on a unit-layer drawing
+    const int M = kMapProbe;
+    const bool under = _rg.UnderNow();
+    // (the map is drawn at its timed rate: it is probed only while something is under it, not "lately")
+    _blendTrack = false;   // (the drawing's blended tiles stay in _blendTiles for the probes)
+    bool probe = WinOverOn() && _winCacheOn && copied && under && !_rg.Spilled() && !_rg.TextSeen() && !_rg.UnitsPath() &&
+                 !_winTextUnder[M] && RgMayProbe(M, _rgMapTimerOnly);
+    // the probe mask (1 byte a pixel) must fit the copies' budget as well
+    if ( probe && ((size_t)R.w * R.h + (size_t)_rgTextR.w * _rgTextR.h) * 4 * 2 + (size_t)R.w * R.h + RgWindowsResident() > kRegionBudget )
+        probe = false;
+    if ( probe && !RegionBuf(_winProbeSave, (size_t)R.w * R.h) )
+        probe = false;
+    if ( _rg.Spilled() || _rg.TextSeen() || (under && !probe) )
+        ;   // drawn again next frame anyway (Slot): no snapshot
+    else if ( copied && TextSurface && !RgTextKeep(_rgTextRects, _rgTextSnap) )
+        copied = false;   // no memory for its text: not reused
+    // (with something under it: the copy is this drawing, its tiles with something under them replaced from the probe
+    // drawing over an empty rect: WinProbeEnd)
+    else if ( _rg.UnitsPath() && _rgSnap.size() == (size_t)R.w * R.h && !under )
+        _rg.ForEachSnapUpdate([this, &R, src](int x, int y, int w, int h) {
+            for (int yy = y; yy < y + h; yy++)
+                memcpy(&_rgSnap[(size_t)(yy - R.y) * R.w + (x - R.x)], src + (size_t)yy * ScreenSurface->pitch + (size_t)x * 4, (size_t)w * 4);
+        });
+    else if ( !RegionBuf(_rgSnap, (size_t)R.w * R.h) )
+        copied = false;   // no memory: not reused (Drawn would otherwise mark it valid without a copy)
+    else
+    {
+        for (int y = 0; y < R.h; y++)
+            memcpy(&_rgSnap[(size_t)y * R.w], src + (size_t)(R.y + y) * ScreenSurface->pitch + (size_t)R.x * 4, (size_t)R.w * 4);
+    }
+    const double nowD = RegionNowMs();
+    _rgDrawMs += nowD - _rgDrawT0;
+    if ( probe && copied )
+    {
+        // the frame's own picture of the rect, put back after each probe drawing
+        for (int y = 0; y < R.h; y++)
+            memcpy(&_winProbeSave[(size_t)y * R.w], src + (size_t)(R.y + y) * ScreenSurface->pitch + (size_t)R.x * 4, (size_t)R.w * 4);
+        _winProbePending[M] = (under ? 1 : 0) | 2;
+        _rgWinProbeAt[M] = _rgFrame;
+        _winProbeDefer[M] = true;
+        _winProbeOk[M] = true;
+        _winProbeUnder[M] = under;
+        return;   // _rg.Drawn after the probes (WinProbeBegin)
+    }
+    _rg.Drawn(nowD, copied);
+}
+
+
+// Retained in-mission windows (gfx.h WinSlot): the map's tracker in key-only mode, one per window.
+bool GFXEngine::RgAnyHeld() const
+{
+    if ( _rg.AnyHeld() )
+        return true;
+    for (int i = 0; i < kWinRegions && _winTrackersOn; i++)
+        if ( _rgWin[i].AnyHeld() )
+            return true;
+    return false;
+}
+
+bool GFXEngine::RgHeld(size_t t) const
+{
+    if ( _rg.Held(t) )
+        return true;
+    for (int i = 0; i < kWinRegions && _winTrackersOn; i++)
+        if ( _rgWin[i].Held(t) )
+            return true;
+    return false;
+}
+
+bool GFXEngine::RgSkipUpload(size_t t)
+{
+    if ( _rg.AnyHeld() && _rg.SkipUpload(t) )
+        return true;
+    for (int i = 0; i < kWinRegions && _winTrackersOn; i++)
+        if ( _rgWin[i].AnyHeld() && _rgWin[i].SkipUpload(t) )
+            return true;
+    return false;
+}
+
+bool GFXEngine::RgPlacedOverlap(const UiRegion::Rect &r) const
+{
+    for (const UiRegion::Rect &q : _rgPlaced)
+        if ( q.x < r.x + r.w && r.x < q.x + q.w && q.y < r.y + r.h && r.y < q.y + q.h )
+            return true;
+    return false;
+}
+
+void GFXEngine::WinClearTiles(int id)
+{
+    _rgWin[id].ForEachHeld([this](int x, int y, int w, int h) { ClearRetainedTile(x, y, w, h); });
+    _rgWin[id].DropHeld();
+}
+
+void GFXEngine::WinStatsLine(double now)
+{
+    // UA_WIN_STATS=1 (measurements): one line every 5 s.
+    static int on = -1;
+    static double last = 0;
+    if ( on < 0 ) { const char *v = getenv("UA_WIN_STATS"); on = (v && v[0] == '1') ? 1 : 0; last = now; }
+    if ( !on || now - last < 5000.0 )
+        return;
+    last = now;
+    std::string out = "ui-window:";
+    for (int i = 0; i < kWinRegions; i++)
+    {
+        const UiRegion::Tracker::Stats &st = _rgWin[i].GetStats();
+        if ( st.fresh || st.replay )
+            out += " [" + std::to_string(i) + "] drawn " + std::to_string(st.fresh) + " reused " + std::to_string(st.replay) +
+                   " (over an underlay " + std::to_string(_rgWinOver[i]) + ", probe drawings " + std::to_string(_rgWinProbeDraws[i]) + ")" +
+                   " tiles copied " + std::to_string(st.copied) + " uploads skipped " + std::to_string(st.keptSkips) +
+                   " (redrawn: new key " + std::to_string(_rgWinWhy[i][0]) + ", text under " + std::to_string(_rgWinWhy[i][1]) +
+                   ", own text outside " + std::to_string(_rgWinWhy[i][2]) + ", drawn under " + std::to_string(_rgWinWhy[i][3]) +
+                   ", drew outside " + std::to_string(_rgWinWhy[i][4]) + ", other " + std::to_string(_rgWinWhy[i][5]) + ")";
+        if ( _rgWinWhy[i][3] )
+        {
+            const UiRegion::Rect &u = _rgWinUnderBox[i], &w = _rgWin[i].R();
+            out += " (window " + std::to_string(w.x) + "," + std::to_string(w.y) + " " + std::to_string(w.w) + "x" + std::to_string(w.h) +
+                   ", last drawn under it: box " + std::to_string(u.x) + "," + std::to_string(u.y) + " " + std::to_string(u.w) + "x" + std::to_string(u.h) + ")";
+        }
+    }
+    if ( _winVerify )
+        out += " | verify: " + std::to_string(_winVerifyChecked) + " reused drawings checked, " + std::to_string(_winVerifyBad) + " differ" +
+               (_winVerifySkipped ? " (" + std::to_string(_winVerifySkipped) + " not compared: the fresh drawing had a failed step)" : "");
+    printf("%s\n", out.c_str());
+}
+
+// Measurement aid: UA_WIN_AB=<s> turns the window reuse on and off every <s> seconds within one
+// run and prints the frame rate of each state every 10 s, so a busy machine's load changes fall on
+// both alike. Inert unless set (and only with the tiled path and the reuse not turned off).
+void GFXEngine::WinAbFrame()
+{
+    if ( _winAbPeriod < 0.0 )
+    {
+        const char *v = getenv("UA_WIN_AB");
+        _winAbPeriod = v ? std::max(0.0, atof(v)) : 0.0;
+    }
+    const double period = _winAbPeriod;
+    if ( period <= 0.0 || !_scrTiled )
+        return;
+    static bool init = false, on = true;
+    static double phase0 = 0, last = 0, lastPrint = 0, t[2] = {0, 0};
+    static long n[2] = {0, 0}, nTotal[2] = {0, 0};
+    static double tTotal[2] = {0, 0}, d2[2][4] = {{0}}, d2Total[2][4] = {{0}};
+    const double now = RegionNowMs();
+    if ( !init ) { init = true; phase0 = last = lastPrint = now; on = _winCacheOn; }
+    // only mission frames (menus and loading do not count), not the first 0.1 s of a state (its
+    // first redraws), and no single frame over 100 ms (a hitch would land on one state only)
+    const bool count = _winAbMission && now - phase0 >= 100.0 && now - last < 100.0;
+    _winAbMission = false;
+    if ( count )
+    {
+        t[on] += now - last;
+        n[on]++;
+        for (int k = 0; k < 3; k++)
+            d2[on][k] += _winAb2D[k] * 1000.0 / SDL_GetPerformanceFrequency();
+        d2[on][3] += _winAbBytes / 1048576.0;
+    }
+    _winAb2D[0] = _winAb2D[1] = _winAb2D[2] = 0;
+    _winAbBytes = 0;
+    last = now;
+    if ( now - phase0 >= period * 1000.0 )
+    {
+        on = !on;
+        _winCacheOn = on;
+        phase0 = now;
+    }
+    if ( now - lastPrint >= 10000.0 )
+    {
+        for (int k = 0; k < 2; k++)
+        {
+            nTotal[k] += n[k];
+            tTotal[k] += t[k];
+            for (int j = 0; j < 4; j++) { d2Total[k][j] += d2[k][j]; d2[k][j] = 0; }
+        }
+        const double a1 = nTotal[1] ? 1.0 / nTotal[1] : 0.0, a0 = nTotal[0] ? 1.0 / nTotal[0] : 0.0;
+        printf("win-ab: reuse on %.1f fps (%ld frames), off %.1f fps (%ld frames); run so far on %.1f, off %.1f; "
+               "per frame on: drawing %.3f ms, upload %.3f ms, clear %.3f ms, %.2f MB sent; off: drawing %.3f ms, upload %.3f ms, clear %.3f ms, %.2f MB sent\n",
+               t[1] > 0 ? n[1] * 1000.0 / t[1] : 0.0, n[1], t[0] > 0 ? n[0] * 1000.0 / t[0] : 0.0, n[0],
+               tTotal[1] > 0 ? nTotal[1] * 1000.0 / tTotal[1] : 0.0, tTotal[0] > 0 ? nTotal[0] * 1000.0 / tTotal[0] : 0.0,
+               d2Total[1][0] * a1, d2Total[1][1] * a1, d2Total[1][2] * a1, d2Total[1][3] * a1,
+               d2Total[0][0] * a0, d2Total[0][1] * a0, d2Total[0][2] * a0, d2Total[0][3] * a0);
+        n[0] = n[1] = 0;
+        t[0] = t[1] = 0;
+        lastPrint = now;
+    }
+}
+
+// Test aid (test builds only): UA_UI_DRAW_FAIL=glyph:<n>|sheet:<n> makes the next n glyph renders /
+// hi-density sheet lookups fail, as a transient memory shortage would.
+bool GFXEngine::DrawFailAid(int kind)
+{
+#ifdef UA_TEST_HOOKS
+    int *left = _drawFailLeft;
+    static bool init = false;
+    if ( !init )
+    {
+        init = true;
+        if ( const char *v = getenv("UA_UI_DRAW_FAIL") )
+        {
+            if ( !strncmp(v, "glyph:", 6) ) left[DRAWFAIL_GLYPH] = atoi(v + 6);
+            if ( !strncmp(v, "sheet:", 6) ) left[DRAWFAIL_SHEET] = atoi(v + 6);
+        }
+    }
+    if ( kind < 0 || kind > 1 || left[kind] <= 0 )
+        return false;
+    left[kind]--;
+    printf("ui: %s render failed (test aid, %d more)\n", kind == DRAWFAIL_GLYPH ? "glyph" : "sheet", left[kind]);
+    return true;
+#else
+    (void)kind;
+    return false;
+#endif
+}
+
+bool GFXEngine::WinSlot(int id, int lx, int ly, int lw, int lh, uint64_t key)
+{
+    if ( !WinEligible() || id < 0 || id >= kWinRegions )
+        return true;
+    Screen();   // any queued tile fills land first
+    const int n = _uiScale;
+    int x0 = std::max(0, lx * n), y0 = std::max(0, ly * n);
+    int x1 = std::min(ScreenSurface->w, (lx + lw) * n), y1 = std::min(ScreenSurface->h, (ly + lh) * n);
+    UiRegion::Rect r(x0, y0, std::max(0, x1 - x0), std::max(0, y1 - y0));
+    UiRegion::Tracker &tr = _rgWin[id];
+    const double now = RegionNowMs();
+    WinStatsLine(now);
+    // over the memory cap, or over a region already placed this frame: no slot this frame
+    // (drawn as before; the tracker drops what it holds)
+    // one budget for every saved copy: the other windows' bitmap and text copies, this window's text copy
+    // and the map's two copies
+    size_t others = (_rgSnap.capacity() + _rgA.capacity() + _rgTextSnap.capacity() + _rgTextA.capacity() + _rgWinTextSnap[id].capacity()) * 4;
+    for (int i = 0; i < kWinRegions; i++)
+        if ( i != id )
+            others += (_rgWinSnap[i].capacity() + _rgWinTextSnap[i].capacity()) * 4 + _rgWinPass[i].capacity();
+    // its probe mask (one byte a pixel of its rect, made only after something was drawn under it) counted as if made
+    others += std::max(_rgWinPass[id].capacity(), (size_t)r.w * r.h) + _rgWinPass[kMapProbe].capacity() +
+              (_winProbeSave.capacity() + _winProbeTextSave.capacity()) * 4;
+    if ( r.Empty() || others + (size_t)r.w * r.h * 4 > kRegionBudget || RgPlacedOverlap(r) )
+    {
+        if ( !r.Empty() && others + (size_t)r.w * r.h * 4 > kRegionBudget )
+            std::vector<uint32_t>().swap(_rgWinSnap[id]);
+        return true;
+    }
+    if ( _rgWinIdle[id] > 1 )
+    {
+        // back after a frame or more without a slot: its tracker did not see this frame's
+        // earlier writes, so this frame is drawn as before and the next one may reuse
+        _rgWinIdle[id] = 0;
+        return true;
+    }
+    _rgPlaced.push_back(r);
+    _rgWinIdle[id] = 0;
+    const Common::Point drw = System::GetResolution();
+    const int geo[] = {n, ScreenSurface->w, ScreenSurface->h, drw.x, drw.y, _resolution.x, _resolution.y,
+                       TextSurface ? TextSurface->w : 0, TextSurface ? TextSurface->h : 0};
+    key = UiRegion::Fnv(key, geo, sizeof(geo));
+    key = UiRegion::FnvV(key, _uiArtGen);
+    const UiRegion::Rect T = TextSurface ? WinTextRect(lx, ly, lw, lh) : UiRegion::Rect();
+    // text drawn under the window this frame: the window would have to clear the glyphs under
+    // its tiles, which a reused drawing does not do; drawn as before (Slot: under) instead. "Under" = its own
+    // text rect and every text pixel the text cover maps into its bitmap rect (TextCover::CoveredText, ties
+    // included: the same mapping as a fresh drawing's cover)
+    bool textUnder = false;
+    if ( TextSurface )
+    {
+        const UiRegion::Rect U = UnderTextRect(r, T);
+        for (const SDL_Rect &q : _textRectsFrame)
+            if ( q.x < U.x + U.w && U.x < q.x + q.w && q.y < U.y + U.h && U.y < q.y + q.h )
+            {
+                tr.NoteBefore(r.x, r.y, r.w, r.h);   // counts as drawn under the slot's rect
+                textUnder = true;
+                break;
+            }
+    }
+    const bool spilled = tr.Spilled();
+    if ( tr.Valid() && _rgWinSnap[id].size() != (size_t)tr.R().w * tr.R().h )
+        tr.Invalidate();   // (never: a valid drawing has its copy) drawn anew rather than copied from nothing
+    if ( TextSurface && tr.Valid() && !TextPutReserve(_rgWinTextRects[id].size()) )
+        tr.Invalidate();   // no room to put its text back: drawn instead
+    // something drawn under it: reused anyway where its saved drawing composes with that exactly
+    const bool overOn = WinOverOn();
+    const bool compBefore = _rgWinComp[id];
+    const UiRegion::Tracker::Action act = tr.SlotOver(r, key, now, [&](const UiRegion::Rect &rr) {
+        return overOn && !textUnder && WinUnderComposable(id, rr);
+    });
+    _winTextUnder[id] = textUnder;
+    if ( tr.UnderNow() && !textUnder && overOn )
+        _rgWinUnderRecent[id] = 600;   // drawings of the next ~10 s may be probed (WinDrawn)
+    const bool keyChanged = key != _rgWinLastKey[id];
+    _rgWinLastKey[id] = key;
+    _rgGate[id].KeySeen(keyChanged);
+    (void)compBefore;
+    _rgGate[id].Outcome(act == UiRegion::Tracker::DRAW, _rgFrame);   // a probed copy reused, or replaced (its pay-off counted)
+    _rgFrameKind[id] = act == UiRegion::Tracker::DRAW ? UiRegion::ProbeGate::FRAME_DRAWN : UiRegion::ProbeGate::FRAME_REUSED;
+    // consecutive slots with a new key (a window that changes all the time: WinDrawn)
+    _rgWinFreshRun[id] = keyChanged ? _rgWinFreshRun[id] + 1 : 0;
+    if ( act == UiRegion::Tracker::DRAW )
+    {
+        _drawFail = false;   // this drawing's steps (WinDrawn)
+        BlendTrackStart();
+        _rgWinWhy[id][keyChanged ? 0 : textUnder ? 1 : _rgWinTextSpill[id] ? 2 : tr.UnderNow() ? 3 : spilled ? 4 : 5]++;
+        if ( tr.UnderNow() )
+            _rgWinUnderBox[id] = tr.BeforeBox();
+        WinClearTiles(id);   // the old drawing, wherever it was
+        _rgWinComp[id] = false;
+        _probeClip[id] = _clip;
+        _probePen[id] = _field_4;
+        _winDrawing = id;
+        _rgWinTextR[id] = T;
+        _rgWinTextRects[id].clear();
+        _rgWinTextSpill[id] = false;
+        return true;
+    }
+    const UiRegion::Rect &R = tr.R();
+    std::vector<uint32_t> &snap = _rgWinSnap[id];
+    if ( snap.size() != (size_t)R.w * R.h )
+    {
+        tr.Invalidate();   // (cannot happen: a valid drawing always has its copy)
+        return true;
+    }
+    const bool over = tr.UnderNow();   // reused over something drawn under it (composable tiles only: SlotOver)
+#ifdef UA_TEST_HOOKS
+    _winVerifyOver = false;
+#endif
+    if ( over )
+    {
+        _rgWinOver[id]++;
+#ifdef UA_TEST_HOOKS
+        if ( _winVerify )
+        {
+            // what lies under it now (a kept tile holds only the window's own last drawing: nothing under there)
+            _winVerifyUnder.resize((size_t)R.w * R.h);
+            for (int yy = 0; yy < R.h; yy++)
+            {
+                const uint32_t *row = (const uint32_t *)((const uint8_t *)ScreenSurface->pixels + (size_t)(R.y + yy) * ScreenSurface->pitch) + R.x;
+                for (int xx = 0; xx < R.w; xx++)
+                    _winVerifyUnder[(size_t)yy * R.w + xx] =
+                        tr.Keep((size_t)((R.y + yy) / SCR_TILE_H) * _scrTilesX + (R.x + xx) / SCR_TILE_W) ? 0 : row[xx];
+            }
+            _winVerifyOver = true;
+        }
+#endif
+    }
+    const std::vector<uint8_t> &pass = _rgWinPass[id];
+    tr.ForEachCopyBack([this, &R, &snap, &tr, over, &pass](int x, int y, int w, int h) {
+        // per tile: a part of the saved drawing that is all empty is not copied (and so not marked and sent):
+        // those pixels are empty already (a tile that is not kept was cleared at frame start, and nothing was
+        // drawn under the window there this frame); a tile something was drawn under gets the drawing composed
+        // over it (set pixels copied, let-through pixels kept)
+        uint8_t *dst = (uint8_t *)ScreenSurface->pixels;
+        for (int sx = x; sx < x + w; )
+        {
+            const int ex = std::min(x + w, (sx / SCR_TILE_W + 1) * SCR_TILE_W);
+            if ( over && tr.BeforeTile((size_t)(y / SCR_TILE_H) * _scrTilesX + sx / SCR_TILE_W) )
+            {
+                MarkScreen(sx, y, ex - sx, h);
+                for (int yy = y; yy < y + h; yy++)
+                {
+                    const size_t o = (size_t)(yy - R.y) * R.w + (sx - R.x);
+                    UiRegion::ComposeOver((uint32_t *)(dst + (size_t)yy * ScreenSurface->pitch) + sx, &snap[o], &pass[o], ex - sx);
+                }
+                sx = ex;
+                continue;
+            }
+            bool any = false;
+            for (int yy = y; yy < y + h && !any; yy++)
+            {
+                const uint32_t *row = &snap[(size_t)(yy - R.y) * R.w + (sx - R.x)];
+                for (int i = 0; i < ex - sx; i++)
+                    if ( row[i] ) { any = true; break; }
+            }
+            if ( any )
+            {
+                MarkScreen(sx, y, ex - sx, h);   // before the write, as every writer does
+                for (int yy = y; yy < y + h; yy++)
+                    memcpy(dst + (size_t)yy * ScreenSurface->pitch + (size_t)sx * 4,
+                           &snap[(size_t)(yy - R.y) * R.w + (sx - R.x)], (size_t)(ex - sx) * 4);
+            }
+            sx = ex;
+        }
+    });
+    if ( TextSurface && !_rgWinTextRects[id].empty() )
+    {
+        // the window's text back into the text layer (cleared at frame start), as drawn
+        const UiRegion::Rect &TR = _rgWinTextR[id];
+        const std::vector<uint32_t> &ts = _rgWinTextSnap[id];
+        uint8_t *dst = (uint8_t *)TextSurface->pixels;
+        for (const SDL_Rect &q : _rgWinTextRects[id])
+        {
+            for (int yy = q.y; yy < q.y + q.h; yy++)
+                memcpy(dst + (size_t)yy * TextSurface->pitch + (size_t)q.x * 4,
+                       &ts[(size_t)(yy - TR.y) * TR.w + (q.x - TR.x)], (size_t)q.w * 4);
+            RectListAdd(_textDirtyCur, q);
+            if ( _textRectsFrame.size() < 4096 )
+                _textRectsFrame.push_back(q);   // text drawn this frame, as if drawn now (later windows' text-under test)
+            if ( TextCoverOn() )
+                _textDrawn.Add(TextCover::Rect(q.x, q.y, q.w, q.h));   // later tiles still clear these glyphs
+        }
+    }
+    return false;
+}
+
+bool GFXEngine::TextPutReserve(size_t n)
+{
+    try
+    {
+        _textRectsFrame.reserve(std::min((size_t)4096, _textRectsFrame.size() + n));
+        _textDirtyCur.reserve(_textDirtyCur.size() + n + 1);
+        _textDrawn.Reserve(n);
+        return true;
+    }
+    catch ( const std::bad_alloc & )
+    {
+        return false;
+    }
+}
+
+size_t GFXEngine::RgWindowsResident() const
+{
+    size_t b = (_winProbeSave.capacity() + _winProbeTextSave.capacity()) * 4;
+    for (int i = 0; i < kWinRegions; i++)
+        b += (_rgWinSnap[i].capacity() + _rgWinTextSnap[i].capacity()) * 4 + _rgWinPass[i].capacity();
+    return b;
+}
+
+UiRegion::Rect GFXEngine::UnderTextRect(const UiRegion::Rect &r, const UiRegion::Rect &T) const
+{
+    if ( !TextSurface || !ScreenSurface )
+        return T;
+    const TextCover::Rect c = TextCover::CoveredText(TextCover::Rect(r.x, r.y, r.w, r.h), TextSurface->w, TextSurface->h,
+                                                     ScreenSurface->w, ScreenSurface->h);
+    if ( c.Empty() )
+        return T;
+    if ( T.Empty() )
+        return UiRegion::Rect(c.x, c.y, c.w, c.h);
+    const int x0 = std::min(T.x, c.x), y0 = std::min(T.y, c.y);
+    const int x1 = std::max(T.x + T.w, c.x + c.w), y1 = std::max(T.y + T.h, c.y + c.h);
+    return UiRegion::Rect(x0, y0, x1 - x0, y1 - y0);
+}
+
+// A window's rect (logical) in text-layer pixels, edges mapped as DrawTextEntry maps them.
+UiRegion::Rect GFXEngine::WinTextRect(int lx, int ly, int lw, int lh) const
+{
+    const double sx = (double)TextSurface->w / (double)_resolution.x, sy = (double)TextSurface->h / (double)_resolution.y;
+    int x0 = (int)(lx * sx + 0.5), y0 = (int)(ly * sy + 0.5);
+    int x1 = (int)((lx + lw) * sx + 0.5), y1 = (int)((ly + lh) * sy + 0.5);
+    x0 = std::max(0, x0); y0 = std::max(0, y0);
+    x1 = std::min(TextSurface->w, x1); y1 = std::min(TextSurface->h, y1);
+    return UiRegion::Rect(x0, y0, std::max(0, x1 - x0), std::max(0, y1 - y0));
+}
+
+void GFXEngine::WinDrawn(int id)
+{
+    if ( id < 0 || id >= kWinRegions || !_scrTiled )
+        return;
+    UiRegion::Tracker &tr = _rgWin[id];
+    if ( _winDrawing == id )
+        _winDrawing = -1;
+    if ( !tr.On() || !tr.Inside() )
+        return;
+    Screen();   // the window's queued fills are part of its drawing
+    if ( _rgWinTextSpill[id] )
+        tr.OnText();   // text outside the window: drawn every frame while that lasts
+    // A window that changed on every one of its last slots (a busy list in a battle) skips the
+    // copies (the next frame draws it anyway); the first frame it holds still takes them again.
+    const bool busy = _rgWinFreshRun[id] >= 8;
+    bool drop = busy;   // no copies: not reused, drawn again next frame
+#ifdef UA_TEST_HOOKS
+    // test aid UA_UI_OLDKEEP=1: keep such a drawing anyway (what this replaced, to reproduce it)
+    static int oldKeep = -1;
+    if ( oldKeep < 0 ) { const char *v = getenv("UA_UI_OLDKEEP"); oldKeep = (v && v[0] == '1') ? 1 : 0; }
+    if ( oldKeep )
+        _drawFail = false;
+#endif
+    if ( _drawFail )
+    {
+        // a draw step failed (a glyph, a blit, a sheet, the hi-res font): this drawing is incomplete and
+        // must not be kept; the next frame draws it again (as the drawing-every-frame path would)
+        drop = true;
+        _rgWinDrawFails++;
+        if ( _rgWinDrawFails <= 5 )
+            printf("ui-window: window %d drawn with a failed step: not kept, drawn again next frame\n", id);
+    }
+    // something drawn under it lately (and no text under it now): its copy is made from probe drawings
+    // (WinProbeBegin), which also tell how it composes with an underlay
+    const bool under = tr.UnderNow();
+    _blendTrack = false;   // (the drawing's blended tiles stay in _blendTiles for the probes)
+    bool probe = WinOverOn() && !busy && !drop && !tr.Spilled() && !tr.TextSeen() && !_winTextUnder[id] && _rgWinUnderRecent[id] > 0 &&
+                 RgMayProbe(id, false);
+    const UiRegion::Rect &R0 = tr.R();
+    if ( probe && !RegionBuf(_winProbeSave, (size_t)R0.w * R0.h) )
+        probe = false;   // no memory: as before (nothing under: plain copy; under: no copy)
+    if ( busy || tr.Spilled() || tr.TextSeen() || (under && !probe) )
+        ;   // nothing of this drawing is reused: no copies
+    else if ( TextSurface && !_rgWinTextRects[id].empty() )
+    {
+        const UiRegion::Rect &TR = _rgWinTextR[id];
+        if ( !RegionBuf(_rgWinTextSnap[id], (size_t)TR.w * TR.h) )
+            drop = true;   // no memory
+        else
+        {
+            const uint8_t *src = (const uint8_t *)TextSurface->pixels;
+            for (int y = 0; y < TR.h; y++)
+                memcpy(&_rgWinTextSnap[id][(size_t)y * TR.w], src + (size_t)(TR.y + y) * TextSurface->pitch + (size_t)TR.x * 4, (size_t)TR.w * 4);
+        }
+    }
+    const UiRegion::Rect &R = tr.R();
+    std::vector<uint32_t> &snap = _rgWinSnap[id];
+    if ( drop || tr.Spilled() || tr.TextSeen() || (under && !probe) )
+        ;   // drawn again next frame anyway (Slot): no copy
+    // (with something under it: this drawing, its tiles with something under them replaced from the probe drawing over
+    // an empty rect: WinProbeEnd)
+    else if ( !RegionBuf(snap, (size_t)R.w * R.h) )
+        drop = true;   // no memory
+    else
+    {
+        const uint8_t *src = (const uint8_t *)ScreenSurface->pixels;
+        for (int y = 0; y < R.h; y++)
+            memcpy(&snap[(size_t)y * R.w], src + (size_t)(R.y + y) * ScreenSurface->pitch + (size_t)R.x * 4, (size_t)R.w * 4);
+    }
+    if ( probe && !drop )
+    {
+        // the frame's own picture of the rect, put back after each probe drawing
+        const uint8_t *src = (const uint8_t *)ScreenSurface->pixels;
+        for (int y = 0; y < R.h; y++)
+            memcpy(&_winProbeSave[(size_t)y * R.w], src + (size_t)(R.y + y) * ScreenSurface->pitch + (size_t)R.x * 4, (size_t)R.w * 4);
+        _winProbePending[id] = (under ? 1 : 0) | 2;
+        _rgWinProbeAt[id] = _rgFrame;
+        _winProbeDefer[id] = true;
+        _winProbeOk[id] = true;
+        _winProbeUnder[id] = under;
+        return;   // tr.Drawn after the probes (WinProbeBegin)
+    }
+    tr.Drawn(RegionNowMs(), !drop);
+}
+
+// UA_MAP_STATS / UA_WIN_STATS: tiles of a probed copy that blend with an underlay (never reused over one)
+int GFXEngine::RgBlendTiles(int id) const
+{
+    if ( !_rgWinComp[id] )
+        return 0;
+    const UiRegion::Rect &r = PTr(id).R();
+    int n = 0;
+    for (int ty = r.y / SCR_TILE_H; ty <= (r.y + r.h - 1) / SCR_TILE_H && ty < _scrTilesY; ty++)
+        for (int tx = r.x / SCR_TILE_W; tx <= (r.x + r.w - 1) / SCR_TILE_W && tx < _scrTilesX; tx++)
+            if ( (size_t)(ty * _scrTilesX + tx) < _rgWinTileOk[id].size() && !_rgWinTileOk[id][(size_t)ty * _scrTilesX + tx] )
+                n++;
+    return n;
+}
+
+bool GFXEngine::WinOverWanted()
+{
+    if ( _winOverOn < 0 )
+    {
+        // UA_WIN_OVER=1: compose a reused window / map over something drawn under it (probe drawings). Off by
+        // default: with anything under it a region is drawn every frame, as in 0.8.6, and none of the probe
+        // machinery runs or allocates.
+        const char *v = getenv("UA_WIN_OVER");
+        _winOverOn = (v && v[0] == '1') ? 1 : 0;
+    }
+    return _winOverOn == 1;
+}
+
+bool GFXEngine::WinOverOn()
+{
+    // asked for, and the blend mask exists (no mask: a blended tile could not be told apart, so never compose)
+    return WinOverWanted() && _scrTiled && _blendTiles.size() == (size_t)_scrTilesX * _scrTilesY && !_blendTiles.empty();
+}
+
+// Every tile of r something was drawn under this frame is one where the saved drawing only sets pixels or
+// lets them through (ProbeClassify): the reuse composed over it equals a fresh drawing over it.
+bool GFXEngine::WinUnderComposable(int id, const UiRegion::Rect &r) const
+{
+    const UiRegion::Tracker &tr = PTr(id);
+    if ( !_rgWinComp[id] || !tr.Valid() || r != tr.R() || _rgWinPass[id].size() != (size_t)r.w * r.h ||
+         _rgWinTileOk[id].size() != (size_t)_scrTilesX * _scrTilesY )
+        return false;
+    const int a0 = r.x / SCR_TILE_W, a1 = std::min(_scrTilesX - 1, (r.x + r.w - 1) / SCR_TILE_W);
+    const int b0 = r.y / SCR_TILE_H, b1 = std::min(_scrTilesY - 1, (r.y + r.h - 1) / SCR_TILE_H);
+    for (int ty = b0; ty <= b1; ty++)
+        for (int tx = a0; tx <= a1; tx++)
+        {
+            const size_t t = (size_t)ty * _scrTilesX + tx;
+            if ( tr.BeforeTile(t) && !_rgWinTileOk[id][t] )
+                return false;
+        }
+    return true;
+}
+
+// The probe drawings of a window drawn this frame (WinDrawn): over an empty rect (its copy, when something
+// was drawn under it this frame) and over the probe colour (how it composes). Marks, text records and the
+// text layer are left as they were; the frame's own picture of the rect is put back after each.
+bool GFXEngine::WinProbeBegin(int id)
+{
+    if ( id < 0 || id > kMapProbe || !_winProbeDefer[id] )
+        return false;
+    UiRegion::Tracker &tr = PTr(id);
+    const UiRegion::Rect &R = tr.R();
+    if ( !_winProbePending[id] || !_winProbeOk[id] )
+    {
+        // done: the copy is valid unless the drawing over an empty rect failed (it was the copy)
+        const bool copied = _winProbeOk[id] || !_winProbeUnder[id];
+        if ( !_winProbeOk[id] )
+            _rgWinComp[id] = false;
+        if ( _winProbeDirty )
+        {
+            // a probe sequence that ended early: the frame's own picture of the rect back
+            uint8_t *dp = (uint8_t *)ScreenSurface->pixels;
+            for (int y = 0; y < R.h; y++)
+                memcpy(dp + (size_t)(R.y + y) * ScreenSurface->pitch + (size_t)R.x * 4, &_winProbeSave[(size_t)y * R.w], (size_t)R.w * 4);
+            _winProbeDirty = false;
+        }
+        _rgGate[id].CopyInUse(_rgWinComp[id]);   // its reuses are counted (ProbeGate::Outcome)
+        _winProbeDefer[id] = false;
+        _winProbePending[id] = 0;
+        tr.Drawn(RegionNowMs(), copied, _winProbeUnder[id] && copied);
+        return false;
+    }
+    Screen();
+    const int bit = (_winProbePending[id] & 1) ? 1 : 2;
+    if ( TextSurface )
+    {
+        // the probe drawing renders its text into the text layer too: keep that layer's rect (and a margin:
+        // the text cover of its tiles rounds to text pixels) as it is
+        const UiRegion::Rect &W = PTextR(id);
+        const int x0 = std::max(0, W.x - 2), y0 = std::max(0, W.y - 2);
+        const int x1 = std::min(TextSurface->w, W.x + W.w + 2), y1 = std::min(TextSurface->h, W.y + W.h + 2);
+        _winProbeT = UiRegion::Rect(x0, y0, std::max(0, x1 - x0), std::max(0, y1 - y0));
+        const UiRegion::Rect &T = _winProbeT;
+        if ( !RegionBuf(_winProbeTextSave, (size_t)T.w * T.h) )
+        {
+            _winProbeOk[id] = false;
+            return WinProbeBegin(id);
+        }
+        const uint8_t *tp = (const uint8_t *)TextSurface->pixels;
+        for (int y = 0; y < T.h; y++)
+            memcpy(&_winProbeTextSave[(size_t)y * T.w], tp + (size_t)(T.y + y) * TextSurface->pitch + (size_t)T.x * 4, (size_t)T.w * 4);
+    }
+    uint8_t *px = (uint8_t *)ScreenSurface->pixels;
+    for (int y = 0; y < R.h; y++)
+    {
+        uint32_t *row = (uint32_t *)(px + (size_t)(R.y + y) * ScreenSurface->pitch) + R.x;
+        if ( bit == 1 )
+            memset(row, 0, (size_t)R.w * 4);
+        else
+            std::fill(row, row + R.w, kWinProbe);
+    }
+    _winProbeDirty = true;   // the rect holds a probe colour / probe drawing until put back
+    try { _verifyDrawnSave = _textDrawn; }
+    catch ( const std::bad_alloc & )
+    {
+        _winProbeOk[id] = false;   // no memory for the cover list's copy: no probe (the finish puts the rect back)
+        return WinProbeBegin(id);
+    }
+    _rgVerifyMute = true;
+    _drawFail = false;
+    _rgFrameKind[id] = UiRegion::ProbeGate::FRAME_PROBED;   // this frame's time counts against the probes
+    _winProbeBit = bit;
+    _winProbeLast = _rgFrame;
+    _rgWinProbeDraws[id]++;
+    _winProbeClipAfter = _clip;   // the state the real drawing left (given back after the probe)
+    _winProbePenAfter = _field_4;
+    _clip = _probeClip[id];       // the state the real drawing started from
+    _field_4 = _probePen[id];
+    return true;
+}
+
+void GFXEngine::WinProbeEnd(int id)
+{
+    if ( !_rgVerifyMute || id < 0 || id > kMapProbe )
+        return;
+    Screen();   // the probe drawing's fills
+    _rgVerifyMute = false;
+    _textDrawn = _verifyDrawnSave;
+    _clip = _winProbeClipAfter;
+    _field_4 = _winProbePenAfter;
+    const int bit = _winProbeBit;
+    UiRegion::Tracker &tr = PTr(id);
+    const UiRegion::Rect &R = tr.R();
+    uint8_t *px = (uint8_t *)ScreenSurface->pixels;
+    std::vector<uint32_t> &snap = PSnap(id);
+    if ( _drawFail )
+    {
+        _drawFail = false;
+        _winProbeOk[id] = false;   // an incomplete drawing tells nothing
+    }
+    else if ( bit == 1 )
+    {
+        // only the tiles something was drawn under differ from this frame's own drawing (the others had nothing
+        // under them): take the drawing over an empty rect there
+        if ( snap.size() != (size_t)R.w * R.h )
+            _winProbeOk[id] = false;
+        else
+            for (int ty = R.y / SCR_TILE_H; ty <= (R.y + R.h - 1) / SCR_TILE_H && ty < _scrTilesY; ty++)
+                for (int tx = R.x / SCR_TILE_W; tx <= (R.x + R.w - 1) / SCR_TILE_W && tx < _scrTilesX; tx++)
+                {
+                    if ( !tr.BeforeTile((size_t)ty * _scrTilesX + tx) )
+                        continue;
+                    const int x0 = std::max(R.x, tx * SCR_TILE_W), x1 = std::min(R.x + R.w, (tx + 1) * SCR_TILE_W);
+                    for (int y = std::max(R.y, ty * SCR_TILE_H); y < std::min(R.y + R.h, (ty + 1) * SCR_TILE_H); y++)
+                        memcpy(&snap[(size_t)(y - R.y) * R.w + (x0 - R.x)], px + (size_t)y * ScreenSurface->pitch + (size_t)x0 * 4, (size_t)(x1 - x0) * 4);
+                }
+    }
+    else if ( snap.size() == (size_t)R.w * R.h )
+    {
+        try
+        {
+            // straight from the surface; with something under it only around it (the tiles it touched and their
+            // neighbours: the others are not composed until the next probe), else all of it
+            const bool around = _winProbeUnder[id];
+            const int X = _scrTilesX, Y = _scrTilesY;
+            auto pick = [&](size_t t) {
+                if ( !around )
+                    return true;
+                const int tx = (int)(t % X), ty = (int)(t / X);
+                for (int dy = -1; dy <= 1; dy++)
+                    for (int dx = -1; dx <= 1; dx++)
+                    {
+                        const int x = tx + dx, y = ty + dy;
+                        if ( x >= 0 && y >= 0 && x < X && y < Y && tr.BeforeTile((size_t)y * X + x) )
+                            return true;
+                    }
+                return false;
+            };
+            const uint32_t *sx = (const uint32_t *)(px + (size_t)R.y * ScreenSurface->pitch) + R.x;
+            UiRegion::ProbeClassifyTiles(R, snap.data(), (size_t)R.w, sx, (size_t)ScreenSurface->pitch / 4, kWinProbe, SCR_TILE_W, SCR_TILE_H,
+                                         X, Y, _rgWinPass[id], _rgWinTileOk[id], pick,
+                                         _blendTiles.size() == (size_t)X * Y ? _blendTiles.data() : nullptr);
+            _rgWinComp[id] = true;
+        }
+        catch ( const std::bad_alloc & )
+        {
+            std::vector<uint8_t>().swap(_rgWinPass[id]);
+            _rgWinComp[id] = false;   // no memory: not composed (nothing under: still reused as before)
+            if ( _winProbeUnder[id] )
+                _winProbeOk[id] = false;
+        }
+    }
+    // the frame's own picture of the rect after the last probe (the next probe fills the rect itself), and the text
+    // layer as it was
+    _winProbePending[id] &= ~bit;
+    if ( !_winProbePending[id] || !_winProbeOk[id] )
+    {
+        for (int y = 0; y < R.h; y++)
+            memcpy(px + (size_t)(R.y + y) * ScreenSurface->pitch + (size_t)R.x * 4, &_winProbeSave[(size_t)y * R.w], (size_t)R.w * 4);
+        _winProbeDirty = false;
+    }
+    if ( TextSurface && !_winProbeT.Empty() && _winProbeTextSave.size() == (size_t)_winProbeT.w * _winProbeT.h )
+    {
+        const UiRegion::Rect &T = _winProbeT;
+        uint8_t *tp = (uint8_t *)TextSurface->pixels;
+        for (int y = 0; y < T.h; y++)
+            memcpy(tp + (size_t)(T.y + y) * TextSurface->pitch + (size_t)T.x * 4, &_winProbeTextSave[(size_t)y * T.w], (size_t)T.w * 4);
+    }
+}
+
+void GFXEngine::WinVerifyBegin(int id)
+{
+    if ( !_winVerify || id < 0 || id >= kWinRegions || !_rgWin[id].Valid() )
+        return;
+    Screen();
+    const UiRegion::Rect &R = _rgWin[id].R();
+    _winVerifyBuf.resize((size_t)R.w * R.h);
+    uint8_t *px = (uint8_t *)ScreenSurface->pixels;
+#ifdef UA_TEST_HOOKS
+    const bool over = _winVerifyOver && _winVerifyUnder.size() == (size_t)R.w * R.h;
+#endif
+    for (int y = 0; y < R.h; y++)
+    {
+        uint8_t *row = px + (size_t)(R.y + y) * ScreenSurface->pitch + (size_t)R.x * 4;
+        memcpy(&_winVerifyBuf[(size_t)y * R.w], row, (size_t)R.w * 4);
+#ifdef UA_TEST_HOOKS
+        if ( over )
+        {
+            memcpy(row, &_winVerifyUnder[(size_t)y * R.w], (size_t)R.w * 4);   // the fresh drawing goes over what was under it
+            continue;
+        }
+#endif
+        memset(row, 0, (size_t)R.w * 4);   // nothing else is under a reused window (Slot)
+    }
+    if ( TextSurface )
+    {
+        const UiRegion::Rect &T = _rgWinTextR[id];
+        _winVerifyTextBuf.resize((size_t)T.w * T.h);
+        uint8_t *tp = (uint8_t *)TextSurface->pixels;
+        for (int y = 0; y < T.h; y++)
+        {
+            uint8_t *row = tp + (size_t)(T.y + y) * TextSurface->pitch + (size_t)T.x * 4;
+            memcpy(&_winVerifyTextBuf[(size_t)y * T.w], row, (size_t)T.w * 4);
+            memset(row, 0, (size_t)T.w * 4);
+        }
+    }
+#ifdef UA_TEST_HOOKS
+    _verifyDrawnSave = _textDrawn;   // (the fresh drawing's text must not count for the text cover)
+#endif
+    _rgVerifyMute = true;
+    _drawFail = false;   // a failed step in the fresh drawing makes it no reference (WinVerifyEnd)
+}
+
+void GFXEngine::WinVerifyEnd(int id)
+{
+    if ( !_rgVerifyMute )
+        return;
+    Screen();   // the fresh drawing's fills
+    _rgVerifyMute = false;
+#ifdef UA_TEST_HOOKS
+    _textDrawn = _verifyDrawnSave;
+#endif
+    const UiRegion::Rect &R = _rgWin[id].R();
+    uint8_t *px = (uint8_t *)ScreenSurface->pixels;
+    long diff = 0;
+    int fx = -1, fy = -1;
+    for (int y = 0; y < R.h; y++)
+    {
+        uint8_t *row = px + (size_t)(R.y + y) * ScreenSurface->pitch + (size_t)R.x * 4;
+        const uint32_t *old = &_winVerifyBuf[(size_t)y * R.w];
+        if ( memcmp(row, old, (size_t)R.w * 4) )
+            for (int x = 0; x < R.w; x++)
+                if ( ((const uint32_t *)row)[x] != old[x] )
+                {
+                    if ( fx < 0 ) { fx = R.x + x; fy = R.y + y; }
+                    diff++;
+                }
+        memcpy(row, old, (size_t)R.w * 4);   // the reused picture stays on screen
+    }
+    if ( TextSurface && _winVerifyTextBuf.size() == (size_t)_rgWinTextR[id].w * _rgWinTextR[id].h )
+    {
+        const UiRegion::Rect &T = _rgWinTextR[id];
+        uint8_t *tp = (uint8_t *)TextSurface->pixels;
+        for (int y = 0; y < T.h; y++)
+        {
+            uint8_t *row = tp + (size_t)(T.y + y) * TextSurface->pitch + (size_t)T.x * 4;
+            const uint32_t *old = &_winVerifyTextBuf[(size_t)y * T.w];
+            if ( memcmp(row, old, (size_t)T.w * 4) )
+                for (int x = 0; x < T.w; x++)
+                    if ( ((const uint32_t *)row)[x] != old[x] )
+                    {
+                        if ( fx < 0 ) { fx = -(T.x + x); fy = -(T.y + y); }   // negative: in the text layer
+                        diff++;
+                    }
+            memcpy(row, old, (size_t)T.w * 4);
+        }
+    }
+    if ( _drawFail )
+    {
+        // the fresh drawing itself had a failed step: it is no reference; not counted either way
+        _drawFail = false;
+        _winVerifySkipped++;
+        return;
+    }
+    _winVerifyChecked++;
+    if ( diff && ++_winVerifyBad <= 10 )
+        printf("ui-window verify: window %d reused drawing differs from a fresh one in %ld px (first %d,%d)\n", id, diff, fx, fy);
+}
+
+#ifdef UA_TEST_HOOKS
+bool GFXEngine::MapVerifyBegin()
+{
+    if ( !_winVerify || !_scrTiled || !_rg.On() || !_rg.Valid() || _rgVerifyMute )
+        return false;
+    Screen();
+    const UiRegion::Rect &R = _rg.R();
+    _mapVerifyBuf.resize((size_t)R.w * R.h);
+    uint8_t *px = (uint8_t *)ScreenSurface->pixels;
+    for (int y = 0; y < R.h; y++)
+    {
+        uint8_t *row = px + (size_t)(R.y + y) * ScreenSurface->pitch + (size_t)R.x * 4;
+        memcpy(&_mapVerifyBuf[(size_t)y * R.w], row, (size_t)R.w * 4);
+        if ( _mapVerifyOver && _mapVerifyUnder.size() == (size_t)R.w * R.h )
+            memcpy(row, &_mapVerifyUnder[(size_t)y * R.w], (size_t)R.w * 4);   // the fresh drawing goes over what was under it
+        else
+            memset(row, 0, (size_t)R.w * 4);   // nothing else is under a reused map (Slot)
+    }
+    _mapVerifyT = UiRegion::Rect();
+    if ( TextSurface )
+    {
+        // its text rect and a small margin (the text cover of its tiles rounds to text pixels)
+        const int x0 = std::max(0, _rgTextR.x - 2), y0 = std::max(0, _rgTextR.y - 2);
+        const int x1 = std::min(TextSurface->w, _rgTextR.x + _rgTextR.w + 2), y1 = std::min(TextSurface->h, _rgTextR.y + _rgTextR.h + 2);
+        _mapVerifyT = UiRegion::Rect(x0, y0, std::max(0, x1 - x0), std::max(0, y1 - y0));
+        const UiRegion::Rect &T = _mapVerifyT;
+        _mapVerifyTextBuf.resize((size_t)T.w * T.h);
+        uint8_t *tp = (uint8_t *)TextSurface->pixels;
+        for (int y = 0; y < T.h; y++)
+        {
+            uint8_t *row = tp + (size_t)(T.y + y) * TextSurface->pitch + (size_t)T.x * 4;
+            memcpy(&_mapVerifyTextBuf[(size_t)y * T.w], row, (size_t)T.w * 4);
+            // the map's own text (no other text lies under a reused map); the margin keeps what it holds
+            if ( T.y + y >= _rgTextR.y && T.y + y < _rgTextR.y + _rgTextR.h )
+                memset(row + (size_t)(_rgTextR.x - T.x) * 4, 0, (size_t)_rgTextR.w * 4);
+        }
+    }
+    _verifyDrawnSave = _textDrawn;
+    _rgVerifyMute = true;
+    _drawFail = false;
+    _vHashOn = true;
+    _vHash = UiRegion::kFnvSeed;
+    return true;
+}
+
+void GFXEngine::MapVerifyEnd()
+{
+    if ( !_rgVerifyMute )
+        return;
+    Screen();   // the fresh drawing's fills
+    _rgVerifyMute = false;
+    _vHashOn = false;
+    _textDrawn = _verifyDrawnSave;
+    long diff = 0;
+    int fx = -1, fy = -1;
+    auto cmp = [&](SDL_Surface *s, const UiRegion::Rect &R, const std::vector<uint32_t> &old, bool text) {
+        uint8_t *px = (uint8_t *)s->pixels;
+        for (int y = 0; y < R.h; y++)
+        {
+            uint8_t *row = px + (size_t)(R.y + y) * s->pitch + (size_t)R.x * 4;
+            const uint32_t *o = &old[(size_t)y * R.w];
+            if ( memcmp(row, o, (size_t)R.w * 4) )
+                for (int x = 0; x < R.w; x++)
+                    if ( ((const uint32_t *)row)[x] != o[x] )
+                    {
+                        if ( fx < 0 ) { fx = text ? -(R.x + x) : R.x + x; fy = text ? -(R.y + y) : R.y + y; }
+                        diff++;
+                    }
+            memcpy(row, o, (size_t)R.w * 4);   // the reused picture stays on screen
+        }
+    };
+    cmp(ScreenSurface, _rg.R(), _mapVerifyBuf, false);
+    if ( TextSurface && !_mapVerifyT.Empty() && _mapVerifyTextBuf.size() == (size_t)_mapVerifyT.w * _mapVerifyT.h )
+        cmp(TextSurface, _mapVerifyT, _mapVerifyTextBuf, true);
+    if ( _drawFail )
+    {
+        _drawFail = false;
+        _mapVerifySkipped++;   // the fresh drawing had a failed step: no reference
+    }
+    else if ( _vHash != _rgHashFull )
+        _mapVerifyMoved++;     // it draws something else now (units moved since the kept drawing): not compared
+    else
+    {
+        _mapVerifyChecked++;
+        if ( diff && ++_mapVerifyBad <= 10 )
+            printf("ui-region verify: reused map differs from a fresh drawing in %ld px (first %d,%d; negative = text layer)\n", diff, fx, fy);
+    }
+    static double last = 0;
+    const double now = RegionNowMs();
+    if ( now - last > 5000.0 )
+    {
+        printf("ui-region verify: %lld reused map drawings checked against a fresh one, %lld differ (%lld not compared: units moved since; %lld: failed step)\n",
+               _mapVerifyChecked, _mapVerifyBad, _mapVerifyMoved, _mapVerifySkipped);
+        last = now;
+    }
+}
+
+#else
+bool GFXEngine::MapVerifyBegin() { return false; }   // (release builds: no map verifier)
+void GFXEngine::MapVerifyEnd() {}
+#endif
 
 void GFXEngine::ScanScreenTiles(std::vector<uint8_t> &out)
 {
@@ -5713,15 +7971,19 @@ void GFXEngine::ClearScreenSurface()
         return;
     }
     // Only tiles that held something are non-zero; the rest are already clear.
+    // Tiles of the retained region kept for the next frame stay as they are.
+    const bool held = RgAnyHeld();
     for (int ty = 0; ty < _scrTilesY; ty++)
         for (int tx = 0; tx < _scrTilesX; )
         {
-            if ( !_scrTileNow[ty * _scrTilesX + tx] ) { tx++; continue; }
+            const int i0 = ty * _scrTilesX + tx;
+            if ( !_scrTileNow[i0] || (held && RgHeld(i0)) ) { tx++; continue; }
             int t0 = tx;
-            while ( tx < _scrTilesX && _scrTileNow[ty * _scrTilesX + tx] )
+            while ( tx < _scrTilesX && _scrTileNow[ty * _scrTilesX + tx] && !(held && RgHeld(ty * _scrTilesX + tx)) )
                 _scrTileNow[ty * _scrTilesX + tx++] = 0;
-            SDL_Rect r = {t0 * SCR_TILE_W, ty * SCR_TILE_H, (tx - t0) * SCR_TILE_W, SCR_TILE_H};
-            SDL_FillRect(ScreenSurface, &r, 0);
+            // whole tiles whatever clip is installed (ui_region.h ClearPixels32)
+            UiRegion::ClearPixels32((uint8_t *)ScreenSurface->pixels, ScreenSurface->pitch, ScreenSurface->w, ScreenSurface->h,
+                                    t0 * SCR_TILE_W, ty * SCR_TILE_H, (tx - t0) * SCR_TILE_W, SCR_TILE_H);
         }
 }
 
@@ -5806,7 +8068,113 @@ static void RectListAdd(std::vector<SDL_Rect> &list, const SDL_Rect &r)
 
 void GFXEngine::TextLayerDirty(const SDL_Rect &r)
 {
+    if ( _rgVerifyMute )
+    {
+        // a verify redraw: its pixels are compared and replaced (WinVerifyEnd / MapVerifyEnd); its text
+        // still counts for the text cover of its own later tiles, as in the drawing it stands in for
+        if ( TextCoverOn() )
+            _textDrawn.Add(TextCover::Rect(r.x, r.y, r.w, r.h));
+        return;
+    }
+    bool kept = false;
+    if ( _rgTextDrawing && r.x >= _rgTextR.x && r.y >= _rgTextR.y && r.x + r.w <= _rgTextR.x + _rgTextR.w &&
+         r.y + r.h <= _rgTextR.y + _rgTextR.h && _rgTextRects.size() < 512 )
+    {
+        try { _rgTextRects.push_back(r); kept = true; }   // the map's own text: kept with its drawing
+        catch ( const std::bad_alloc & ) {}
+    }
+    if ( !kept )
+        _rg.OnText();   // text of the map's drawing outside its window (or too many / no memory): no reuse (only counts while it draws)
+    if ( _winDrawing >= 0 )
+    {
+        // a retained window's own text: kept with its drawing when it lies inside the window
+        const UiRegion::Rect &T = _rgWinTextR[_winDrawing];
+        if ( r.x < T.x || r.y < T.y || r.x + r.w > T.x + T.w || r.y + r.h > T.y + T.h )
+            _rgWinTextSpill[_winDrawing] = true;
+        try { _rgWinTextRects[_winDrawing].push_back(r); }
+        catch ( const std::bad_alloc & ) { _rgWinTextSpill[_winDrawing] = true; }   // no memory: not reused (as drawn outside)
+    }
+    if ( _winCacheOn && _scrTiled && _textRectsFrame.size() < 4096 )
+        _textRectsFrame.push_back(r);
+    else if ( _textRectsFrame.size() >= 4096 )
+        _textRectsFrame.back() = SDL_Rect{0, 0, 1 << 15, 1 << 15};   // too many: all of the layer counts as text
     RectListAdd(_textDirtyCur, r);
+    if ( TextCoverOn() )
+        _textDrawn.Add(TextCover::Rect(r.x, r.y, r.w, r.h));
+}
+
+bool GFXEngine::TextCoverOn()
+{
+    if ( _textCoverOn < 0 )
+    {
+        const char *v = getenv("UA_TEXT_COVER");
+        _textCoverOn = (v && v[0] == '0') ? 0 : 1;
+        const char *st = getenv("UA_TEXT_COVER_STATS");
+        _textCoverStats = (st && st[0] == '1') ? 1 : 0;
+    }
+    return _textCoverOn && !_vrMode;
+}
+
+void GFXEngine::TextLayerCover(SDL_Surface *src, const Common::Rect &sRect, const Common::Rect &dRect)
+{
+    if ( _textDrawn.Empty() || !TextSurface || !ScreenSurface || !src || !TextCoverOn() ||
+         TextSurface->format->BytesPerPixel != 4 )
+        return;
+    const uint64_t t0 = _textCoverStats ? SDL_GetPerformanceCounter() : 0;
+    const TextCover::Rect dst(dRect.left, dRect.top, dRect.Width(), dRect.Height());
+    if ( !_textDrawn.Touches(TextCover::ToText(dst, TextSurface->w, TextSurface->h, ScreenSurface->w, ScreenSurface->h)) )
+    {
+        if ( _textCoverStats )
+            _textCoverTicks += SDL_GetPerformanceCounter() - t0;
+        return;   // the usual case: nothing drawn yet under this tile
+    }
+    const int sw = sRect.Width(), sh = sRect.Height();
+    const int bpp = src->format->BytesPerPixel;
+    if ( sw <= 0 || sh <= 0 || (bpp != 2 && bpp != 4) || sRect.left < 0 || sRect.top < 0 ||
+         sRect.right > src->w || sRect.bottom > src->h )
+        return;
+
+    // which source pixels DrawFill writes: colour key, else alpha, else all of them
+    uint32_t key = 0;
+    const bool hasKey = SDL_GetColorKey(src, &key) == 0;
+    const uint32_t amask = hasKey ? 0 : src->format->Amask;
+    const uint8_t *px = (const uint8_t *)src->pixels;
+    const int pitch = src->pitch;
+
+    SDL_LockSurface(src);
+    SDL_LockSurface(TextSurface);
+    TextCover::Cover((uint32_t *)TextSurface->pixels, TextSurface->pitch / 4, TextSurface->w, TextSurface->h,
+                     ScreenSurface->w, ScreenSurface->h,
+                     dst, _textDrawn,
+                     [&](int u, int v) -> bool {
+                         // DrawFill repeats the source rect: dest (u, v) <- src (left + u % sw, top + v % sh)
+                         const uint8_t *p = px + (size_t)(sRect.top + v % sh) * pitch + (size_t)(sRect.left + u % sw) * bpp;
+                         const uint32_t c = bpp == 4 ? *(const uint32_t *)p : *(const uint16_t *)p;
+                         if ( hasKey )
+                             return c != key;
+                         if ( amask )
+                             return (c & amask) != 0;
+                         return true;
+                     });
+    SDL_UnlockSurface(TextSurface);
+    SDL_UnlockSurface(src);
+    if ( _textCoverStats )
+        _textCoverTicks += SDL_GetPerformanceCounter() - t0;
+}
+
+// UA_TEXT_COVER_STATS=1: every 600 frames, the time TextLayerCover took per frame (measurements)
+void GFXEngine::TextCoverStatsFrame()
+{
+    if ( !_textCoverStats )
+        return;
+    if ( ++_textCoverFrames < 600 )
+        return;
+    printf("text cover: %.4f ms per frame over %u frames (%zu text rects this frame)\n",
+           _textCoverTicks * 1000.0 / SDL_GetPerformanceFrequency() / _textCoverFrames, _textCoverFrames,
+           _textDrawn.List().size());
+    fflush(stdout);
+    _textCoverTicks = 0;
+    _textCoverFrames = 0;
 }
 
 // Wipe last frame's glyphs off the CPU surface. _textDirtyPrev is deliberately
@@ -5831,6 +8199,7 @@ bool GFXEngine::EnsureHiFont(int targetH)
 
     if ( _font.ttfFontHi && _font.hiHeight == want )
         return true;
+    _uiArtGen++;   // another hi-res font: no window drawing made with the old one is reused
 
     if ( _font.ttfFontHi )
     {
@@ -5861,6 +8230,7 @@ void GFXEngine::RecreateTextSurface()
 
     _textDirtyCur.clear();
     _textDirtyPrev.clear();
+    _textDrawn.Clear();
 
     if ( _font.ttfFontHi )
     {
@@ -5888,6 +8258,13 @@ void GFXEngine::RecreateTextSurface()
     if ( mode <= 0 )
     {
         want = System::GetResolution();
+        if ( FrameBoxed() ) // boxed frame: match the box, not the drawable
+        {
+            int bx, by, bw, bh;
+            FrameBox(&bx, &by, &bw, &bh);
+            if ( bw > 0 && bh > 0 )
+                want = Common::Point(bw, bh);
+        }
         if ( want.x > _resolution.x * TEXT_SCALE_MAX ) want.x = _resolution.x * TEXT_SCALE_MAX;
         if ( want.y > _resolution.y * TEXT_SCALE_MAX ) want.y = _resolution.y * TEXT_SCALE_MAX;
     }
@@ -5940,6 +8317,7 @@ void GFXEngine::DrawTextLayer()
 {
     if ( !TextSurface )
         return;
+    TextCoverStatsFrame();
 
     // A bare window resize changes the drawable without going through
     // SetResolution; re-fit rather than stretch a stale surface.
@@ -5968,6 +8346,7 @@ void GFXEngine::DrawTextLayer()
     {
         _textDirtyPrev.swap(_textDirtyCur);
         _textDirtyCur.clear();
+        _textDrawn.Clear();
         return;
     }
 
@@ -6006,20 +8385,52 @@ void GFXEngine::DrawTextLayer()
 
         glTexSubImage2D(GL_TEXTURE_2D, 0, r.x, r.y, r.w, r.h,
                         _glPixfmt, _glPixtype, TextSurface->pixels);
+        if ( _winAbPeriod > 0.0 )
+            _winAbBytes += (uint64_t)r.w * r.h * 4;   // (UA_WIN_AB measurements)
     }
 
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
     glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
 
-    float ex, ey;
-    UiQuadExtent(&ex, &ey);
+#if !defined(UA_GLES) && defined(UA_TEST_HOOKS)
+    {
+        // UA_UI_GPUCHECK=1 (test builds): every 60th frame also read the text layer back and compare it with
+        // the CPU text surface (the dirty-rect uploads, reused windows' text put back).
+        static int chk = -1;
+        static long frames = 0, checks = 0, badChecks = 0;
+        if ( chk < 0 ) { const char *v = getenv("UA_UI_GPUCHECK"); chk = (v && v[0] == '1') ? 1 : 0; }
+        if ( chk && TextSurface->format->BytesPerPixel == 4 && ++frames % 60 == 0 )
+        {
+            static std::vector<uint8_t> back;
+            back.resize((size_t)TextSurface->w * TextSurface->h * 4);
+            GLint packAlign = 4;
+            glGetIntegerv(GL_PACK_ALIGNMENT, &packAlign);
+            glPixelStorei(GL_PACK_ALIGNMENT, 4);
+            glGetTexImage(GL_TEXTURE_2D, 0, _glPixfmt, _glPixtype, back.data());
+            glPixelStorei(GL_PACK_ALIGNMENT, packAlign);
+            long badRows = 0;
+            for (int y = 0; y < TextSurface->h; y++)
+                if ( memcmp(&back[(size_t)y * TextSurface->w * 4], (const uint8_t *)TextSurface->pixels + (size_t)y * TextSurface->pitch,
+                            (size_t)TextSurface->w * 4) )
+                    badRows++;
+            checks++;
+            if ( badRows )
+                badChecks++;
+            if ( badRows || checks % 10 == 0 )
+                printf("ui-gpucheck text: %ld checks, %ld with differences (this one: %ld rows differ)\n", checks, badChecks, badRows);
+        }
+    }
+#endif
+
+    float ql, qr, qt, qb;
+    UiQuadRect(&ql, &qr, &qt, &qb);
 
     std::array<TVertex, 4> vtx = {
-        GFX::TVertex( vec3f(-ex,  ey, 0.0), tUtV(0.0, 0.0) ),
-        GFX::TVertex( vec3f(-ex, -ey, 0.0), tUtV(0.0, 1.0) ),
-        GFX::TVertex( vec3f( ex, -ey, 0.0), tUtV(1.0, 1.0) ),
-        GFX::TVertex( vec3f( ex,  ey, 0.0), tUtV(1.0, 0.0) )
+        GFX::TVertex( vec3f(ql, qt, 0.0), tUtV(0.0, 0.0) ),
+        GFX::TVertex( vec3f(ql, qb, 0.0), tUtV(0.0, 1.0) ),
+        GFX::TVertex( vec3f(qr, qb, 0.0), tUtV(1.0, 1.0) ),
+        GFX::TVertex( vec3f(qr, qt, 0.0), tUtV(1.0, 0.0) )
     };
 
     DrawVtxQuad(vtx);
@@ -6028,6 +8439,270 @@ void GFXEngine::DrawTextLayer()
 
     _textDirtyPrev.swap(_textDirtyCur);
     _textDirtyCur.clear();
+    _textDrawn.Clear();
+}
+
+// ---------------------------------------------------------------------------
+// Retained 2D panel (gfx.h PanelShow).
+// ---------------------------------------------------------------------------
+bool GFXEngine::PanelShow(const CmdStream &seq, int lw, int lh, int lx, int ly)
+{
+    static int on = -1;
+    if ( on < 0 ) { const char *v = getenv("UA_UI_PANEL"); on = (v && v[0] == '0') ? 0 : 1; }
+    if ( !on || _vrMode || !_vbo || !ScreenSurface || ScreenSurface->format->BytesPerPixel != 4 || _uiLodLast > 0 ||
+         lw <= 0 || lh <= 0 || lw > _resolution.x * 2 || lh > _resolution.y )
+        return false;
+    if ( TextSurface && TextSurface->format->BytesPerPixel != 4 )
+        return false;
+
+    const int n = UiScale();
+    const Common::Point drw = System::GetResolution();
+    // everything the raster depends on: the sequence, the panel size, both layers' densities
+    const int geo[] = {lw, lh, n, ScreenSurface->w, ScreenSurface->h, TextSurface ? TextSurface->w : 0,
+                       TextSurface ? TextSurface->h : 0, _resolution.x, _resolution.y, drw.x, drw.y,
+                       _font.hiHeight, _font.height};
+    uint64_t key = UiRegion::Fnv(1469598103934665603ull, seq.data(), seq.size());
+    key = UiRegion::Fnv(key, geo, sizeof(geo));
+    if ( key == _panelFailKey )
+        return false; // this panel could not be made here: the old path, without trying again every frame
+
+    if ( !_panelReady || key != _panelKey )
+    {
+        _panelReady = false;
+        // both surfaces must fit the GPU's texture limit (a 3x layer can fit while the padded panel does not)
+        const int maxTex = MaxTextureSize();
+        const int tw = TextSurface ? (int)ceil((double)lw * TextSurface->w / _resolution.x) : 0;
+        const int th = TextSurface ? (int)ceil((double)lh * TextSurface->h / _resolution.y) : 0;
+        if ( lw * n > maxTex || lh * n > maxTex || tw > maxTex || th > maxTex )
+        {
+            printf("ui-panel: %dx%d (text %dx%d) exceeds the texture limit %d: drawn the old way\n", lw * n, lh * n, tw, th, maxTex);
+            _panelFailKey = key;
+            return false;
+        }
+        FlushFills(); // nothing queued for the real layer may land in the panel's surface
+
+        SDL_Surface *offS = SDL_CreateRGBSurface(0, lw * n, lh * n, _pixfmt->BitsPerPixel, _pixfmt->Rmask,
+                                                 _pixfmt->Gmask, _pixfmt->Bmask, _pixfmt->Amask);
+        SDL_Surface *offT = NULL;
+        if ( TextSurface )
+        {
+            offT = SDL_CreateRGBSurface(0, tw, th, _pixfmt->BitsPerPixel, _pixfmt->Rmask, _pixfmt->Gmask,
+                                        _pixfmt->Bmask, _pixfmt->Amask);
+        }
+        if ( !offS || (TextSurface && !offT) || offS->format->format != ScreenSurface->format->format )
+        {
+            if ( offS ) SDL_FreeSurface(offS);
+            if ( offT ) SDL_FreeSurface(offT);
+            return false;
+        }
+        SDL_FillRect(offS, NULL, 0);
+        if ( offT )
+        {
+            SDL_SetSurfaceBlendMode(offT, SDL_BLENDMODE_NONE);
+            SDL_FillRect(offT, NULL, SDL_MapRGBA(offT->format, 0, 0, 0, 0));
+        }
+
+        // Draw the sequence into the panel's surfaces exactly as into the real layers: the same
+        // interpreter, tile sheets and fonts, with the logical area = the panel (so the hi-res text
+        // keeps the real layer's density: text px per logical px, font size from the same ratio).
+        SDL_Surface *keepS = ScreenSurface, *keepT = TextSurface;
+        const Common::Point keepRes = _resolution;
+        const bool keepTiled = _scrTiled;
+        std::vector<SDL_Rect> keepDirty;
+        keepDirty.swap(_textDirtyCur);
+        TextCover::Drawn keepDrawn;
+        keepDrawn.Swap(_textDrawn);
+        ScreenSurface = offS;
+        TextSurface = offT;
+        _resolution = Common::Point(lw, lh);
+        _scrTiled = false;   // no tile marks for the panel's own surface
+        ProcessDrawSeq(seq);
+        FlushFills();
+        ScreenSurface = keepS;
+        TextSurface = keepT;
+        _resolution = keepRes;
+        _scrTiled = keepTiled;
+        _textDirtyCur.swap(keepDirty);
+        _textDrawn.Swap(keepDrawn);
+
+        GfxStates save = _states;
+        SDL_Surface *src[2] = {offS, offT};
+        bool uploaded = true;
+        while ( glGetError() != GL_NO_ERROR ) {}
+        for (int i = 0; i < 2; i++)
+        {
+            if ( !src[i] )
+            {
+                if ( _panelTex[i] )
+                {
+                    ForgetTexture(_panelTex[i]);
+                    glDeleteTextures(1, &_panelTex[i]);
+                    _panelTex[i] = 0;
+                }
+                continue;
+            }
+            if ( !_panelTex[i] )
+                glGenTextures(1, &_panelTex[i]);
+            _states.Tex = _panelTex[i];
+            _states.TexMip = false;
+            SetRenderStates(0);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            TexImageFromSurface(src[i], _glPixfmt, _glPixtype);
+            const GLenum e = glGetError();
+            if ( e != GL_NO_ERROR )
+            {
+                printf("ui-panel: texture %dx%d upload failed (GL error 0x%x): drawn the old way\n", src[i]->w, src[i]->h, e);
+                uploaded = false;
+                break;
+            }
+        }
+        _states = save;
+        SDL_FreeSurface(offS);
+        if ( offT )
+            SDL_FreeSurface(offT);
+        static int failAid = getenv("UA_UI_PANEL_FAIL") ? 1 : 0; // test aid: as if the upload failed
+        if ( !uploaded || failAid )
+        {
+            if ( failAid && uploaded )
+                printf("ui-panel: dev aid UA_UI_PANEL_FAIL: upload treated as failed\n");
+            PanelDrop();
+            _panelFailKey = key;
+            return false;
+        }
+
+        _panelKey = key;
+        _panelLw = lw;
+        _panelLh = lh;
+        _panelReady = true;
+        static int logged = 0;
+        if ( logged++ < 5 )
+            printf("ui-panel: drawn once %dx%d logical (%dx%d px%s)\n", lw, lh, lw * n, lh * n,
+                   _panelTex[1] ? " + text layer" : "");
+    }
+    _panelShowNow = true;
+    _panelX = lx;
+    _panelY = ly;
+    return true;
+}
+
+void GFXEngine::PanelDrop()
+{
+    // (the panel's vertex buffer stays: 4 vertices, reused by the next panel; freed in Deinit)
+    for (GLuint &t : _panelTex)
+        if ( t )
+        {
+            ForgetTexture(t);   // no cached binding may name a deleted texture
+            glDeleteTextures(1, &t);
+            t = 0;
+        }
+    _panelReady = false;
+    _panelShowNow = false;
+    _panelKey = 0;
+}
+
+void GFXEngine::PanelRelease()
+{
+    const bool had = _panelTex[0] || _panelTex[1] || _panelVbo;
+    while ( had && glGetError() != GL_NO_ERROR ) {}
+    PanelDrop();
+    _panelFailKey = 0;
+    if ( _panelVbo )
+    {
+        ForgetBuffer(_panelVbo);
+        Glext::GLDeleteBuffers(1, &_panelVbo);
+        _panelVbo = 0;
+    }
+    if ( had )
+        printf("ui-panel: released at quit (GL error 0x%x)\n", (unsigned)glGetError());
+}
+
+void GFXEngine::DrawPanel()
+{
+    if ( !_panelShowNow )
+        return;
+    _panelShowNow = false;
+    if ( !_panelReady || _resolution.x <= 0 || _resolution.y <= 0 )
+        return;
+
+    GfxStates save = _states;
+    const Common::Point scrSz = System::GetResolution();
+    glViewport(0, 0, scrSz.x, scrSz.y);
+    SetProjectionMatrix( mat4x4f() );
+    SetModelViewMatrix( mat4x4f() );
+    _states.DepthTest = false;
+    _states.Zwrite = false;
+    _states.AlphaBlend = true;
+    _states.SrcBlend = GL_SRC_ALPHA;
+    _states.DstBlend = GL_ONE_MINUS_SRC_ALPHA;
+    _states.TexMip = false;
+    _states.TexBlend = 2;
+    _states.AlphaTest = false;
+    _states.Shaded = true;
+    _states.LinearFilter = true;
+
+    // the panel's logical rect inside the screen layer's quad (same mapping as the layer itself)
+    float ql, qr, qt, qb;
+    UiQuadRect(&ql, &qr, &qt, &qb);
+    const float l = ql + (qr - ql) * (float)_panelX / _resolution.x;
+    const float r = ql + (qr - ql) * (float)(_panelX + _panelLw) / _resolution.x;
+    const float t = qt - (qt - qb) * (float)_panelY / _resolution.y;
+    const float b = qt - (qt - qb) * (float)(_panelY + _panelLh) / _resolution.y;
+    std::array<TVertex, 4> vtx = {
+        GFX::TVertex( vec3f(l, t, 0.0), tUtV(0.0, 0.0) ),
+        GFX::TVertex( vec3f(l, b, 0.0), tUtV(0.0, 1.0) ),
+        GFX::TVertex( vec3f(r, b, 0.0), tUtV(1.0, 1.0) ),
+        GFX::TVertex( vec3f(r, t, 0.0), tUtV(1.0, 0.0) )
+    };
+
+    // The panel's own vertex buffer, written only when its rect changes. (DrawVtxQuad rewrites one shared
+    // buffer with BufferSubData right after the screen quad drew from it: the driver then waits for the
+    // GPU, measured as a slower frame than the old per-frame hint.)
+    const float vk[4] = {l, r, t, b};
+    if ( !_panelVbo || memcmp(vk, _panelVtxKey, sizeof(vk)) != 0 )
+    {
+        if ( !_panelVbo )
+            Glext::GLGenBuffers(1, &_panelVbo);
+        Glext::GLBindBuffer(GL_ARRAY_BUFFER, _panelVbo);
+        Glext::GLBufferData(GL_ARRAY_BUFFER, sizeof(TVertex) * vtx.size(), vtx.data(), GL_STATIC_DRAW);
+        memcpy(_panelVtxKey, vk, sizeof(vk));
+        _lastStates.DataBuf = _panelVbo; // bound here: SetRenderStates must not assume the old buffer
+    }
+    if ( !_stdQuadIndexBuf )
+    {
+        _states = save;
+        DrawVtxQuad(vtx); // creates the shared index buffer once (first frame only), drawing nothing visible yet
+        return;
+    }
+    for (int i = 0; i < 2; i++)
+    {
+        if ( !_panelTex[i] )
+            continue;
+        _states.Tex = _panelTex[i];
+        // the bitmap part is minified like the screen layer: the same area filter (DrawScreenSurface)
+        const bool down = i == 0 && _uiFootLastX > 0.0f && _uiDownFootLoc >= 0;
+        _states.Prog = down ? _uiDownProg : _stdShaderProg;
+        _states.DataBuf = _panelVbo;
+        _states.IndexBuf = _stdQuadIndexBuf;
+        SetRenderStates(0);
+        if ( down )
+        {
+            Glext::GLUniform2f(_uiDownFootLoc, _uiFootLastX, _uiFootLastY);
+            if ( _uiDownLodLoc >= 0 )
+                Glext::GLUniform1i(_uiDownLodLoc, 0);
+        }
+        if ( _lastStates.Prog.PosLoc != -1 )
+            Glext::GLVertexAttribPointer(_lastStates.Prog.PosLoc, 3, GL_FLOAT, GL_FALSE, sizeof(TVertex), (void *)offsetof(TVertex, Pos));
+        if ( _lastStates.Prog.ColorLoc != -1 )
+            Glext::GLVertexAttribPointer(_lastStates.Prog.ColorLoc, 4, GL_FLOAT, GL_FALSE, sizeof(TVertex), (void *)offsetof(TVertex, Color));
+        if ( _lastStates.Prog.UVLoc != -1 )
+            Glext::GLVertexAttribPointer(_lastStates.Prog.UVLoc, 2, GL_FLOAT, GL_FALSE, sizeof(TVertex), (void *)offsetof(TVertex, TexCoord));
+        CommitUBOParameters();
+        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, NULL);
+    }
+    _states = save;
 }
 
 void GFXEngine::DrawVtxQuad(const std::array<GFX::TVertex, 4> &vtx)
@@ -6441,6 +9116,7 @@ void GFXEngine::QueueFill(SDL_Surface *src, const Common::Rect &sRect, const Com
         _fillDefer = (v && v[0]) ? (atoi(v) != 0) : 1;
     }
     SDL_Surface *dst = ScreenSurface;
+    TextLayerCover(src, sRect, dRect);   // before or after the fill: it reads the source only
     uint32_t key = 0;
     if (!_vrMode || !_fillDefer || !src || !dst || sRect.IsEmpty() || dRect.IsEmpty() ||
         src->format->format != dst->format->format || src->format->BytesPerPixel != 4 ||
@@ -6666,6 +9342,75 @@ void GFXEngine::DrawScreenSurface()
     _states.Shaded = true;
     _states.LinearFilter = true;
 
+    // Sharp layer shown smaller than its pixels on either axis: area filter (gfx.h
+    // _uiDownProg). Off for the classic 1x layer (Sharpening Off keeps its look), at 1:1 or
+    // enlarged, in VR, on GLES (Quest) and on the legacy GL path without shaders (gfx.vbo=0):
+    // those draw exactly as before.
+    float uiFootX = 0.0f, uiFootY = 0.0f;
+    int uiLod = 0;
+#ifndef UA_GLES
+    if ( !_vrMode && _vbo && ScreenSurface && _uiScale > 1 )
+    {
+        float dl, dr, dt, db;
+        UiQuadRect(&dl, &dr, &dt, &db);
+        const double qw = (dr - dl) * 0.5 * scrSz.x, qh = (dt - db) * 0.5 * scrSz.y;
+        const double kx = qw > 0 ? ScreenSurface->w / qw : 1.0, ky = qh > 0 ? ScreenSurface->h / qh : 1.0;
+        if ( (kx > 1.0001 || ky > 1.0001) && _uiDownState >= 0 )
+        {
+            if ( _uiDownState == 0 )
+            {
+                const char *v = getenv("UA_UI_DOWNFILTER");
+                _uiDownState = -1;
+                if ( !(v && v[0] == '0') && _stdVsShader )
+                {
+                    uint32_t ps = CompileShader(GL_FRAGMENT_SHADER, _uiDownPShaderText);
+                    if ( ps )
+                    {
+                        uint32_t id = Glext::GLCreateProgram();
+                        Glext::GLAttachShader(id, ps);
+                        Glext::GLAttachShader(id, _stdVsShader);
+                        Glext::GLLinkProgram(id);
+                        GLint ok = 0;
+                        Glext::GLGetProgramiv(id, GL_LINK_STATUS, &ok);
+                        Glext::GLDeleteShader(ps);
+                        if ( ok )
+                        {
+                            _uiDownProg = TShaderProg(id);
+                            BindVBOParameters(_uiDownProg);
+                            _uiDownFootLoc = Glext::GLGetUniformLocation(id, "uiFoot");
+                            _uiDownLodLoc = Glext::GLGetUniformLocation(id, "uiLod");
+                            _uiDownState = 1;
+                        }
+                        else
+                            Glext::GLDeleteProgram(id);
+                    }
+                }
+                printf("ui-hd: minified 2D layer filter %s\n", _uiDownState > 0 ? "on" : "off");
+            }
+            if ( _uiDownState > 0 )
+            {
+                _states.Prog = _uiDownProg;
+                // footprint in texels, at least one (= bilinear weights on an enlarged axis). Past 16
+                // texels (a very small window) the filter reads a mip level (2x2 box reductions of the
+                // layer, made below) where the footprint fits, so no stroke is ever skipped.
+                double fx = std::max(1.0, kx), fy = std::max(1.0, ky);
+                while ( (fx > 16.0 || fy > 16.0) && uiLod < 12 && Glext::GLGenerateMipmap )
+                {
+                    fx *= 0.5;
+                    fy *= 0.5;
+                    uiLod++;
+                }
+                uiFootX = (float)std::min(16.0, std::max(1.0, fx));
+                uiFootY = (float)std::min(16.0, std::max(1.0, fy));
+            }
+        }
+    }
+#endif
+
+    _uiFootLastX = uiFootX;
+    _uiFootLastY = uiFootY;
+    _uiLodLast = uiLod;
+
     bool anyNow = true;
     if ( _scrTiled )
     {
@@ -6684,6 +9429,11 @@ void GFXEngine::DrawScreenSurface()
                        frames, missFrames, missTiles, miss,
                        (int)std::count(_scrTileNow.begin(), _scrTileNow.end(), 1), (int)_scrTileNow.size());
         }
+        if ( _rg.MustDropBeforeUpload() )
+            RegionClearTiles();   // the map was not drawn this frame: no stale copy survives
+        for (int i = 0; i < kWinRegions && _winTrackersOn; i++)
+            if ( _rgWin[i].MustDropBeforeUpload() )
+                WinClearTiles(i);   // that window was closed or drawn as before: no stale copy survives
         anyNow = std::find(_scrTileNow.begin(), _scrTileNow.end(), 1) != _scrTileNow.end();
         // Nothing drawn now and nothing on the GPU: the quad would blend alpha 0
         // everywhere (dst unchanged), so skip the upload and the full-screen pass.
@@ -6693,12 +9443,50 @@ void GFXEngine::DrawScreenSurface()
             return;
         }
     }
+    else if ( _scr1x )
+    {
+        Screen();   // queued fills first
+        ScanScreenTiles(_scr1xNow);
+        anyNow = std::find(_scr1xNow.begin(), _scr1xNow.end(), 1) != _scr1xNow.end();
+        if ( !anyNow && !_scrGpuAny )
+        {
+            _states = save;   // all transparent here and on the GPU: the quad would change nothing
+            return;
+        }
+    }
 
     SetRenderStates(0);
+    if ( uiFootX > 0.0f && _uiDownFootLoc >= 0 )
+        Glext::GLUniform2f(_uiDownFootLoc, uiFootX, uiFootY);
+    if ( uiFootX > 0.0f && _uiDownLodLoc >= 0 )
+        Glext::GLUniform1i(_uiDownLodLoc, uiLod);
     
     // Will be binded with SetRenderStates
     if (_vrMode)
         UploadScreenSurfaceDirty(); // perf (VR): dirty-row upload; _scrTiled is never on in VR
+    else if ( _scr1x )
+    {
+        // tiles holding something now, or on the GPU (to clear them there), as row runs
+        _scrMask.resize(_scr1xNow.size());
+        for (size_t i = 0; i < _scrMask.size(); i++)
+            _scrMask[i] = _scr1xNow[i] | _scrTileGpu[i];
+        static std::vector<UiRegion::Rect> rects1x;
+        UiRegion::MaskRects(_scrMask, _scrTilesX, _scrTilesY, rects1x);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, ScreenSurface->pitch / 4);
+        for (const UiRegion::Rect &q : rects1x)
+        {
+            int x0 = q.x * SCR_TILE_W, y0 = q.y * SCR_TILE_H;
+            int w = std::min(ScreenSurface->w, (q.x + q.w) * SCR_TILE_W) - x0;
+            int h = std::min(ScreenSurface->h, (q.y + q.h) * SCR_TILE_H) - y0;
+            const uint8_t *px = (const uint8_t *)ScreenSurface->pixels + (size_t)y0 * ScreenSurface->pitch + x0 * 4;
+            glTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, w, h, _glPixfmt, _glPixtype, px);
+            if ( _winAbPeriod > 0.0 )
+                _winAbBytes += (uint64_t)w * h * 4;   // (UA_WIN_AB measurements)
+        }
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);   // (skip rows/pixels stay 0, alignment 4: 4-byte rows)
+        _scrTileGpu = _scr1xNow;
+        _scrGpuAny = anyNow;
+    }
     else if ( !_scrTiled )
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, ScreenSurface->w, ScreenSurface->h, _glPixfmt, _glPixtype, ScreenSurface->pixels);
     else
@@ -6707,9 +9495,56 @@ void GFXEngine::DrawScreenSurface()
         // Upload every tile that holds something now or held something on the
         // GPU (it must be cleared there), as one rect per group of such tiles.
         _scrMask.resize(_scrTileNow.size());
+        if ( _rg.AnyHeld() )
+        {
+            // UA_MAP_VERIFY=1 (debug): every reused map tile must still hold the map's last
+            // drawing byte for byte, else its skipped upload would leave the screen wrong.
+            static int verify = -1;
+            static long long checked = 0, bad = 0;
+            if ( verify < 0 ) { const char *v = getenv("UA_MAP_VERIFY"); verify = (v && v[0] == '1') ? 1 : 0; }
+            if ( verify && _rg.Valid() && _rgSnap.size() == (size_t)_rg.R().w * _rg.R().h )
+            {
+                const UiRegion::Rect &R = _rg.R();
+                for (int t = 0; t < (int)_scrTileNow.size(); t++)
+                {
+                    if ( !_rg.Keep(t) )
+                        continue;
+                    const int x0 = (t % _scrTilesX) * SCR_TILE_W, y0 = (t / _scrTilesX) * SCR_TILE_H;
+                    bool same = true;
+                    for (int y = y0; y < y0 + SCR_TILE_H && same; y++)
+                        same = !memcmp((const uint8_t *)ScreenSurface->pixels + (size_t)y * ScreenSurface->pitch + x0 * 4,
+                                       &_rgSnap[(size_t)(y - R.y) * R.w + (x0 - R.x)], SCR_TILE_W * 4);
+                    checked++;
+                    if ( !same && ++bad <= 5 )
+                        printf("ui-region verify: reused tile %d,%d differs from the map's drawing\n", x0, y0);
+                }
+                static double lastV = 0;
+                const double nowV = RegionNowMs();
+                if ( nowV - lastV > 5000.0 )
+                {
+                    printf("ui-region verify: %lld reused tiles checked, %lld differ\n", checked, bad);
+                    lastV = nowV;
+                }
+            }
+        }
         for (size_t i = 0; i < _scrMask.size(); i++)
-            _scrMask[i] = _scrTileNow[i] | _scrTileGpu[i];
-        TileBoxes(_scrMask, _scrBoxes);
+            _scrMask[i] = (_scrTileNow[i] | _scrTileGpu[i]) && !RgSkipUpload(i);
+        // Row runs merged vertically (UiRegion::MaskRects), not the bounding box of each
+        // connected group: a big map's edges + crosshair are one group whose box is the whole
+        // map, which re-sent ~18 MB on every map redraw (PC: 12-21 ms frames at 30 Hz).
+        // UA_UI_UPLOAD=boxes = the old grouping (A/B).
+        static int runs = -1;
+        if ( runs < 0 ) { const char *v = getenv("UA_UI_UPLOAD"); runs = (v && !strcmp(v, "boxes")) ? 0 : 1; }
+        if ( runs )
+        {
+            static std::vector<UiRegion::Rect> rects;
+            UiRegion::MaskRects(_scrMask, _scrTilesX, _scrTilesY, rects);
+            _scrBoxes.clear();
+            for (const UiRegion::Rect &q : rects)
+                _scrBoxes.push_back(SDL_Rect{q.x, q.y, q.w, q.h});
+        }
+        else
+            TileBoxes(_scrMask, _scrBoxes);
         for (const SDL_Rect &b : _scrBoxes)
         {
             int x0 = b.x * SCR_TILE_W, y0 = b.y * SCR_TILE_H;
@@ -6717,20 +9552,63 @@ void GFXEngine::DrawScreenSurface()
             int h = std::min(ScreenSurface->h, (b.y + b.h) * SCR_TILE_H) - y0;
             const uint8_t *px = (const uint8_t *)ScreenSurface->pixels + (size_t)y0 * ScreenSurface->pitch + x0 * 4;
             glTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, w, h, _glPixfmt, _glPixtype, px);
+            if ( _winAbPeriod > 0.0 )
+                _winAbBytes += (uint64_t)w * h * 4;   // (UA_WIN_AB measurements)
         }
         _scrTileGpu = _scrTileNow;
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
         _scrGpuAny = anyNow;
     }
 
-    float ex, ey;
-    UiQuadExtent(&ex, &ey);
+    if ( uiLod > 0 )
+    {
+        // the layer's mip chain from this frame's level 0, for the filter's level read
+        Glext::GLGenerateMipmap(GL_TEXTURE_2D);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_NEAREST);
+    }
+
+#ifndef UA_GLES
+    {
+        // UA_UI_GPUCHECK=1 (debug): every 60th frame read the layer texture back and compare
+        // it with the CPU surface, byte for byte: proves the partial uploads (changed tiles,
+        // kept map tiles, the 1x scan) leave the GPU exactly as a whole-layer upload would.
+        static int chk = -1;
+        static long frames = 0, checks = 0, badChecks = 0;
+        if ( chk < 0 ) { const char *v = getenv("UA_UI_GPUCHECK"); chk = (v && v[0] == '1') ? 1 : 0; }
+        if ( chk && !_vrMode && ScreenSurface && ScreenSurface->format->BytesPerPixel == 4 && ++frames % 60 == 0 )
+        {
+            static std::vector<uint8_t> back;
+            back.resize((size_t)ScreenSurface->w * ScreenSurface->h * 4);
+            GLint packAlign = 4;
+            glGetIntegerv(GL_PACK_ALIGNMENT, &packAlign);
+            glPixelStorei(GL_PACK_ALIGNMENT, 4);
+            glGetTexImage(GL_TEXTURE_2D, 0, _glPixfmt, _glPixtype, back.data());
+            glPixelStorei(GL_PACK_ALIGNMENT, packAlign);
+            long badRows = 0;
+            for (int y = 0; y < ScreenSurface->h; y++)
+                if ( memcmp(&back[(size_t)y * ScreenSurface->w * 4], (const uint8_t *)ScreenSurface->pixels + (size_t)y * ScreenSurface->pitch,
+                            (size_t)ScreenSurface->w * 4) )
+                    badRows++;
+            checks++;
+            if ( badRows )
+                badChecks++;
+            if ( badRows || checks % 10 == 0 )
+                printf("ui-gpucheck: %ld checks, %ld with differences (this one: %ld rows differ; %s path)\n", checks, badChecks, badRows,
+                       _scrTiled ? "tiled" : (_scr1x ? "1x scan" : "1x full"));
+        }
+    }
+#endif
+
+    float ql, qr, qt, qb;
+    UiQuadRect(&ql, &qr, &qt, &qb);
+    const bool qFull = ql == -1.0f && qr == 1.0f && qt == 1.0f && qb == -1.0f;
+    const float ex = 1.0f, ey = 1.0f; // the scissor path below only runs on the full quad
 
     std::array<TVertex, 4> vtx = {
-        GFX::TVertex( vec3f(-ex,  ey, 0.0), tUtV(0.0, 0.0) ),
-        GFX::TVertex( vec3f(-ex, -ey, 0.0), tUtV(0.0, 1.0) ),
-        GFX::TVertex( vec3f( ex, -ey, 0.0), tUtV(1.0, 1.0) ),
-        GFX::TVertex( vec3f( ex,  ey, 0.0), tUtV(1.0, 0.0) )
+        GFX::TVertex( vec3f(ql, qt, 0.0), tUtV(0.0, 0.0) ),
+        GFX::TVertex( vec3f(ql, qb, 0.0), tUtV(0.0, 1.0) ),
+        GFX::TVertex( vec3f(qr, qb, 0.0), tUtV(1.0, 1.0) ),
+        GFX::TVertex( vec3f(qr, qt, 0.0), tUtV(1.0, 0.0) )
     };
 
     // Tiled path: blend the same full-screen quad, but scissored to the screen
@@ -6745,7 +9623,7 @@ void GFXEngine::DrawScreenSurface()
     int used = 0;
     if ( _scrTiled && scis )
         used = (int)std::count(_scrTileNow.begin(), _scrTileNow.end(), 1);
-    if ( !_scrTiled || !scis || used * 2 > (int)_scrTileNow.size() )
+    if ( !_scrTiled || !scis || used * 2 > (int)_scrTileNow.size() || !qFull )
         DrawVtxQuad(vtx);
     else
     {
@@ -6768,6 +9646,9 @@ void GFXEngine::DrawScreenSurface()
         }
         glDisable(GL_SCISSOR_TEST);
     }
+
+    if ( uiLod > 0 )
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);   // back to the layer's usual sampling
 
     _states = save;
 }
@@ -6846,7 +9727,22 @@ uint32_t GFXEngine::CompileShader(int32_t type, const std::string &string)
     const std::string translated = TranslateShaderForGLES(type, string);
     const GLchar *source = (const GLchar *)translated.c_str();
 #else
-    const GLchar *source = (const GLchar *)string.c_str();
+    // Desktop: the distance fade can be measured by the true distance from the viewer, as the
+    // original engine's own per-vertex fade did (skeleton.cpp: PolyVertex[i].length()), or by
+    // view depth (the GL port; the visible edge is a straight line across the view, ~1.4x
+    // farther at the sides). Every shader's fade term (depth cue, alpha fade, atmosphere haze)
+    // picks it from Fog.x / AlphaFog.x = 2 (true distance) or 1 (depth), set from the View
+    // shape choice (SetFadeRound), so a change applies at once. The Quest (GLES) keeps its
+    // shaders and flags exactly as before.
+    std::string radial;
+    const char *srcText = string.c_str();
+    if ( string.find("tformed.z - ") != std::string::npos )
+    {
+        radial = string;
+        FadeShape::Rewrite(radial);
+        srcText = radial.c_str();
+    }
+    const GLchar *source = (const GLchar *)srcText;
 #endif
     
     Glext::GLShaderSource(sh, 1, &source, 0);
@@ -6899,6 +9795,572 @@ uint32_t GFXEngine::LoadShader(int32_t type, const std::string &fl)
     delete f;
     
     return CompileShader(type, b);
+}
+
+// Offscreen render target (gfx.h UpdateRenderTarget). GL entry points by address: the
+// multisample storage and the blit are GL 3.0 (the legacy 2.1 path may lack them: no target then).
+typedef void (APIENTRY *PfnRtBlit)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
+typedef void (APIENTRY *PfnRtMsStorage)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
+typedef void (APIENTRY *PfnRtDel)(GLsizei, const GLuint *);
+static PfnRtBlit s_rtBlit = NULL;
+static PfnRtMsStorage s_rtMsStorage = NULL;
+static PfnRtDel s_rtDelFbo = NULL, s_rtDelRbo = NULL;
+
+void GFXEngine::FreeRenderTarget()
+{
+    if ( s_rtDelFbo )
+    {
+        if ( _rtResolveFbo && _rtResolveFbo != _rtFbo )
+            s_rtDelFbo(1, &_rtResolveFbo);
+        if ( _rtFbo )
+            s_rtDelFbo(1, &_rtFbo);
+    }
+    if ( s_rtDelRbo )
+    {
+        if ( _rtColor )
+            s_rtDelRbo(1, &_rtColor);
+        if ( _rtDepth )
+            s_rtDelRbo(1, &_rtDepth);
+    }
+    if ( _rtResolveTex )
+        glDeleteTextures(1, &_rtResolveTex);
+    _rtFbo = _rtColor = _rtDepth = _rtResolveFbo = _rtResolveTex = 0;
+    _rtSamples = 0;
+    _rtSize = Common::Point();
+}
+
+void GFXEngine::UpdateRenderTarget(const GfxMode &mode)
+{
+#if defined(__ANDROID__) || defined(UA_GLES)
+    (void)mode;
+#else
+    if ( _vrMode )
+        return;
+    const Common::Point d = System::DrawableSize();
+    // a high-DPI drawable that only the native choice asked for, with another size in a mission (a
+    // stale choice: another profile, a fallback): drawn at window-unit size, no extra cost until the
+    // restart that drops it. The menus keep their own size and are drawn into the drawable.
+    const bool staleOnly = _layoutMission && System::NativeApplied() && !System::HighDpiSetting() && !mode.native;
+    DisplayModes::Size want = DisplayModes::RenderSize(DisplayModes::Size(d.x, d.y), DisplayModes::Size(mode.w, mode.h),
+                                                       mode.native, staleOnly, System::PixelRatio());
+    if ( const char *e = getenv("UA_RENDER_TARGET") )   // test aid: 0 = always the drawable
+        if ( e[0] == '0' )
+            want = DisplayModes::Size();
+    if ( want.Valid() && _rtFbo && _rtSize == Common::Point(want.w, want.h) )
+        return;
+    const bool wasOn = _rtFbo != 0;
+    if ( _rtFbo )
+    {
+        Glext::GLBindFramebuffer(GL_FRAMEBUFFER, 0);
+        FreeRenderTarget();
+        System::SetRenderSize(Common::Point(), NULL);
+    }
+    if ( !want.Valid() )
+    {
+        if ( wasOn )
+            printf("display: drawing into the %dx%d drawable again\n", d.x, d.y);
+        return;
+    }
+    if ( !s_rtBlit )
+    {
+        s_rtBlit = (PfnRtBlit)UA_GL_GetProcAddress("glBlitFramebuffer");
+        s_rtMsStorage = (PfnRtMsStorage)UA_GL_GetProcAddress("glRenderbufferStorageMultisample");
+        s_rtDelFbo = (PfnRtDel)UA_GL_GetProcAddress("glDeleteFramebuffers");
+        s_rtDelRbo = (PfnRtDel)UA_GL_GetProcAddress("glDeleteRenderbuffers");
+    }
+    if ( !s_rtBlit || !s_rtMsStorage || !s_rtDelFbo || !s_rtDelRbo || !Glext::GLGenFramebuffers || !Glext::GLGenRenderbuffers )
+    {
+        printf("display: no offscreen target on this GL (%dx%d drawn into the %dx%d drawable)\n", want.w, want.h, d.x, d.y);
+        return;
+    }
+    while ( glGetError() != GL_NO_ERROR ) {}
+    int samples = System::IniConf::GfxMSAA.Get<int32_t>();
+    GLint maxSamples = 0;
+    glGetIntegerv(GL_MAX_SAMPLES, &maxSamples);
+    samples = samples > 1 ? std::min(samples, (int)maxSamples) : 0;
+    if ( samples < 2 )
+        samples = 0;
+
+    // the picture the window shows: a plain texture (also the colour target without multisampling)
+    glGenTextures(1, &_rtResolveTex);
+    glBindTexture(GL_TEXTURE_2D, _rtResolveTex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    TexImageNoData(GL_RGBA8, want.w, want.h, GL_RGBA, GL_UNSIGNED_BYTE);   // a render target: fully drawn / resolved before it is shown
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    Glext::GLGenFramebuffers(1, &_rtFbo);
+    Glext::GLBindFramebuffer(GL_FRAMEBUFFER, _rtFbo);
+    Glext::GLGenRenderbuffers(1, &_rtDepth);
+    Glext::GLBindRenderbuffer(GL_RENDERBUFFER, _rtDepth);
+    if ( samples )
+        s_rtMsStorage(GL_RENDERBUFFER, samples, GL_DEPTH_COMPONENT24, want.w, want.h);
+    else
+        Glext::GLRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, want.w, want.h);
+    Glext::GLFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, _rtDepth);
+    if ( samples )
+    {
+        Glext::GLGenRenderbuffers(1, &_rtColor);
+        Glext::GLBindRenderbuffer(GL_RENDERBUFFER, _rtColor);
+        s_rtMsStorage(GL_RENDERBUFFER, samples, GL_RGBA8, want.w, want.h);
+        Glext::GLFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, _rtColor);
+    }
+    else
+        Glext::GLFrameBufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, _rtResolveTex, 0);
+    Glext::GLBindRenderbuffer(GL_RENDERBUFFER, 0);
+    bool ok = Glext::GLCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    if ( ok && samples )
+    {
+        Glext::GLGenFramebuffers(1, &_rtResolveFbo);
+        Glext::GLBindFramebuffer(GL_FRAMEBUFFER, _rtResolveFbo);
+        Glext::GLFrameBufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, _rtResolveTex, 0);
+        ok = Glext::GLCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    }
+    else
+        _rtResolveFbo = _rtFbo;
+    ok = ok && glGetError() == GL_NO_ERROR;
+    if ( !ok )
+    {
+        Glext::GLBindFramebuffer(GL_FRAMEBUFFER, 0);
+        FreeRenderTarget();
+        printf("display: the %dx%d offscreen target could not be made: drawn into the %dx%d drawable\n", want.w, want.h, d.x, d.y);
+        return;
+    }
+    _rtSamples = samples;
+    _rtSize = Common::Point(want.w, want.h);
+    Glext::GLBindFramebuffer(GL_FRAMEBUFFER, _rtFbo);
+    glViewport(0, 0, want.w, want.h);
+    System::SetRenderSize(_rtSize, &PresentRenderTargetCb);
+    printf("display: drawing at %dx%d (%s) into an offscreen target, shown on the %dx%d drawable (MSAA %d)\n", want.w, want.h,
+           mode.native ? "the native resolution" : "window units: the native choice is not this mission's size",
+           d.x, d.y, samples);
+#endif
+}
+
+void GFXEngine::PresentRenderTargetCb()
+{
+    Instance.PresentRenderTarget();
+}
+
+void GFXEngine::PresentRenderTarget()
+{
+    if ( !_rtFbo )
+        return;
+    GLint vp[4];
+    glGetIntegerv(GL_VIEWPORT, vp);
+    const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    if ( _rtSamples )
+    {
+        Glext::GLBindFramebuffer(GL_READ_FRAMEBUFFER, _rtFbo);
+        Glext::GLBindFramebuffer(GL_DRAW_FRAMEBUFFER, _rtResolveFbo);
+        s_rtBlit(0, 0, _rtSize.x, _rtSize.y, 0, 0, _rtSize.x, _rtSize.y, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    }
+    // the window's framebuffer may be multisampled (no blit into it): a textured quad over all of it
+    Glext::GLBindFramebuffer(GL_FRAMEBUFFER, 0);
+    const Common::Point d = System::DrawableSize();
+    glViewport(0, 0, d.x, d.y);
+    DrawTextureQuad(_rtResolveTex);
+    {
+        // test aid: UA_RT_PROBE=<frame> compares the window's picture with the offscreen frame once (mean
+        // colour of a centre patch in each), proving the present shows the frame. Inert unless set.
+        static int probeAt = -2, frames = 0;
+        if ( probeAt == -2 )
+        {
+            const char *e = getenv("UA_RT_PROBE");
+            probeAt = e ? atoi(e) : -1;
+        }
+        if ( probeAt > 0 && ++frames == probeAt )
+        {
+            const int pw = 64, ph = 64;
+            std::vector<uint8_t> a(pw * ph * 4), b(pw * ph * 4);
+#ifndef UA_GLES
+            glReadBuffer(GL_BACK);
+#endif
+            glReadPixels(d.x / 2 - pw / 2, d.y / 2 - ph / 2, pw, ph, GL_RGBA, GL_UNSIGNED_BYTE, a.data());
+            Glext::GLBindFramebuffer(GL_READ_FRAMEBUFFER, _rtResolveFbo);
+#ifndef UA_GLES
+            glReadBuffer(GL_COLOR_ATTACHMENT0);
+#endif
+            glReadPixels(_rtSize.x / 2 - pw / 2, _rtSize.y / 2 - ph / 2, pw, ph, GL_RGBA, GL_UNSIGNED_BYTE, b.data());
+            double ma[3] = {0, 0, 0}, mb[3] = {0, 0, 0};
+            for (int i = 0; i < pw * ph; i++)
+                for (int c = 0; c < 3; c++)
+                {
+                    ma[c] += a[i * 4 + c];
+                    mb[c] += b[i * 4 + c];
+                }
+            const double n = pw * ph;
+            printf("display: present check at frame %d: window %dx%d centre mean %.1f %.1f %.1f, offscreen %dx%d centre mean %.1f %.1f %.1f\n",
+                   frames, d.x, d.y, ma[0] / n, ma[1] / n, ma[2] / n, _rtSize.x, _rtSize.y, mb[0] / n, mb[1] / n, mb[2] / n);
+        }
+    }
+    Glext::GLBindFramebuffer(GL_FRAMEBUFFER, _rtFbo);
+    glViewport(vp[0], vp[1], vp[2], vp[3]);
+    if ( scissor )
+        glEnable(GL_SCISSOR_TEST);
+}
+
+void GFXEngine::BindFrameForRead()
+{
+    if ( !_rtFbo )
+        return;
+    if ( _rtSamples )
+    {
+        Glext::GLBindFramebuffer(GL_READ_FRAMEBUFFER, _rtFbo);
+        Glext::GLBindFramebuffer(GL_DRAW_FRAMEBUFFER, _rtResolveFbo);
+        s_rtBlit(0, 0, _rtSize.x, _rtSize.y, 0, 0, _rtSize.x, _rtSize.y, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        Glext::GLBindFramebuffer(GL_DRAW_FRAMEBUFFER, _rtFbo);
+    }
+    Glext::GLBindFramebuffer(GL_READ_FRAMEBUFFER, _rtResolveFbo);
+#ifndef UA_GLES
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+#endif
+}
+
+void GFXEngine::UnbindFrameForRead()
+{
+    if ( _rtFbo )
+        Glext::GLBindFramebuffer(GL_FRAMEBUFFER, _rtFbo);
+}
+
+// one textured quad over the whole viewport (linear filter, no blending, no depth): the offscreen target's
+// present and the render scale's upscale
+void GFXEngine::DrawTextureQuad(uint32_t tex)
+{
+    GfxStates save = _states;
+    SetProjectionMatrix( mat4x4f() );
+    SetModelViewMatrix( mat4x4f() );
+    _states.DepthTest = false;
+    _states.Zwrite = false;
+    _states.AlphaBlend = false;
+    _states.AlphaTest = false;
+    _states.Fog = false;
+    _states.AFog = false;
+    _states.Tex = tex;
+    _states.TexMip = false;
+    _states.TexBlend = 2;
+    _states.Prog = _stdShaderProg;
+    _states.Shaded = true;
+    _states.LinearFilter = true;
+    SetRenderStates(0);
+    static const std::array<TVertex, 4> vtx = {
+        GFX::TVertex( vec3f(-1.0,  1.0, 0.0), tUtV(0.0, 1.0) ),
+        GFX::TVertex( vec3f(-1.0, -1.0, 0.0), tUtV(0.0, 0.0) ),
+        GFX::TVertex( vec3f( 1.0, -1.0, 0.0), tUtV(1.0, 0.0) ),
+        GFX::TVertex( vec3f( 1.0,  1.0, 0.0), tUtV(1.0, 1.0) )
+    };
+    DrawVtxQuad(vtx);
+    _states = save;
+    SetRenderStates(0);
+}
+
+// ---------------------------------------------------------------------------
+// Render scale (src/render_scale.h; Options > Graphics > ADVANCED "Render scale", gfx.txt RSCALE). A mission's
+// world pass (RenderGame: sky, shadows, the queued lists, weather, glow) is drawn into a smaller target and
+// scaled up (linear) into the frame before the HUD and the 2D layer are drawn on it at full size. 100 % (level 0,
+// every preset): WorldPassBegin returns at its first test, nothing is made or drawn: the frame of before.
+// The world target follows the frame's framebuffer (the window, the native offscreen target, or the colour
+// effects' target); it is not multisampled (see WorldPassBegin). Not in VR / GLES builds (the VR runtime owns the eye
+// targets).
+// ---------------------------------------------------------------------------
+void GFXEngine::FreeWorldTarget()
+{
+    if ( s_rtDelFbo )
+    {
+        if ( _wsResolveFbo && _wsResolveFbo != _wsFbo )
+            s_rtDelFbo(1, &_wsResolveFbo);
+        if ( _wsFbo )
+            s_rtDelFbo(1, &_wsFbo);
+    }
+    if ( s_rtDelRbo )
+    {
+        if ( _wsColor )
+            s_rtDelRbo(1, &_wsColor);
+        if ( _wsDepth )
+            s_rtDelRbo(1, &_wsDepth);
+    }
+    if ( _wsResolveTex )
+        glDeleteTextures(1, &_wsResolveTex);
+    _wsFbo = _wsColor = _wsDepth = _wsResolveFbo = _wsResolveTex = 0;
+    _wsSamples = 0;
+    _wsSize = Common::Point();
+}
+
+int GFXEngine::RenderScaleLevel()
+{
+    static uint32_t gen = 0;
+    static int level = 0;
+    if ( gen != GfxSettings::Generation() )
+    {
+        gen = GfxSettings::Generation();
+        level = gfxLevel("RSCALE", 0);
+    }
+    return level;
+}
+
+// Can this context draw the render scale's world target? Framebuffer objects, the blit and their delete calls must all
+// be there (the legacy GL 2.1 fallback, gfx.vbo = 0 on an old driver, may have none of them: then nothing here ever
+// touches a framebuffer and the setting stays at 100 %, the row shows 100 %). Checked once, after the GL entry points.
+bool GFXEngine::RenderScaleAvailable()
+{
+#if !UA_RSCALE_ROW
+    return false;
+#else
+    if ( _vrMode )
+        return false;
+    static int avail = -1;
+    if ( avail < 0 )
+    {
+        if ( _glext && !s_rtBlit )
+        {
+            s_rtBlit = (PfnRtBlit)UA_GL_GetProcAddress("glBlitFramebuffer");
+            s_rtMsStorage = (PfnRtMsStorage)UA_GL_GetProcAddress("glRenderbufferStorageMultisample");
+            s_rtDelFbo = (PfnRtDel)UA_GL_GetProcAddress("glDeleteFramebuffers");
+            s_rtDelRbo = (PfnRtDel)UA_GL_GetProcAddress("glDeleteRenderbuffers");
+        }
+        avail = (_glext && Glext::GLGenFramebuffers && Glext::GLBindFramebuffer && Glext::GLGenRenderbuffers &&
+                 Glext::GLBindRenderbuffer && Glext::GLRenderbufferStorage && Glext::GLFramebufferRenderbuffer &&
+                 Glext::GLFrameBufferTexture2D && Glext::GLCheckFramebufferStatus && s_rtBlit && s_rtMsStorage &&
+                 s_rtDelFbo && s_rtDelRbo) ? 1 : 0;
+#ifdef UA_TEST_HOOKS
+        if ( const char *e = getenv("UA_RSCALE_NOFBO") )   // test aid: act as a context without framebuffer objects
+            if ( e[0] == '1' )
+                avail = 0;
+#endif
+        if ( !avail )
+            printf("display: render scale: this OpenGL has no framebuffer objects: the world is always drawn at 100 %%\n");
+    }
+    return avail == 1;
+#endif
+}
+
+// the world target and its allocation state go (100 % again, a frame too small to scale, graphics teardown)
+void GFXEngine::DropWorldTarget()
+{
+    if ( _wsFbo || _wsResolveTex )
+        FreeWorldTarget();
+    _wsBroken = false;
+    _wsWantSamples = 0;
+    _wsFormat = 0;
+    _wsSize = Common::Point();
+    _wsActive = false;
+}
+
+bool GFXEngine::WorldPassBegin()
+{
+#if !UA_RSCALE_ROW
+    return false;
+#else
+    const int level = RenderScaleLevel();
+    if ( level <= RenderScale::LEVEL_FULL || _vrMode || !RenderScaleAvailable() )
+    {
+        if ( _wsFbo || _wsBroken )   // back to 100 %: the target goes, the world is drawn into the frame as before
+        {
+            DropWorldTarget();
+            printf("display: render scale 100 %%: the world is drawn at the frame's size again\n");
+        }
+        return false;
+    }
+    const Common::Point out = System::GetResolution();
+    const RenderScale::Size ws = RenderScale::WorldSize(RenderScale::Size(out.x, out.y), level);
+    if ( ws == RenderScale::Size(out.x, out.y) )
+    {
+        if ( _wsFbo || _wsBroken )   // a frame too small to scale: as at 100 %
+            DropWorldTarget();
+        return false;
+    }
+    // The world target is not multisampled (gfx.msaa still applies to the window, so the HUD keeps it): with the
+    // window's 4x MSAA in the target as well, 75 % measured slower than 100 % at 3840x2160 on a tile-based GPU (an
+    // offscreen multisampled target is written out to memory, the window's is not); without it 75 % / 50 % were 1.17x /
+    // 1.48x the frame rate of 100 %. The linear upscale softens the edges.
+    int samples = 0;
+#ifdef UA_TEST_HOOKS
+    {
+        // test aid: UA_RSCALE_SAMPLES=<0..16> = the world target's MSAA (cost measurements). Inert unless set.
+        static int envSamples = -2;
+        if ( envSamples == -2 )
+        {
+            envSamples = -1;
+            if ( const char *e = getenv("UA_RSCALE_SAMPLES") )
+            {
+                char *end = NULL;
+                const long v = strtol(e, &end, 10);
+                if ( end != e && *end == 0 && v >= 0 && v <= 16 )
+                    envSamples = (int)v;
+                else
+                    printf("display: UA_RSCALE_SAMPLES=%s ignored (0..16)\n", e);
+            }
+        }
+        if ( envSamples >= 0 )
+            samples = envSamples;
+    }
+#endif
+    // the frame's framebuffer now (the window, the native target, or the colour effects' floating-point target): the
+    // world target takes the colour effects' format when it is the destination, so additive light above 1.0 reaches
+    // the colour transform as it does at 100 %
+    GLint prev = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev);
+    uint32_t format = (_colorEffects && _fbo && (GLuint)prev == _fbo) ? (uint32_t)FBOTEXTYPE : (uint32_t)GL_RGBA8;
+#ifdef UA_TEST_HOOKS
+    {
+        static int force8 = -1;   // test aid: UA_RSCALE_RGBA8=1 = always RGBA8 (shows what the float format keeps)
+        if ( force8 < 0 )
+        {
+            const char *e = getenv("UA_RSCALE_RGBA8");
+            force8 = (e && e[0] == '1') ? 1 : 0;
+        }
+        if ( force8 )
+            format = GL_RGBA8;
+    }
+#endif
+    if ( !_wsFbo || _wsSize != Common::Point(ws.w, ws.h) || _wsWantSamples != samples || _wsFormat != format )
+    {
+        if ( _wsBroken && _wsSize == Common::Point(ws.w, ws.h) && _wsWantSamples == samples && _wsFormat == format )
+            return false;
+        FreeWorldTarget();
+        _wsBroken = false;
+        _wsWantSamples = samples;
+        _wsFormat = format;
+        _wsSize = Common::Point(ws.w, ws.h);
+        bool ok = true;
+        GLint maxSamples = 0;
+        glGetIntegerv(GL_MAX_SAMPLES, &maxSamples);
+        int ms = samples > 1 ? std::min(samples, (int)maxSamples) : 0;
+        if ( ms < 2 )
+            ms = 0;
+        {
+            while ( glGetError() != GL_NO_ERROR ) {}
+            glGenTextures(1, &_wsResolveTex);
+            glBindTexture(GL_TEXTURE_2D, _wsResolveTex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            TexImageNoData(format, ws.w, ws.h, GL_RGBA, GL_UNSIGNED_BYTE);   // fully drawn / resolved before it is shown
+            glBindTexture(GL_TEXTURE_2D, _lastStates.Tex);   // the state cache's texture again
+            Glext::GLGenFramebuffers(1, &_wsFbo);
+            Glext::GLBindFramebuffer(GL_FRAMEBUFFER, _wsFbo);
+            Glext::GLGenRenderbuffers(1, &_wsDepth);
+            Glext::GLBindRenderbuffer(GL_RENDERBUFFER, _wsDepth);
+            if ( ms )
+                s_rtMsStorage(GL_RENDERBUFFER, ms, GL_DEPTH_COMPONENT24, ws.w, ws.h);
+            else
+                Glext::GLRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, ws.w, ws.h);
+            Glext::GLFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, _wsDepth);
+            if ( ms )
+            {
+                Glext::GLGenRenderbuffers(1, &_wsColor);
+                Glext::GLBindRenderbuffer(GL_RENDERBUFFER, _wsColor);
+                s_rtMsStorage(GL_RENDERBUFFER, ms, format, ws.w, ws.h);
+                Glext::GLFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, _wsColor);
+            }
+            else
+                Glext::GLFrameBufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, _wsResolveTex, 0);
+            Glext::GLBindRenderbuffer(GL_RENDERBUFFER, 0);
+            ok = Glext::GLCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+            if ( ok && ms )
+            {
+                Glext::GLGenFramebuffers(1, &_wsResolveFbo);
+                Glext::GLBindFramebuffer(GL_FRAMEBUFFER, _wsResolveFbo);
+                Glext::GLFrameBufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, _wsResolveTex, 0);
+                ok = Glext::GLCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+            }
+            else
+                _wsResolveFbo = _wsFbo;
+            ok = ok && glGetError() == GL_NO_ERROR;
+        }
+        Glext::GLBindFramebuffer(GL_FRAMEBUFFER, prev);
+        if ( !ok )
+        {
+            FreeWorldTarget();
+            _wsBroken = true;   // not tried again until the size, MSAA or format changes
+            _wsSize = Common::Point(ws.w, ws.h);
+            printf("display: render scale %d %%: the %dx%d world target could not be made: drawn at the frame's size\n",
+                   RenderScale::Percent(level), ws.w, ws.h);
+            return false;
+        }
+        _wsSamples = ms;
+        printf("display: render scale %d %%: the world is drawn at %dx%d (%s) and scaled up to the %dx%d frame (MSAA %d); "
+               "the interface at %dx%d\n", RenderScale::Percent(level), ws.w, ws.h,
+               format == (uint32_t)GL_RGBA8 ? "RGBA8" : "floating point, as the colour effects", out.x, out.y, ms, out.x, out.y);
+    }
+    // the frame's framebuffer and its 3D viewport (BeginFrame: the whole frame or the Aspect box) are handed back
+    // at WorldPassEnd
+    glGetIntegerv(GL_VIEWPORT, _wsPrevVp);
+    _wsPrevFbo = prev;
+    const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    Glext::GLBindFramebuffer(GL_FRAMEBUFFER, _wsFbo);
+    glViewport(0, 0, ws.w, ws.h);
+    glDepthMask(GL_TRUE);
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glDepthMask(_lastStates.Zwrite ? GL_TRUE : GL_FALSE);
+    if ( scissor )
+        glEnable(GL_SCISSOR_TEST);
+    _wsActive = true;
+    int vp[4];
+    FrameViewport(vp);
+    glViewport(vp[0], vp[1], vp[2], vp[3]);
+    return true;
+#endif
+}
+
+void GFXEngine::WorldPassEnd()
+{
+    if ( !_wsActive )
+        return;
+    _wsActive = false;
+    const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    if ( _wsSamples )
+    {
+        Glext::GLBindFramebuffer(GL_READ_FRAMEBUFFER, _wsFbo);
+        Glext::GLBindFramebuffer(GL_DRAW_FRAMEBUFFER, _wsResolveFbo);
+        s_rtBlit(0, 0, _wsSize.x, _wsSize.y, 0, 0, _wsSize.x, _wsSize.y, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    }
+    // the world over the whole frame (the Aspect box's bars are the target's cleared black, as the frame's)
+    Glext::GLBindFramebuffer(GL_FRAMEBUFFER, _wsPrevFbo);
+    const Common::Point out = System::GetResolution();
+    glViewport(0, 0, out.x, out.y);
+    DrawTextureQuad(_wsResolveTex);
+    glViewport(_wsPrevVp[0], _wsPrevVp[1], _wsPrevVp[2], _wsPrevVp[3]);
+    if ( scissor )
+        glEnable(GL_SCISSOR_TEST);
+}
+
+Common::Point GFXEngine::FrameTargetSize()
+{
+    return _wsActive ? _wsSize : System::GetResolution();
+}
+
+bool GFXEngine::FrameViewport(int vp[4])
+{
+    const Common::Point out = System::GetResolution();
+    vp[0] = 0;
+    vp[1] = 0;
+    vp[2] = out.x;
+    vp[3] = out.y;
+    bool boxed = false;
+    if ( FrameBoxed() )
+    {
+        int bx, by, bw, bh;
+        FrameBox(&bx, &by, &bw, &bh);
+        if ( bw != out.x || bh != out.y )
+        {
+            vp[0] = bx; vp[1] = out.y - by - bh; vp[2] = bw; vp[3] = bh;   // GL counts y from the bottom
+            boxed = true;
+        }
+    }
+    if ( _wsActive )
+    {
+        const RenderScale::Size o(out.x, out.y), w(_wsSize.x, _wsSize.y);
+        RenderScale::ScaleRect(o, w, vp[0], vp[1], vp[2], vp[3], &vp[0], &vp[1], &vp[2], &vp[3]);
+    }
+    return boxed;
 }
 
 void GFXEngine::DrawFBO()
@@ -7081,12 +10543,144 @@ bool GFXEngine::UiLetterbox()
     return _uiLetterbox;
 }
 
+// ---------------------------------------------------------------------------
+// Screen-fit settings: Aspect + Interface size (maths in src/display_layout.h).
+// Both only change the logical 2D size (LayoutLogical, applied by SetResolution)
+// and the box the frame is drawn into (FrameBox: 3D viewport, 2D quad, text
+// layer and the mouse mapping all use it, so the HUD stays on the 3D world).
+// Defaults (Aspect AUTO, Interface AUTO) return the old logical size and the whole drawable, except the
+// menus on a screen wider than 1.8:1 (a centred 4:3 box). A pointer in a box's bars reaches nothing
+// (PointerInBar, used by the SDL mouse events in winp.cpp).
+// Never in VR (the VR layer owns the 2D panel and its size); the Quest / phone keep STRETCH as the default.
+// Env overrides for tests: UA_ASPECT=auto|stretch|keep43|fill, UA_UI_SIZE=auto|1|1.5|2|3,
+// UA_TV_MODE=on|off.
+// ---------------------------------------------------------------------------
+void GFXEngine::ResolveDisplayLayoutEnv()
+{
+    if ( const char *a = getenv("UA_ASPECT") )
+        _aspectMode = DisplayLayout::ParseAspect(a);
+    if ( const char *u = getenv("UA_UI_SIZE") )
+        _uiSizeSel = DisplayLayout::ParseUiSize(u);
+    if ( const char *t = getenv("UA_TV_MODE") )
+        _tvSel = DisplayLayout::ParseTvMode(t);
+}
+
+// TV mode on / off (profile, Options). The menus' box changes at once (the 3D aspect
+// correction and the text layer follow it); a mission takes the new interface size at its
+// next start, like Interface size.
+void GFXEngine::SetTvMode(bool on)
+{
+    const bool was = TvMode();
+    _tvPlayer = on;
+    _tvSel = on;
+    ResolveDisplayLayoutEnv();
+    if ( TvMode() == was )
+        return;
+    UpdateAspectCorrection();
+    _textForDrawable = Common::Point(0, 0);
+    if ( ScreenSurface )
+        RecreateTextSurface();
+}
+
+bool GFXEngine::TvMode()
+{
+#ifdef __ANDROID__
+    return false;
+#else
+    return _tvSel && !_vrMode;
+#endif
+}
+
+bool GFXEngine::FrameBoxed()
+{
+    return AspectMode() != DisplayLayout::ASPECT_STRETCH || TvMode();
+}
+
+void GFXEngine::SetDisplayLayout(int aspect, int uiSize)
+{
+    _aspectMode = (aspect >= 0 && aspect < DisplayLayout::ASPECT_COUNT) ? aspect : DisplayLayout::ASPECT_STRETCH;
+#ifdef __ANDROID__
+    if ( _aspectMode == DisplayLayout::ASPECT_AUTO )
+        _aspectMode = DisplayLayout::ASPECT_STRETCH;   // the Quest / phone keep STRETCH as the untouched value
+#endif
+    _uiSizeSel = (uiSize >= 0 && uiSize < DisplayLayout::UISIZE_COUNT) ? uiSize : DisplayLayout::UISIZE_AUTO;
+    _aspectPlayer = _aspectMode;   // what the profile saves (never an env override)
+    _uiSizePlayer = _uiSizeSel;
+    const int oldAspect = _aspectApplied;
+    ResolveDisplayLayoutEnv();
+    _aspectApplied = _aspectMode;
+    // The box may change at once (menus): the 3D aspect correction and the text
+    // layer (sized to the box) follow it.
+    UpdateAspectCorrection();
+    if ( oldAspect != _aspectMode && ScreenSurface )
+        RecreateTextSurface();
+}
+
+int GFXEngine::AspectMode()
+{
+    if ( _vrMode )
+        return DisplayLayout::ASPECT_STRETCH;
+#ifdef __ANDROID__
+    return _aspectMode == DisplayLayout::ASPECT_AUTO ? (int)DisplayLayout::ASPECT_STRETCH : _aspectMode;   // as in 22868e5
+#endif
+    // AUTO (not chosen): STRETCH, but the menus keep their shape on a screen wider than 16:9
+    const Common::Point drw = System::GetResolution();
+    return DisplayLayout::EffectiveAspect(_aspectMode, DisplayLayout::Size(drw.x, drw.y), _layoutMission);
+}
+
+int GFXEngine::UiSizeSetting()
+{
+    return _vrMode ? (int)DisplayLayout::UISIZE_AUTO : _uiSizeSel;
+}
+
+Common::Point GFXEngine::LayoutLogical(const GfxMode &picked, bool mission)
+{
+    const Common::Point drw = System::GetResolution();
+    DisplayLayout::Size l = DisplayLayout::Logical(DisplayLayout::Size(picked.w, picked.h),
+                                                   DisplayLayout::Size(drw.x, drw.y),
+                                                   AspectMode(), UiSizeSetting(), mission, TvMode());
+    // A logical size whose UI surface would not fit even at 2x (texture limit / budget) is
+    // shrunk, keeping its shape, so the dirty-tile path stays in use (MaxTextureSize needs
+    // the GL context, which exists whenever a resolution is set).
+    ResolveUiScale();
+    l = DisplayLayout::CapLogicalForBacking(l, _uiScaleWant, MaxTextureSize(), kUiBackingBudget);
+    return Common::Point(l.w, l.h);
+}
+
+bool GFXEngine::LayoutStale(bool mission)
+{
+    if ( !GfxSelectedMode )
+        return false;
+    return LayoutLogical(GfxSelectedMode, mission) != _resolution;
+}
+
+void GFXEngine::FrameBox(int *x, int *y, int *w, int *h)
+{
+    const Common::Point drw = System::GetResolution();
+    DisplayLayout::Box b = DisplayLayout::FrameBox(DisplayLayout::Size(_resolution.x, _resolution.y),
+                                                   DisplayLayout::Size(drw.x, drw.y), AspectMode(), _layoutMission,
+                                                   TvMode());
+    *x = b.x;
+    *y = b.y;
+    *w = b.w;
+    *h = b.h;
+}
+
 // Fraction of the drawable the 2D layer covers on each axis: (1,1) when
 // stretching (the classic behaviour), else <= 1 on the axis with the bars.
 void GFXEngine::UiQuadExtent(float *ex, float *ey)
 {
     *ex = 1.0f;
     *ey = 1.0f;
+
+    if ( FrameBoxed() )
+    {
+        int bx, by, bw, bh;
+        FrameBox(&bx, &by, &bw, &bh);
+        const Common::Point drw = System::GetResolution();
+        DisplayLayout::BoxExtent(DisplayLayout::Box(bx, by, bw, bh), DisplayLayout::Size(drw.x, drw.y), ex, ey);
+        return;
+    }
 
     if ( !UiLetterbox() )
         return;
@@ -7104,9 +10698,48 @@ void GFXEngine::UiQuadExtent(float *ex, float *ey)
         *ey = (float)(have / want);      // taller drawable -> bars T/B
 }
 
+// The 2D quads' rectangle in NDC: the frame box's exact integer pixels when an aspect mode
+// boxes the frame (the same origin and extent as the 3D viewport), else the legacy
+// symmetric extent.
+void GFXEngine::UiQuadRect(float *l, float *r, float *t, float *b)
+{
+    if ( FrameBoxed() )
+    {
+        int bx, by, bw, bh;
+        FrameBox(&bx, &by, &bw, &bh);
+        const Common::Point drw = System::GetResolution();
+        DisplayLayout::BoxNdc(DisplayLayout::Box(bx, by, bw, bh), DisplayLayout::Size(drw.x, drw.y), l, r, t, b);
+        return;
+    }
+    float ex, ey;
+    UiQuadExtent(&ex, &ey);
+    *l = -ex; *r = ex; *t = ey; *b = -ey;
+}
+
+// A drawable pixel in a black bar beside / above the boxed frame (Aspect AUTO on a wide screen, KEEP 4:3, FILL in
+// the menus, TV mode's margin). Never with the frame covering the drawable (STRETCH, VR).
+bool GFXEngine::PointerInBar(const Common::Point &pos)
+{
+    if ( !FrameBoxed() )   // the frame covers the drawable (STRETCH without TV mode's margin, VR)
+        return false;
+    int bx, by, bw, bh;
+    FrameBox(&bx, &by, &bw, &bh);
+    return !DisplayLayout::InBox(pos.x, pos.y, DisplayLayout::Box(bx, by, bw, bh));
+}
+
 Common::Point GFXEngine::ConvertPosTo2DStuff(const Common::Point &pos)
 {
     Common::Point real = System::GetResolution();
+
+    if ( FrameBoxed() )
+    {
+        // boxed frame: one integer transform, the one the unit tests check
+        int bx, by, bw, bh, lx, ly;
+        FrameBox(&bx, &by, &bw, &bh);
+        DisplayLayout::ToLogical(pos.x, pos.y, DisplayLayout::Box(bx, by, bw, bh),
+                                 DisplayLayout::Size(_resolution.x, _resolution.y), &lx, &ly);
+        return Common::Point(lx, ly);
+    }
 
     float ex, ey;
     UiQuadExtent(&ex, &ey);
@@ -7290,7 +10923,7 @@ void GFXEngine::UboRingSetup()
     if (!_vbo)
         return;
     // Desktop too (perf): without the ring every draw re-specifies the uniform buffer
-    // twice (orphan + upload, CommitUBOParameters), ~1,000-4,000 times a frame. On the
+    // (one glBufferData with the data, CommitUBOParameters), ~1,000-4,000 times a frame. On the
     // Quest that path cost ~8 ms per eye (P4 perf notes); Windows / NVIDIA players saw
     // 17-31 fps on every preset. Apple's GL handles it cheaply, so macOS keeps the old
     // path unless asked. Linux (not a shipped build) runs it as Windows does: same drivers.
@@ -7462,9 +11095,10 @@ void GFXEngine::CommitUBOParameters()
         
         Glext::GLBindBuffer(GL_UNIFORM_BUFFER, _vboParams);
         
-        // Orphan ubo
-        Glext::GLBufferData(GL_UNIFORM_BUFFER, _vboParamsSize, NULL, GL_STREAM_DRAW);
-        
+        // One call re-specifies (orphans) the whole store and fills it. There used to be
+        // a separate orphan call with NULL first; dropping it measured faster on macOS
+        // (M2 Pro, level 20 Ultra median frame -5 %) and the same on an RTX 3070 with the
+        // ring forced off. Other drivers were not measured.
         Glext::GLBufferData(GL_UNIFORM_BUFFER, _vboParamsSize, &_vboStatesBlock, GL_STREAM_DRAW);
     }
 }

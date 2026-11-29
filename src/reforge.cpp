@@ -1465,7 +1465,9 @@ bool ReadbackPng(const std::string &path, int bgR, int bgG, int bgB)
     std::vector<uint8_t> buf(w * h * 4);
     glFinish();
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    GFX::Engine.BindFrameForRead();
     glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, buf.data());
+    GFX::Engine.UnbindFrameForRead();
 
     SDL_Surface *s = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ABGR8888);
     if (!s)
@@ -1538,7 +1540,9 @@ void ReadFrame(std::vector<uint8_t> &img, int &w, int &h)
     std::vector<uint8_t> buf(w * h * 4);
     glFinish();
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    GFX::Engine.BindFrameForRead();
     glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, buf.data());
+    GFX::Engine.UnbindFrameForRead();
     img.resize(w * h * 4);
     for (int y = 0; y < h; ++y)
         memcpy(&img[y * w * 4], &buf[(h - 1 - y) * w * 4], w * 4);

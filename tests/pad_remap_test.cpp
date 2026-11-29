@@ -93,7 +93,11 @@ static void TestTable()
     CHECK(ButtonLabel(BTN_A, STYLE_PS5) == "Cross");
     CHECK(ButtonLabel(BTN_BACK, STYLE_PS5) == "Create");
     CHECK(ButtonLabel(BTN_BACK, STYLE_PS4) == "Share");
-    CHECK(ButtonLabel(BTN_BACK, STYLE_XBOX) == "View");
+    CHECK(ButtonLabel(BTN_BACK, STYLE_XBOX) == "View (Back)");
+    CHECK(ButtonLabel(BTN_START, STYLE_XBOX) == "Menu (Start)");
+    CHECK(ButtonLabel(BTN_START, STYLE_PS5) == "Options");
+    CHECK(ButtonLabel(BTN_START, STYLE_GENERIC) == "Start / Options");
+    CHECK(ButtonLabelTextId("Menu (Start)") == -1); // printed names, as "A" or "LB"
     CHECK(ButtonLabel(BTN_RIGHTTRIGGER, STYLE_PS5) == "R2");
     CHECK(ButtonLabel(BTN_NONE, STYLE_XBOX) == "-");
 }
@@ -365,6 +369,330 @@ static void TestProfilePatch()
     CHECK(r == w);
 }
 
+// ---------------------------------------------------------------------------
+// presets and sticks
+
+// The stick mapping of 0.8.6 (src/winp.cpp CheckGameController before the presets), for any vehicle.
+static StickOut LegacySticks(const StickIn &in)
+{
+    StickOut o;
+    o.x = in.lx;
+    o.y = in.ly;
+    o.throttle = in.throttle;
+    o.rudder = in.rx;
+    int hx = in.rx, hy = -in.ry;
+    if ( hx == 0 && hy == 0 )
+    {
+        hx = in.hatX;
+        hy = in.hatY;
+    }
+    o.hatX = hx;
+    o.hatY = hy;
+    return o;
+}
+
+static bool Same(const StickOut &a, const StickOut &b)
+{
+    return a.x == b.x && a.y == b.y && a.throttle == b.throttle && a.rudder == b.rudder && a.hatX == b.hatX && a.hatY == b.hatY;
+}
+
+static void TestPresetTables()
+{
+    // 1998 = the default bindings (0.8.6), MODERN = 1998 with the listed buttons
+    CHECK(PresetButtons(PRESET_1998) == Bindings());
+    CHECK(PresetButtons(PRESET_CUSTOM) == Bindings());
+    const Bindings m = PresetButtons(PRESET_MODERN);
+    struct Want { const char *action; int btn; };
+    const Want modern[] = {
+        { "fire", BTN_RIGHTTRIGGER }, { "machinegun", BTN_LEFTTRIGGER }, { "missilecam", BTN_Y }, { "brake", BTN_A },
+        { "forward", BTN_RIGHTSHOULDER }, { "reverse", BTN_LEFTSHOULDER },
+        { "aimup", BTN_NONE }, { "aimdown", BTN_NONE }, { "aimleft", BTN_NONE }, { "aimright", BTN_NONE },
+        { "menu", BTN_START }, { "pause", BTN_BACK }, { "pause2", BTN_TOUCHPAD },
+        { "joyb4", BTN_NONE }, { "joyb5", BTN_NONE }, { "joyb6", BTN_LEFTSTICK }, { "joyb7", BTN_RIGHTSTICK },
+        { "tohost", BTN_B }, { "add", BTN_X }, { "nextleader", BTN_DPLEFT }, { "nextunit", BTN_DPRIGHT },
+        { "map", BTN_DPUP }, { "squadmanager", BTN_DPDOWN },
+    };
+    std::set<int> listed;
+    for (const Want &w : modern)
+    {
+        const int a = FindAction(w.action);
+        CHECK(a >= 0);
+        CHECK(m.btn[a] == w.btn);
+        listed.insert(a);
+    }
+    for (int a = 0; a < ActionCount(); a++)
+        if ( !listed.count(a) )
+            CHECK(m.btn[a] == GetAction(a).def);   // every other action as in 1998
+    // each button does at most one action in MODERN too
+    for (int b = 0; b < BTN_COUNT; b++)
+    {
+        int n = 0;
+        for (int a = 0; a < ActionCount(); a++)
+            n += m.btn[a] == b;
+        CHECK(n <= 1);
+    }
+    // what the buttons do in MODERN
+    bool p[BTN_COUNT] = {};
+    p[BTN_B] = true;
+    Output o = Evaluate(m, p);
+    CHECK(o.hotkeys == ((uint64_t)1 << 21) && o.joyBits == 0);    // jump to host station
+    p[BTN_B] = false; p[BTN_X] = true;
+    o = Evaluate(m, p);
+    CHECK(o.hotkeys == ((uint64_t)1 << 3) && o.joyBits == 0);     // add to squad
+    p[BTN_X] = false; p[BTN_DPLEFT] = true;
+    o = Evaluate(m, p);
+    CHECK(o.hotkeys == ((uint64_t)1 << 20) && o.hatX == 0);       // next squad leader, no aiming
+    p[BTN_DPLEFT] = false; p[BTN_DPRIGHT] = true;
+    o = Evaluate(m, p);
+    CHECK(o.hotkeys == ((uint64_t)1 << 22) && o.hatX == 0);       // next unit
+    p[BTN_DPRIGHT] = false; p[BTN_DPUP] = true;
+    o = Evaluate(m, p);
+    CHECK(o.hotkeys == ((uint64_t)1 << 8) && o.hatY == 0);        // map
+    p[BTN_DPUP] = false; p[BTN_DPDOWN] = true;
+    o = Evaluate(m, p);
+    CHECK(o.hotkeys == ((uint64_t)1 << 9) && o.hatY == 0);        // squadron manager
+    p[BTN_DPDOWN] = false; p[BTN_BACK] = true;
+    o = Evaluate(m, p);
+    CHECK(o.pause && !o.esc);
+    p[BTN_BACK] = false; p[BTN_START] = true;
+    o = Evaluate(m, p);
+    CHECK(o.esc);
+    // the sticks MODERN starts with, 1998's
+    CHECK(PresetSticks(PRESET_1998) == Sticks());
+    CHECK(PresetSticks(PRESET_1998).nose == NOSE_LEFT && PresetSticks(PRESET_1998).side == SIDE_TURNAIM);
+    CHECK(PresetSticks(PRESET_MODERN).nose == NOSE_RIGHT && PresetSticks(PRESET_MODERN).side == SIDE_AIM);
+}
+
+static void TestPresetCycle()
+{
+    Bindings b;
+    Sticks s;
+    Kept k;
+    CHECK(DetectPreset(b) == PRESET_1998);
+    CHECK(NextPreset(b, s, k) == PRESET_MODERN);
+    CHECK(b == PresetButtons(PRESET_MODERN) && s == PresetSticks(PRESET_MODERN) && !k.set);
+    CHECK(NextPreset(b, s, k) == PRESET_1998);           // nothing kept: back to 1998
+    CHECK(b == Bindings() && s == Sticks());
+    // the stick rows never make it CUSTOM
+    s.nose = NOSE_BOTH;
+    s.side = SIDE_UPDOWN;
+    CHECK(DetectPreset(b) == PRESET_1998);
+    // the player's own buttons: CUSTOM, kept aside by the switch, back after MODERN
+    Bind(b, FindAction("fire"), BTN_A);
+    Bind(b, FindAction("map"), BTN_LEFTSTICK);
+    const Bindings mine = b;
+    const Sticks mineS = s;
+    CHECK(DetectPreset(b) == PRESET_CUSTOM);
+    CHECK(NextPreset(b, s, k) == PRESET_1998);
+    CHECK(k.set && k.btn == mine && k.sticks == mineS);
+    CHECK(b == Bindings() && s == Sticks());
+    CHECK(NextPreset(b, s, k) == PRESET_MODERN);
+    CHECK(NextPreset(b, s, k) == PRESET_CUSTOM);
+    CHECK(b == mine && s == mineS && k.set);
+    // the kept set survives the profile (round trip through its lines)
+    CHECK(NextPreset(b, s, k) == PRESET_1998);
+    CHECK(NextPreset(b, s, k) == PRESET_MODERN);
+    std::vector<std::string> lines = SetupProfileLines(s, k);
+    for (const std::string &l : ProfileLines(b))
+        lines.push_back(l);
+    Bindings b2;
+    Sticks s2;
+    Kept k2;
+    for (const std::string &l : lines)
+    {
+        const size_t eq = l.find('=');
+        const std::string key = l.substr(0, eq), val = l.substr(eq + 1);
+        CHECK(ParseLine(b2, key, val) || ParseSetupLine(s2, k2, key, val));
+    }
+    CHECK(b2 == b && s2 == s && k2 == k);
+    CHECK(NextPreset(b2, s2, k2) == PRESET_CUSTOM);
+    CHECK(b2 == mine && s2 == mineS);
+}
+
+static void TestReset()
+{
+    // Reset to defaults from CUSTOM: 1998 buttons and sticks, the player's own buttons kept aside, back via the row
+    Bindings b;
+    Sticks s;
+    Kept k;
+    Bind(b, FindAction("fire"), BTN_A);
+    s.nose = NOSE_BOTH;
+    const Bindings mine = b;
+    const Sticks mineS = s;
+    ResetPreset(b, s, k);
+    CHECK(b == Bindings() && s == Sticks());
+    CHECK(k.set && k.btn == mine && k.sticks == mineS);
+    CHECK(NextPreset(b, s, k) == PRESET_MODERN);
+    CHECK(NextPreset(b, s, k) == PRESET_CUSTOM);
+    CHECK(b == mine && s == mineS);
+    // from MODERN: 1998 (MODERN does not survive a reset), the kept set untouched
+    CHECK(NextPreset(b, s, k) == PRESET_1998);
+    CHECK(NextPreset(b, s, k) == PRESET_MODERN);
+    ResetPreset(b, s, k);
+    CHECK(DetectPreset(b) == PRESET_1998 && s == Sticks());
+    CHECK(k.set && k.btn == mine && k.sticks == mineS);
+    // from 1998 with changed stick rows only: the sticks go back to 1998, nothing new is kept
+    s.side = SIDE_UPDOWN;
+    ResetPreset(b, s, k);
+    CHECK(s == Sticks() && k.btn == mine);
+    // with nothing kept before and nothing custom now: still nothing kept
+    Bindings b2; Sticks s2; Kept k2;
+    ResetPreset(b2, s2, k2);
+    CHECK(!k2.set);
+    // the kept set after a reset survives the profile
+    std::vector<std::string> lines = SetupProfileLines(s, k);
+    Sticks s3; Kept k3;
+    for (const std::string &l : lines)
+    {
+        const size_t eq = l.find('=');
+        CHECK(ParseSetupLine(s3, k3, l.substr(0, eq), l.substr(eq + 1)));
+    }
+    CHECK(k3 == k && s3 == s);
+}
+
+static void TestSetupLines()
+{
+    // an old profile (no padstick / padcustom lines): 1998 sticks, nothing kept
+    Sticks s;
+    Kept k;
+    CHECK(s == Sticks() && !k.set);
+    std::vector<std::string> l = SetupProfileLines(s, k);
+    CHECK(l.size() == 2);
+    CHECK(l[0] == "padstick_nose = left");
+    CHECK(l[1] == "padstick_side = turnaim");
+    CHECK(ParseSetupLine(s, k, "padstick_nose", " RIGHT ; comment"));
+    CHECK(s.nose == NOSE_RIGHT);
+    CHECK(ParseSetupLine(s, k, "PadStick_Side", "updown"));
+    CHECK(s.side == SIDE_UPDOWN);
+    std::string warn;
+    CHECK(ParseSetupLine(s, k, "padstick_side", "sideways", &warn));  // ours, ignored
+    CHECK(s.side == SIDE_UPDOWN && !warn.empty());
+    CHECK(!ParseSetupLine(s, k, "padbtn_fire", "a"));
+    CHECK(!ParseSetupLine(s, k, "joystick", "yes"));
+    CHECK(!k.set);
+    CHECK(ParseSetupLine(s, k, "padcustom_fire", "a"));
+    CHECK(k.set && k.btn.btn[FindAction("fire")] == BTN_A);
+    CHECK(k.btn.btn[FindAction("brake")] == BTN_NONE);  // the later line wins, the default gives way
+    l = SetupProfileLines(s, k);
+    CHECK(l.size() == 7);
+    CHECK(l[2] == "padcustom = yes");
+    CHECK(l[3] == "padcustom_nose = left");
+    CHECK(l[4] == "padcustom_side = turnaim");
+    CHECK(l[5] == "padcustom_fire = a");
+    CHECK(l[6] == "padcustom_brake = none");
+}
+
+static void TestSticks()
+{
+    // the 1998 choices = 0.8.6 for every vehicle, every input combination on a grid
+    const int vals[] = { -300, -150, -1, 0, 1, 150, 300 };
+    const int hats[] = { -300, 0, 300 };
+    int combos = 0;
+    for (int veh = VEH_OTHER; veh <= VEH_STATION; veh++)
+        for (int lx : vals) for (int ly : vals) for (int rx : vals) for (int ry : vals)
+            for (int thr : hats) for (int hx : hats) for (int hy : hats)
+            {
+                StickIn in;
+                in.lx = lx; in.ly = ly; in.rx = rx; in.ry = ry; in.throttle = thr; in.hatX = hx; in.hatY = hy;
+                if ( !Same(MapSticks(in, Sticks(), veh), LegacySticks(in)) )
+                    failures++;
+                checks++;
+                combos++;
+                // and outside a vehicle every choice is the 1998 mapping
+                Sticks any;
+                any.nose = (int8_t)(combos % NOSE_COUNT);
+                any.side = (int8_t)((combos / 3) % SIDE_COUNT);
+                if ( !Same(MapSticks(in, any, VEH_OTHER), LegacySticks(in)) )
+                    failures++;
+                checks++;
+            }
+    std::printf("sticks: %d combinations checked against 0.8.6\n", combos);
+
+    // the tables as the evidence lists them: one stick or button at a time
+    Sticks modern = PresetSticks(PRESET_MODERN);
+    StickIn in;
+    // aircraft, MODERN: left Y = speed (pushed up = ahead), right Y = nose, right X = turn (rudder)
+    in = StickIn(); in.ly = -300;
+    StickOut o = MapSticks(in, modern, VEH_AIR);
+    CHECK(o.y == 0 && o.throttle == -300);
+    in = StickIn(); in.ly = -300; in.throttle = -300;     // stick and RB together: still full ahead
+    CHECK(MapSticks(in, modern, VEH_AIR).throttle == -300);
+    in = StickIn(); in.ly = 300; in.throttle = -300;      // they cancel
+    CHECK(MapSticks(in, modern, VEH_AIR).throttle == 0);
+    in = StickIn(); in.ry = -200;
+    o = MapSticks(in, modern, VEH_AIR);
+    CHECK(o.y == -200 && o.throttle == 0 && o.hatY == 200);
+    in = StickIn(); in.rx = 250;
+    o = MapSticks(in, modern, VEH_AIR);
+    CHECK(o.rudder == 250 && o.x == 0);
+    in = StickIn(); in.lx = -120;
+    CHECK(MapSticks(in, modern, VEH_AIR).x == -120);
+    // aircraft, nose on both sticks: the sum, clamped; speed stays on the buttons
+    Sticks both; both.nose = NOSE_BOTH;
+    in = StickIn(); in.ly = -200; in.ry = -200; in.throttle = 300;
+    o = MapSticks(in, both, VEH_AIR);
+    CHECK(o.y == -300 && o.throttle == 300);
+    // tanks, MODERN: right X moves the gun sideways only (no rudder), right Y the gun, left stick drives
+    in = StickIn(); in.rx = 300;
+    o = MapSticks(in, modern, VEH_TANK);
+    CHECK(o.rudder == 0 && o.hatX == 300 && o.x == 0);
+    in = StickIn(); in.ry = -300;
+    o = MapSticks(in, modern, VEH_TANK);
+    CHECK(o.hatY == 300 && o.y == 0);
+    in = StickIn(); in.lx = 300; in.ly = -300;
+    o = MapSticks(in, modern, VEH_TANK);
+    CHECK(o.x == 300 && o.y == -300 && o.throttle == 0);
+    // tanks, up and down only: nothing sideways from the stick; the aim buttons still work
+    Sticks ud; ud.side = SIDE_UPDOWN;
+    in = StickIn(); in.rx = 300;
+    o = MapSticks(in, ud, VEH_TANK);
+    CHECK(o.rudder == 0 && o.hatX == 0);
+    in.hatX = -300;
+    o = MapSticks(in, ud, VEH_TANK);
+    CHECK(o.hatX == -300);
+    in = StickIn(); in.rx = 300; in.ry = -100;
+    o = MapSticks(in, ud, VEH_TANK);
+    CHECK(o.hatX == 0 && o.hatY == 100);
+    // tanks, aim only, with 1998 buttons: the D-pad aims while the stick is idle
+    Sticks aim; aim.side = SIDE_AIM;
+    in = StickIn(); in.hatY = 300;
+    o = MapSticks(in, aim, VEH_TANK);
+    CHECK(o.hatY == 300 && o.rudder == 0);
+    // host station: the right stick's up / down looks too once the nose is not left-only
+    in = StickIn(); in.ry = -300;
+    CHECK(MapSticks(in, modern, VEH_STATION).y == -300);
+    CHECK(MapSticks(in, Sticks(), VEH_STATION).y == 0);
+    in.rx = 200;
+    CHECK(MapSticks(in, modern, VEH_STATION).rudder == 200);   // looks left / right as in 1998
+    // cars (no sideways gun): the right stick's left / right steers in every side choice, up / down moves the gun
+    for (int side = 0; side < SIDE_COUNT; side++)
+        for (int nose = 0; nose < NOSE_COUNT; nose++)
+        {
+            Sticks c; c.side = (int8_t)side; c.nose = (int8_t)nose;
+            in = StickIn(); in.rx = 300; in.ry = -200; in.lx = -100; in.ly = -300; in.throttle = -300;
+            CHECK(Same(MapSticks(in, c, VEH_CAR), LegacySticks(in)));
+            CHECK(MapSticks(in, c, VEH_CAR).rudder == 300);
+        }
+    // the nose choice never touches tanks, the side choice never touches aircraft
+    in = StickIn(); in.ly = -300; in.rx = 300; in.ry = -300;
+    CHECK(Same(MapSticks(in, both, VEH_TANK), LegacySticks(in)));
+    CHECK(Same(MapSticks(in, ud, VEH_AIR), LegacySticks(in)));
+}
+
+static void TestPatchPrefixes()
+{
+    // padcustom lines go when nothing is kept; padstick lines stay (always written)
+    std::string t = "new_input\n    joystick = yes\n    padbtn_fire = a\n    padcustom = yes\n    padcustom_map = dpup\n"
+                    "    padstick_nose = right\nend\n";
+    CHECK(ProfilePatch::PatchInputSection(t, { "padstick_nose = left", "padstick_side = aim" },
+                                          std::vector<std::string>{ kKeyPrefix, kCustomPrefix }));
+    CHECK(t == "new_input\n    joystick = yes\n    padstick_nose = left\n    padstick_side = aim\nend\n");
+    // the one-prefix form still keeps padcustom lines
+    std::string u = "new_input\n    padbtn_fire = a\n    padcustom = yes\nend\n";
+    CHECK(ProfilePatch::PatchInputSection(u, {}, kKeyPrefix));
+    CHECK(u == "new_input\n    padcustom = yes\nend\n");
+}
+
 int main()
 {
     TestTable();
@@ -373,6 +701,12 @@ int main()
     TestRoundTrip();
     TestParse();
     TestProfilePatch();
+    TestPresetTables();
+    TestPresetCycle();
+    TestReset();
+    TestSetupLines();
+    TestSticks();
+    TestPatchPrefixes();
     std::printf("pad_remap_test: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

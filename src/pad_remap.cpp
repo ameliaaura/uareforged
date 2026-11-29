@@ -1,4 +1,5 @@
 #include "pad_remap.h"
+#include "locale/strid.h"
 
 #include <ctype.h>
 #include <string.h>
@@ -104,6 +105,26 @@ int FindAction(const std::string &key)
     return -1;
 }
 
+int ActionTextId(int i)
+{
+    static const struct { const char *key; int id; } kOwn[] =
+    {
+        { "forward",  Locale::ADV_PADACT_FORWARD },  { "reverse",   Locale::ADV_PADACT_REVERSE },
+        { "aimup",    Locale::ADV_PADACT_AIMUP },    { "aimdown",   Locale::ADV_PADACT_AIMDOWN },
+        { "aimleft",  Locale::ADV_PADACT_AIMLEFT },  { "aimright",  Locale::ADV_PADACT_AIMRIGHT },
+        { "menu",     Locale::ADV_PADACT_MENU },     { "pause",     Locale::ADV_PADACT_PAUSE },
+        { "pause2",   Locale::ADV_PADACT_PAUSE2 },   { "joyb4",     Locale::ADV_PADACT_JOYB4 },
+        { "joyb5",    Locale::ADV_PADACT_JOYB5 },    { "joyb6",     Locale::ADV_PADACT_JOYB6 },
+        { "joyb7",    Locale::ADV_PADACT_JOYB7 },
+    };
+    if ( i < 0 || i >= kActionCount )
+        return -1;
+    for (const auto &o : kOwn)
+        if ( !strcmp(o.key, kActions[i].key) )
+            return o.id;
+    return -1;
+}
+
 const char *ButtonName(int btn)
 {
     if ( btn < 0 || btn >= BTN_COUNT )
@@ -130,9 +151,9 @@ std::string ButtonLabel(int btn, Style style)
         { "B / Circle",         "B",            "Circle",     "Circle" },
         { "X / Square",         "X",            "Square",     "Square" },
         { "Y / Triangle",       "Y",            "Triangle",   "Triangle" },
-        { "Back / Share",       "View",         "Share",      "Create" },
+        { "Back / Share",       "View (Back)",  "Share",      "Create" },
         { "Guide / PS",         "Xbox button",  "PS button",  "PS button" },
-        { "Start / Options",    "Menu",         "Options",    "Options" },
+        { "Start / Options",    "Menu (Start)", "Options",    "Options" },
         { "L3 (left stick)",    "Left stick click",  "L3",    "L3" },
         { "R3 (right stick)",   "Right stick click", "R3",    "R3" },
         { "L1 / LB",            "LB",           "L1",         "L1" },
@@ -160,6 +181,29 @@ std::string ButtonLabel(int btn, Style style)
     case STYLE_PS5:  return l.ps5;
     default:         return l.gen;
     }
+}
+
+int ButtonLabelTextId(const std::string &label)
+{
+    static const struct { const char *en; int id; } kWords[] =
+    {
+        { "D-pad up", Locale::ADV_PADBTN_DUP },
+        { "D-pad down", Locale::ADV_PADBTN_DDOWN },
+        { "D-pad left", Locale::ADV_PADBTN_DLEFT },
+        { "D-pad right", Locale::ADV_PADBTN_DRIGHT },
+        { "Touchpad click", Locale::ADV_PADBTN_TOUCHCLICK },
+        { "Touchpad", Locale::ADV_PADBTN_TOUCH },
+        { "Left stick click", Locale::ADV_PADBTN_LSCLICK },
+        { "Right stick click", Locale::ADV_PADBTN_RSCLICK },
+        { "L3 (left stick)", Locale::ADV_PADBTN_L3 },
+        { "R3 (right stick)", Locale::ADV_PADBTN_R3 },
+        { "Xbox button", Locale::ADV_PADBTN_XBOX },
+        { "PS button", Locale::ADV_PADBTN_PS },
+    };
+    for (const auto &w : kWords)
+        if ( label == w.en )
+            return w.id;
+    return -1;
 }
 
 void Bindings::Reset()
@@ -312,6 +356,240 @@ Bindings &Active()
 {
     static Bindings b;
     return b;
+}
+
+// ---------------------------------------------------------------------------
+// presets
+
+// MODERN: the buttons that differ from 1998 (every other action keeps its 1998 button)
+static const struct { const char *key; Button btn; } kModern[] =
+{
+    { "aimup",        BTN_NONE },
+    { "aimdown",      BTN_NONE },
+    { "aimleft",      BTN_NONE },
+    { "aimright",     BTN_NONE },
+    { "joyb4",        BTN_NONE },
+    { "joyb5",        BTN_NONE },
+    { "tohost",       BTN_B },
+    { "add",          BTN_X },
+    { "nextleader",   BTN_DPLEFT },
+    { "nextunit",     BTN_DPRIGHT },
+    { "map",          BTN_DPUP },
+    { "squadmanager", BTN_DPDOWN },
+};
+
+Bindings PresetButtons(int preset)
+{
+    Bindings b;
+    if ( preset == PRESET_MODERN )
+        for (const auto &m : kModern)
+        {
+            const int a = FindAction(m.key);
+            if ( a >= 0 )
+                b.btn[a] = (int8_t)m.btn;
+        }
+    for (int i = 0; i < 64; i++)
+        b.explicitSet[i] = false;
+    return b;
+}
+
+Sticks PresetSticks(int preset)
+{
+    Sticks s;
+    if ( preset == PRESET_MODERN )
+    {
+        s.nose = NOSE_RIGHT;
+        s.side = SIDE_AIM;
+    }
+    return s;
+}
+
+int DetectPreset(const Bindings &b)
+{
+    if ( b == PresetButtons(PRESET_1998) )
+        return PRESET_1998;
+    if ( b == PresetButtons(PRESET_MODERN) )
+        return PRESET_MODERN;
+    return PRESET_CUSTOM;
+}
+
+int NextPreset(Bindings &b, Sticks &s, Kept &k)
+{
+    const int now = DetectPreset(b);
+    int next = PRESET_1998;
+    if ( now == PRESET_CUSTOM )
+    {
+        k.set = true;
+        k.btn = b;
+        k.sticks = s;
+        next = PRESET_1998;
+    }
+    else if ( now == PRESET_1998 )
+        next = PRESET_MODERN;
+    else if ( k.set )
+    {
+        b = k.btn;
+        s = k.sticks;
+        return DetectPreset(b);
+    }
+    b = PresetButtons(next);
+    s = PresetSticks(next);
+    return next;
+}
+
+void ResetPreset(Bindings &b, Sticks &s, Kept &k)
+{
+    if ( DetectPreset(b) == PRESET_CUSTOM )
+    {
+        k.set = true;
+        k.btn = b;
+        k.sticks = s;
+    }
+    b = PresetButtons(PRESET_1998);
+    s = PresetSticks(PRESET_1998);
+}
+
+Sticks &ActiveSticks()
+{
+    static Sticks s;
+    return s;
+}
+
+Kept &ActiveKept()
+{
+    static Kept k;
+    return k;
+}
+
+static const char *const kNoseNames[NOSE_COUNT] = { "left", "right", "both" };
+static const char *const kSideNames[SIDE_COUNT] = { "turnaim", "aim", "updown" };
+
+static int NameIndex(const std::string &v, const char *const *names, int n)
+{
+    for (int i = 0; i < n; i++)
+        if ( SameNoCase(v, names[i]) )
+            return i;
+    return -1;
+}
+
+bool ParseSetupLine(Sticks &s, Kept &k, const std::string &keyIn, const std::string &valueIn, std::string *warn)
+{
+    const std::string key = Trim(keyIn);
+    std::string value = valueIn;
+    const size_t sc = value.find(';');
+    if ( sc != std::string::npos )
+        value = value.substr(0, sc);
+    value = Trim(value);
+
+    Sticks *target = NULL;
+    std::string what;
+    if ( SameNoCase(key, "padstick_nose") || SameNoCase(key, "padstick_side") )
+    {
+        target = &s;
+        what = key.substr(9);
+    }
+    else if ( SameNoCase(key, "padcustom_nose") || SameNoCase(key, "padcustom_side") )
+    {
+        k.set = true;
+        target = &k.sticks;
+        what = key.substr(10);
+    }
+    if ( target )
+    {
+        const bool nose = SameNoCase(what, "nose");
+        const int v = nose ? NameIndex(value, kNoseNames, NOSE_COUNT) : NameIndex(value, kSideNames, SIDE_COUNT);
+        if ( v < 0 )
+        {
+            if ( warn )
+                *warn = "unknown value '" + value + "' for " + key;
+            return true;
+        }
+        if ( nose )
+            target->nose = (int8_t)v;
+        else
+            target->side = (int8_t)v;
+        return true;
+    }
+    if ( SameNoCase(key, kCustomPrefix) )
+    {
+        k.set = true;
+        return true;
+    }
+    const size_t pl = strlen(kCustomPrefix) + 1;
+    if ( key.size() > pl && SameNoCase(key.substr(0, pl), (std::string(kCustomPrefix) + "_").c_str()) )
+    {
+        k.set = true;
+        return ParseLine(k.btn, std::string(kKeyPrefix) + key.substr(pl), value, warn);
+    }
+    return false;
+}
+
+std::vector<std::string> SetupProfileLines(const Sticks &s, const Kept &k)
+{
+    std::vector<std::string> l;
+    l.push_back(std::string("padstick_nose = ") + kNoseNames[s.nose >= 0 && s.nose < NOSE_COUNT ? s.nose : 0]);
+    l.push_back(std::string("padstick_side = ") + kSideNames[s.side >= 0 && s.side < SIDE_COUNT ? s.side : 0]);
+    if ( k.set )
+    {
+        l.push_back(std::string(kCustomPrefix) + " = yes");
+        l.push_back(std::string(kCustomPrefix) + "_nose = " + kNoseNames[k.sticks.nose >= 0 && k.sticks.nose < NOSE_COUNT ? k.sticks.nose : 0]);
+        l.push_back(std::string(kCustomPrefix) + "_side = " + kSideNames[k.sticks.side >= 0 && k.sticks.side < SIDE_COUNT ? k.sticks.side : 0]);
+        for (const std::string &b : ProfileLines(k.btn))
+            l.push_back(std::string(kCustomPrefix) + "_" + b.substr(strlen(kKeyPrefix)));
+    }
+    return l;
+}
+
+static int Clamp300(int v)
+{
+    return v > 300 ? 300 : (v < -300 ? -300 : v);
+}
+
+StickOut MapSticks(const StickIn &in, const Sticks &s, int vehicle)
+{
+    // 1998 (0.8.6): left stick = joyx / joyy, right stick X = rudder and hat X, right stick Y =
+    // hat Y (up = +300), the aim buttons' hat only while the right stick is idle
+    StickOut o;
+    o.x = in.lx;
+    o.y = in.ly;
+    o.throttle = in.throttle;
+    o.rudder = in.rx;
+    int hx = in.rx, hy = -in.ry;
+
+    if ( vehicle == VEH_TANK )
+    {
+        if ( s.side != SIDE_TURNAIM )
+            o.rudder = 0;
+        if ( s.side == SIDE_UPDOWN )
+            hx = 0;
+    }
+    // VEH_CAR: as 1998 whatever the side choice: a car has no sideways gun, so its right stick's
+    // left / right steers (rudder) and its up / down moves the gun
+    else if ( vehicle == VEH_AIR )
+    {
+        if ( s.nose == NOSE_RIGHT )
+        {
+            o.y = in.ry;
+            o.throttle = Clamp300(in.throttle + in.ly); // pushed up = negative = ahead
+        }
+        else if ( s.nose == NOSE_BOTH )
+            o.y = Clamp300(in.ly + in.ry);
+    }
+    else if ( vehicle == VEH_STATION )
+    {
+        // no speed to set: either stick looks / aims up and down
+        if ( s.nose != NOSE_LEFT )
+            o.y = Clamp300(in.ly + in.ry);
+    }
+
+    if ( hx == 0 && hy == 0 )
+    {
+        hx = in.hatX;
+        hy = in.hatY;
+    }
+    o.hatX = hx;
+    o.hatY = hy;
+    return o;
 }
 
 }
