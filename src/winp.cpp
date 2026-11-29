@@ -11,6 +11,11 @@
 #include "usage_stats.h"
 #include "pad_remap.h"
 #include "pad_script.h"
+#ifndef __ANDROID__
+#include <cmath>
+#include "joy_devices.h"
+#include "joy_script.h"
+#endif
 #ifdef UA_VR_ENABLED
 #include <cmath>
 #include "vr/vr.h"
@@ -60,15 +65,38 @@ bool                 NC_STACK_winp::_padThrottle = false;
 // Pad button remapping (src/pad_remap.h): the actions the last poll gave, and what the CONTROLLER BUTTONS page has not read yet.
 static PadRemap::Output s_padOut;
 static uint32_t s_padEdges = 0;      // down edges since the page last read them (bit = button, 23/24 = left stick up/down)
+static int s_padVehicle = 0;        // PadRemap::Vehicle the player sits in (SetPadVehicle), 0 = the 1998 stick mapping
 static uint32_t s_padHeldMask = 0;   // buttons held now (same bits)
 static bool     s_padPage = false;   // the page is open: no button does its action
 static uint32_t s_padSuppress = 0;   // buttons held when the page closed: no action until released
 static std::queue<int> s_padHotkeys; // hotkey ids pressed on the pad, not yet handed to the game
+static bool     s_padPtrWant = false; // TV mode's pad pointer: a menu that wants it is up (SetPadPointer)
+static uint32_t s_padPtrWantAt = 0;   // ticks of the last SetPadPointer(true)
+static bool     s_padPtrOn = false;   // the pointer was driven last poll
+static float    s_padPtrX = -1, s_padPtrY = -1; // window units
+static uint32_t s_padPtrT = 0;
+static bool     s_padPtrA = false, s_padPtrB = false;
 
 std::array<int, 32>  NC_STACK_winp::_joyAxisMap;
 std::array<bool, 32> NC_STACK_winp::_joyAxisMapInv;
 std::array<int, 32>  NC_STACK_winp::_joyButtonMap;
 std::array<int, 4>   NC_STACK_winp::_joyHatMap;
+
+#ifndef __ANDROID__
+// Joystick-class devices (src/joy_devices.h). s_sticks: the new path is in use (desktop outside a
+// VR session); otherwise everything below stays idle and the 1998 single-device path runs as before.
+static bool     s_sticks = false;
+static float    s_stickLever = -1.0f;   // JoyThrottleLever(): 0..1, -1 = no lever in charge
+static float    s_stickLeverMid = 0.0f;
+static JoyBind::ThrottleArb s_arb;      // lever vs relative throttle inputs (JoyBind::Arbitrate)
+static bool     s_stickPage = false;    // the STICK AND THROTTLE page is open
+static bool     s_stickEsc = false, s_stickPause = false;
+static uint64_t s_stickHot = 0;         // hotkeys held through a stick
+static uint32_t s_stickInp = 0;         // input buttons held through a stick
+static bool     s_stickHeld = false;    // the sticks gave anything last poll (one more pass to let go)
+static std::queue<int> s_stickHotkeys;  // hotkey ids pressed on a stick, not yet handed to the game
+static bool   (*s_joyOffQuery)() = NULL;
+#endif
 
 uint32_t             NC_STACK_winp::_joyButtonStates;
 Common::Point        NC_STACK_winp::_joyPov;
@@ -246,6 +274,18 @@ void NC_STACK_winp::sdlJoyReadMapping(SDL_Joystick* joystick)
 // (DualSense, DualShock, Xbox, ...), raw SDL_Joystick for everything else.
 void NC_STACK_winp::JoyOpenDevice(int deviceIndex)
 {
+#ifndef __ANDROID__
+    if ( s_sticks )
+    {
+        if ( !SDL_IsGameController(deviceIndex) )
+        {
+            JoyDevices::Added(deviceIndex);
+            return;
+        }
+        if ( JoyDevices::Exclusive() )
+            return; // the stick chosen in env/sdlJoy.txt is used alone, as before
+    }
+#endif
     if ( _joyHandle )
         return;
 
@@ -338,6 +378,10 @@ void NC_STACK_winp::JoyCloseDevice()
 
     if ( _joyHaptic )
     {
+#ifndef __ANDROID__
+        if ( s_sticks )
+            Input::Engine.ReleaseHaptic(_joyHaptic); // no effect keeps the handle SDL closes now
+#endif
         SDL_HapticClose(_joyHaptic);
         _joyHaptic = NULL;
     }
@@ -404,6 +448,13 @@ bool NC_STACK_winp::Rumble(uint16_t lowFreq, uint16_t highFreq, uint32_t ms)
 // env/sdlJoy.txt GUID match > first recognized game controller > device 0.
 void NC_STACK_winp::JoyPickAndOpen()
 {
+#ifndef __ANDROID__
+    if ( s_sticks )
+    {
+        JoyPickAndOpenSticks();
+        return;
+    }
+#endif
     if ( _joyHandle )
         return;
 
@@ -462,17 +513,67 @@ void NC_STACK_winp::KeyUp(int16_t vk)
         _kbdLastDown = Input::KC_NONE;
 }
 
+static int s_lookKeyPress = 0; // TakeLookKeyPress
+
+int NC_STACK_winp::TakeLookKeyPress()
+{
+    const int p = s_lookKeyPress;
+    s_lookKeyPress = 0;
+    return p;
+}
+
+static bool s_hitRepeat = false;      // the last keydown event was an auto-repeat
+static bool s_frameHitRepeat = false; // ... as handed to this frame with KbdLastHit
+
+bool NC_STACK_winp::LastHitWasRepeat()
+{
+    return s_frameHitRepeat;
+}
+
+static uint32_t s_helpKeyAt = 0; // TakeHelpKeyPress: SDL ticks of F1's last first keydown (0 = none)
+// mouse buttons (bit = SDL button) whose press started in a black bar of a boxed frame (swallowed with its
+// release) / inside the frame (its drag follows the pointer even into a bar)
+static unsigned s_barPress = 0;
+static unsigned s_framePress = 0;
+
+bool NC_STACK_winp::TakeHelpKeyPress()
+{
+    const uint32_t at = s_helpKeyAt;
+    s_helpKeyAt = 0;
+    return at && SDL_GetTicks() - at < 300; // an old press (made in a mission, where F1 is Next Commander) is dropped
+}
+
+static bool s_keymapChanged = false; // TakeKeymapChanged
+
+bool NC_STACK_winp::TakeKeymapChanged()
+{
+    const bool c = s_keymapChanged;
+    s_keymapChanged = false;
+    return c;
+}
+
 int NC_STACK_winp::InputWatch(void *, SDL_Event *event)
 {
     switch(event->type)
     {
+    case SDL_KEYMAPCHANGED:
+        s_keymapChanged = true; // the key names follow the new layout (UserData::GameShellUiHandleInput)
+        break;
+
     case SDL_KEYDOWN:
         {
             if ( !event->key.repeat )
                 UsageStats::NoteInput(UsageStats::INPUT_KBM); // usage stats: what kind of controls (a counter)
+            if ( !event->key.repeat && event->key.keysym.scancode == SDL_SCANCODE_F10 )
+                s_lookKeyPress = (event->key.keysym.mod & KMOD_SHIFT) ? 2 : 1; // look switch: first keydown only
+            if ( !event->key.repeat && event->key.keysym.scancode == SDL_SCANCODE_F1 )
+                s_helpKeyAt = SDL_GetTicks() ? SDL_GetTicks() : 1; // Help (shell screens only read it)
             auto it = KBDMapping.find(event->key.keysym.scancode);
             if (it != KBDMapping.end())
+            {
                 KeyDown(it->second);
+                s_hitRepeat = event->key.repeat != 0;
+            }
         }
         break;
 
@@ -499,7 +600,19 @@ int NC_STACK_winp::InputWatch(void *, SDL_Event *event)
     case SDL_MOUSEBUTTONDOWN:
     {
         UsageStats::NoteInput(UsageStats::INPUT_KBM);
-        Common::Point pos = GFX::GFXEngine::Instance.ConvertPosTo2DStuff( Common::Point(event->button.x, event->button.y) );
+        const Common::Point drw = System::WindowToDrawable(Common::Point(event->button.x, event->button.y));
+        const unsigned bit = 1u << (event->button.button & 7);
+        // a press in a black bar of a boxed frame reaches nothing (the logical mapping would clamp it onto
+        // whatever sits at the page's edge); its release is swallowed too. Relative mouse mode (mouse look) is
+        // never filtered.
+        if ( !SDL_GetRelativeMouseMode() && GFX::GFXEngine::Instance.PointerInBar(drw) )
+        {
+            s_barPress |= bit;
+            printf("input: press outside the menu box ignored (%d,%d)\n", drw.x, drw.y);
+            break;
+        }
+        s_framePress |= bit;
+        Common::Point pos = GFX::GFXEngine::Instance.ConvertPosTo2DStuff( drw );
         if ( !Gui::Root::Instance.MouseDown(pos, event->button.button, event->button.clicks) )
             OnMouseDown(pos, event->button.button, event->button.clicks);
     }
@@ -507,7 +620,14 @@ int NC_STACK_winp::InputWatch(void *, SDL_Event *event)
 
     case SDL_MOUSEBUTTONUP:
     {
-        Common::Point pos = GFX::GFXEngine::Instance.ConvertPosTo2DStuff( Common::Point(event->button.x, event->button.y) );
+        const unsigned bit = 1u << (event->button.button & 7);
+        if ( s_barPress & bit )
+        {
+            s_barPress &= ~bit;   // the release of a press that started in a bar
+            break;
+        }
+        s_framePress &= ~bit;     // a press that started inside: released wherever the pointer is (drags end)
+        Common::Point pos = GFX::GFXEngine::Instance.ConvertPosTo2DStuff( System::WindowToDrawable(Common::Point(event->button.x, event->button.y)) );
         if ( !Gui::Root::Instance.MouseUp(pos, event->button.button, event->button.clicks) )
             OnMouseUp(pos, event->button.button, event->button.clicks);
     }
@@ -515,7 +635,11 @@ int NC_STACK_winp::InputWatch(void *, SDL_Event *event)
 
     case SDL_MOUSEMOTION:
     {
-        Common::Point pos = GFX::GFXEngine::Instance.ConvertPosTo2DStuff( Common::Point(event->button.x, event->button.y) );
+        const Common::Point drw = System::WindowToDrawable(Common::Point(event->motion.x, event->motion.y));
+        // hover in a black bar reaches nothing; a drag that started inside keeps following the pointer
+        if ( !s_framePress && !SDL_GetRelativeMouseMode() && GFX::GFXEngine::Instance.PointerInBar(drw) )
+            break;
+        Common::Point pos = GFX::GFXEngine::Instance.ConvertPosTo2DStuff( drw );
         Common::Point rel = Common::Point(event->motion.xrel, event->motion.yrel);
         if ( !Gui::Root::Instance.MouseMove(pos, rel) )
             OnMouseMove(pos, rel);
@@ -535,6 +659,13 @@ int NC_STACK_winp::InputWatch(void *, SDL_Event *event)
         // Recognized game controllers also raise SDL_CONTROLLERDEVICEADDED - let that path handle them
         if ( !SDL_IsGameController(event->jdevice.which) )
         {
+#ifndef __ANDROID__
+            if ( s_sticks )
+            {
+                JoyDevices::Added(event->jdevice.which);
+                break;
+            }
+#endif
             sdlInputLog("Joystick connected (device %d): %s\n", event->jdevice.which, SDL_JoystickNameForIndex(event->jdevice.which));
             JoyOpenDevice(event->jdevice.which);
         }
@@ -546,6 +677,19 @@ int NC_STACK_winp::InputWatch(void *, SDL_Event *event)
     {
         SDL_JoystickID inst = (event->type == SDL_CONTROLLERDEVICEREMOVED) ? event->cdevice.which
                                                                            : event->jdevice.which;
+#ifndef __ANDROID__
+        if ( s_sticks && event->type == SDL_JOYDEVICEREMOVED )
+        {
+            const bool wasExclusive = JoyDevices::Exclusive();
+            if ( JoyDevices::Removed(inst) )
+            {
+                ReleaseSticks();
+                if ( wasExclusive && !JoyDevices::Exclusive() )
+                    JoyPickAndOpen(); // as before: the next device takes over
+                break;
+            }
+        }
+#endif
         if ( _joyHandle && inst == _joyInstanceId )
         {
             sdlInputLog("Active controller disconnected (instance %d)\n", (int)inst);
@@ -960,6 +1104,7 @@ void NC_STACK_winp::QueryKeyboard(TInputState *arg)
     arg->HotKeyID = -1;
     arg->KbdLastDown = _kbdLastDown;
     arg->KbdLastHit = _kbdLastHit;
+    s_frameHitRepeat = _kbdLastHit != Input::KC_NONE && s_hitRepeat;
     
     _kbdLastHit = Input::KC_NONE;
 
@@ -1028,6 +1173,8 @@ int NC_STACK_winp::GameCtrlAxisVal(SDL_GameControllerAxis axis)
 // Other actions (the 1998 hotkeys, map waypoints) have no default button.
 // While the CONTROLLER BUTTONS page is open no button does its action; the page reads
 // the presses (TakePadPresses).
+static bool PadPointer(const bool *pressed, int lx, int ly); // TV mode's pad pointer (below)
+
 void NC_STACK_winp::CheckGameController(uint32_t *btnState)
 {
     _joyXYpos.x = GameCtrlAxisVal(SDL_CONTROLLER_AXIS_LEFTX);
@@ -1063,7 +1210,47 @@ void NC_STACK_winp::CheckGameController(uint32_t *btnState)
 
     PadRemap::Output out;
     s_padSuppress &= held;
-    if ( !s_padPage )
+    const bool ptr = PadPointer(pressed, _joyXYpos.x, _joyXYpos.y);
+    // TV mode's pointer hands the pad back to the game (a menu closed): a press the menu used (it went
+    // down while the pointer was in charge: A clicked, B closed, the D-pad moved the pointer) does its game
+    // action only after a release. A button held from before the menu opened resumes its action with the
+    // mission, as before (one whose action changed meanwhile is held back by SuppressHeldPad).
+    static bool s_ptrWas = false;
+    static uint32_t s_ptrPresses = 0;
+    if ( ptr )
+        s_ptrPresses = (s_ptrPresses | downNow) & held;
+    else if ( s_ptrWas )
+    {
+        s_padSuppress |= s_ptrPresses & held & ((1u << PadRemap::BTN_COUNT) - 1);
+        s_ptrPresses = 0;
+    }
+    s_ptrWas = ptr;
+    if ( ptr )
+    {
+        // B = Esc (back / cancel), as the Start button already is; nothing else acts
+        const bool b = pressed[PadRemap::BTN_B];
+        if ( b != s_padPtrB )
+        {
+            if ( b )
+                KeyDown(Input::KC_ESCAPE);
+            else
+                KeyUp(Input::KC_ESCAPE);
+            s_padPtrB = b;
+        }
+        bool live[PadRemap::BTN_COUNT] = {};
+        live[PadRemap::BTN_START] = pressed[PadRemap::BTN_START];
+        out = PadRemap::Evaluate(PadRemap::Active(), live);
+        _joyXYpos = Common::Point();
+    }
+    else
+    {
+        if ( s_padPtrB )
+        {
+            KeyUp(Input::KC_ESCAPE);
+            s_padPtrB = false;
+        }
+    }
+    if ( !ptr && !s_padPage )
     {
         bool live[PadRemap::BTN_COUNT];
         for (int b = 0; b < PadRemap::BTN_COUNT; b++)
@@ -1085,23 +1272,26 @@ void NC_STACK_winp::CheckGameController(uint32_t *btnState)
         }
     }
 
-    // GetSlider() negates the throttle axis, so "ahead" is -300 here.
-    _joyZRZpos.x = out.throttle;
-
-    _joyZRZpos.y = GameCtrlAxisVal(SDL_CONTROLLER_AXIS_RIGHTX);
-
-    // Hat up is +300 (see legacy SDL_HAT_UP), SDL stick up is negative -> invert Y
-    int hx = GameCtrlAxisVal(SDL_CONTROLLER_AXIS_RIGHTX);
-    int hy = -GameCtrlAxisVal(SDL_CONTROLLER_AXIS_RIGHTY);
-
-    if ( hx == 0 && hy == 0 )
-    {
-        hx = out.hatX;
-        hy = out.hatY;
-    }
-
-    _joyPov.x = hx;
-    _joyPov.y = hy;
+    // The sticks (PadRemap::MapSticks): with the 1998 choices, left stick = joyx / joyy, the
+    // throttle buttons = joythrottle (GetSlider() negates it, so "ahead" is -300 here), right
+    // stick X = joyrudder and hat X, right stick Y = hat Y (hat up is +300, see legacy SDL_HAT_UP;
+    // SDL stick up is negative), the aim buttons' hat while the right stick is idle. The
+    // controller choices change that per vehicle (the world says which, SetPadVehicle).
+    PadRemap::StickIn si;
+    si.lx = _joyXYpos.x;
+    si.ly = _joyXYpos.y;
+    si.rx = GameCtrlAxisVal(SDL_CONTROLLER_AXIS_RIGHTX);
+    si.ry = GameCtrlAxisVal(SDL_CONTROLLER_AXIS_RIGHTY);
+    si.throttle = out.throttle;
+    si.hatX = out.hatX;
+    si.hatY = out.hatY;
+    const PadRemap::StickOut so = PadRemap::MapSticks(si, PadRemap::ActiveSticks(), s_padVehicle);
+    _joyXYpos.x = so.x;
+    _joyXYpos.y = so.y;
+    _joyZRZpos.x = so.throttle;
+    _joyZRZpos.y = so.rudder;
+    _joyPov.x = so.hatX;
+    _joyPov.y = so.hatY;
 
     *btnState |= out.joyBits;
 
@@ -1110,6 +1300,9 @@ void NC_STACK_winp::CheckGameController(uint32_t *btnState)
         if ( out.esc )
             KeyDown(Input::KC_ESCAPE);
         else
+#ifndef __ANDROID__
+        if ( !s_stickEsc ) // a stick still holds it
+#endif
             KeyUp(Input::KC_ESCAPE);
 
         _joyStartHeld = out.esc;
@@ -1120,6 +1313,9 @@ void NC_STACK_winp::CheckGameController(uint32_t *btnState)
         if ( out.pause )
             KeyDown(Input::KC_PAUSE);
         else
+#ifndef __ANDROID__
+        if ( !s_stickPause )
+#endif
             KeyUp(Input::KC_PAUSE);
 
         _joyPauseHeld = out.pause;
@@ -1134,6 +1330,128 @@ void NC_STACK_winp::CheckGameController(uint32_t *btnState)
     s_padOut = out;
 }
 
+void NC_STACK_winp::SetPadPointer(bool want)
+{
+    s_padPtrWant = want;
+    if ( want )
+        s_padPtrWantAt = SDL_GetTicks();
+}
+
+// TV mode's pad pointer. Left stick (or D-pad) moves the menu pointer, A = left click at it,
+// B = Esc. Real SDL mouse events go through the normal path (high-DPI, frame box, hit-testing);
+// the system cursor is moved too, but only while the window has the mouse (never someone
+// else's desktop). Returns true while it drives the pointer (the buttons then do nothing else).
+static bool PadPointer(const bool *pressed, int lx, int ly)
+{
+    const uint32_t now = SDL_GetTicks();
+    // "Enable Joystick" off (Input Settings): the pad does nothing, the pointer included
+#ifndef __ANDROID__
+    const bool joyOff = s_joyOffQuery && s_joyOffQuery();
+#else
+    const bool joyOff = false;   // TV mode is never on there
+#endif
+    const bool want = s_padPtrWant && now - s_padPtrWantAt < 500 && GFX::Engine.TvMode() && !s_padPage && !joyOff;
+    SDL_Window *w = SDL_GL_GetCurrentWindow();
+    if ( !want || !w )
+    {
+        if ( s_padPtrOn && s_padPtrA && w )
+        {
+            // the menu went away with A held: let the click go
+            SDL_Event e;
+            memset(&e, 0, sizeof(e));
+            e.type = SDL_MOUSEBUTTONUP;
+            e.button.windowID = SDL_GetWindowID(w);
+            e.button.button = SDL_BUTTON_LEFT;
+            e.button.state = SDL_RELEASED;
+            e.button.clicks = 1;
+            e.button.x = (int)s_padPtrX;
+            e.button.y = (int)s_padPtrY;
+            SDL_PushEvent(&e);
+        }
+        s_padPtrA = false;
+        s_padPtrOn = false;
+        return false;
+    }
+    int ww = 0, wh = 0;
+    SDL_GetWindowSize(w, &ww, &wh);
+    if ( ww <= 0 || wh <= 0 )
+        return false;
+    if ( !s_padPtrOn || s_padPtrX < 0 )
+    {
+        int mx = ww / 2, my = wh / 2;
+        if ( SDL_GetMouseFocus() == w )
+            SDL_GetMouseState(&mx, &my);
+        s_padPtrX = (float)mx;
+        s_padPtrY = (float)my;
+        s_padPtrT = now;
+        s_padPtrA = pressed[PadRemap::BTN_A];   // a button held from before does not click
+        s_padPtrB = pressed[PadRemap::BTN_B];
+        s_padPtrOn = true;
+    }
+    const float dt = std::min(0.1f, (now - s_padPtrT) / 1000.0f);
+    s_padPtrT = now;
+    // stick -300..300 (dead zone already applied): full push crosses the screen height in about
+    // 1.2 s, gently at first (squared) so a button can be hit; the D-pad moves at half speed
+    float vx = lx / 300.0f, vy = ly / 300.0f;
+    vx = vx * std::fabs(vx);
+    vy = vy * std::fabs(vy);
+    if ( pressed[PadRemap::BTN_DPLEFT] ) vx = -0.5f;
+    if ( pressed[PadRemap::BTN_DPRIGHT] ) vx = 0.5f;
+    if ( pressed[PadRemap::BTN_DPUP] ) vy = -0.5f;
+    if ( pressed[PadRemap::BTN_DPDOWN] ) vy = 0.5f;
+    const float speed = wh / 1.2f;
+    // kept inside the picture (TV mode's margin and an Aspect box's bars reach nothing), in window units
+    float x0 = 0, y0 = 0, x1 = (float)(ww - 1), y1 = (float)(wh - 1);
+    {
+        int bx, by, bw, bh;
+        GFX::Engine.FrameBox(&bx, &by, &bw, &bh);
+        const Common::Point drw = System::GetResolution();
+        if ( bw > 0 && bh > 0 && drw.x > 0 && drw.y > 0 )
+        {
+            const float kx = (float)ww / drw.x, ky = (float)wh / drw.y;
+            x0 = std::ceil(bx * kx);
+            y0 = std::ceil(by * ky);
+            x1 = std::max(x0, std::floor((bx + bw) * kx) - 1);
+            y1 = std::max(y0, std::floor((by + bh) * ky) - 1);
+        }
+    }
+    const float nx = std::max(x0, std::min(x1, s_padPtrX + vx * speed * dt));
+    const float ny = std::max(y0, std::min(y1, s_padPtrY + vy * speed * dt));
+    const bool moved = (int)nx != (int)s_padPtrX || (int)ny != (int)s_padPtrY;
+    s_padPtrX = nx;
+    s_padPtrY = ny;
+    const Uint32 wid = SDL_GetWindowID(w);
+    if ( moved )
+    {
+        if ( SDL_GetMouseFocus() == w )
+            SDL_WarpMouseInWindow(w, (int)nx, (int)ny);
+        SDL_Event e;
+        memset(&e, 0, sizeof(e));
+        e.type = SDL_MOUSEMOTION;
+        e.motion.windowID = wid;
+        e.motion.x = (int)nx;
+        e.motion.y = (int)ny;
+        SDL_PushEvent(&e);
+    }
+    const bool a = pressed[PadRemap::BTN_A];
+    if ( a != s_padPtrA )
+    {
+        SDL_Event e;
+        memset(&e, 0, sizeof(e));
+        e.type = a ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
+        e.button.windowID = wid;
+        e.button.button = SDL_BUTTON_LEFT;
+        e.button.state = a ? SDL_PRESSED : SDL_RELEASED;
+        e.button.clicks = 1;
+        e.button.x = (int)nx;
+        e.button.y = (int)ny;
+        SDL_PushEvent(&e);
+        s_padPtrA = a;
+        sdlInputLog("pad pointer: A %s at %d,%d\n", a ? "down" : "up", (int)nx, (int)ny);
+    }
+    return true;
+}
+
 uint32_t NC_STACK_winp::TakePadPresses()
 {
     const uint32_t e = s_padEdges;
@@ -1146,6 +1464,11 @@ uint32_t NC_STACK_winp::PadHeld()
     return (_gameCtrl && _joyEnable) ? s_padHeldMask : 0;
 }
 
+void NC_STACK_winp::SuppressHeldPad()
+{
+    s_padSuppress |= s_padHeldMask & ((1u << PadRemap::BTN_COUNT) - 1);
+}
+
 void NC_STACK_winp::SetPadPage(bool open)
 {
     if ( s_padPage && !open )
@@ -1156,10 +1479,25 @@ void NC_STACK_winp::SetPadPage(bool open)
         s_padHotkeys.pop();
 }
 
+#ifndef __ANDROID__
+static int TakeStickHotkey()
+{
+    if ( s_stickHotkeys.empty() )
+        return -1;
+    const int id = s_stickHotkeys.front();
+    s_stickHotkeys.pop();
+    return id;
+}
+#endif
+
 int NC_STACK_winp::TakePadHotkey()
 {
     if ( s_padHotkeys.empty() )
+#ifndef __ANDROID__
+        return TakeStickHotkey();
+#else
         return -1;
+#endif
     const int id = s_padHotkeys.front();
     s_padHotkeys.pop();
     return id;
@@ -1167,6 +1505,10 @@ int NC_STACK_winp::TakePadHotkey()
 
 uint32_t NC_STACK_winp::PadInputButtons()
 {
+#ifndef __ANDROID__
+    if ( s_sticks )
+        return (_gameCtrl ? s_padOut.inpButtons : 0) | s_stickInp;
+#endif
     return _gameCtrl ? s_padOut.inpButtons : 0;
 }
 
@@ -1197,6 +1539,35 @@ int NC_STACK_winp::PadStyle()
 bool NC_STACK_winp::PadConnected()
 {
     return _gameCtrl != NULL && _joyEnable;
+}
+
+void NC_STACK_winp::SetPadVehicle(int vehicle)
+{
+    s_padVehicle = vehicle;
+}
+
+std::string NC_STACK_winp::PadName()
+{
+    if ( !PadConnected() )
+        return std::string();
+    const char *nm = SDL_GameControllerName(_gameCtrl);
+    // what the game font can draw: printable ASCII, other characters as '?', at most 40
+    std::string out;
+    for (const char *c = nm ? nm : ""; *c && out.size() < 40; c++)
+    {
+        const unsigned char u = (unsigned char)*c;
+        if ( u >= 0x80 )
+        {
+            while ( (((unsigned char)c[1]) & 0xC0) == 0x80 )
+                c++;               // one '?' per UTF-8 character
+            out += '?';
+        }
+        else
+            out += (u >= 32 && u < 127) ? (char)u : ' ';
+    }
+    while ( !out.empty() && out.back() == ' ' )
+        out.pop_back();
+    return out;
 }
 
 #ifdef UA_VR_ENABLED
@@ -1469,6 +1840,11 @@ void NC_STACK_winp::CheckVRControllers(uint32_t *btnState)
 void NC_STACK_winp::CheckJoy()
 {
     PadScript::Tick(); // dev aid UA_PAD_SCRIPT (inert unless set)
+#ifndef __ANDROID__
+    JoyScript::Tick(); // dev aid UA_JOY_SCRIPT (inert unless set)
+    // sticks: also one more pass after the last one went away, and while a lever holds the throttle
+    const bool sticks = s_sticks && (JoyDevices::Count() > 0 || s_stickHeld || s_arb.leverOn);
+#endif
 
     bool vrPad = false;
 #ifdef UA_VR_ENABLED
@@ -1477,7 +1853,11 @@ void NC_STACK_winp::CheckJoy()
     if ( !vrPad && VR::Active() )
         ReleaseVRPointer(); // no controllers: never leave a laser click held
 #endif
-    if ( _joyEnable || vrPad )
+    if ( _joyEnable || vrPad
+#ifndef __ANDROID__
+         || sticks
+#endif
+       )
     {
         uint32_t prevBtnState = _joyButtonStates;
         uint32_t newBtnState = 0;
@@ -1497,6 +1877,12 @@ void NC_STACK_winp::CheckJoy()
         {
             CheckGameController(&newBtnState);
         }
+#ifndef __ANDROID__
+        else if ( s_sticks )
+        {
+            _joyPov = Common::Point(); // no raw device on the 1998 path here: the sticks below
+        }
+#endif
         else
         {
 
@@ -1579,6 +1965,11 @@ void NC_STACK_winp::CheckJoy()
         }
 
         } // legacy joystick path
+
+#ifndef __ANDROID__
+        if ( sticks && !vrPad )
+            CheckSticks(&newBtnState);
+#endif
 
         _joyButtonStates = newBtnState;
 
@@ -1794,6 +2185,27 @@ void NC_STACK_winp::InitFirst()
 
     PadScript::Init(); // dev aid UA_PAD_SCRIPT: a virtual game controller (inert unless set)
 
+#ifndef __ANDROID__
+    // Desktop outside a VR session: every joystick-class device through src/joy_devices.h. A VR
+    // session keeps the 1998 single-device path exactly (VR::Init runs before the input engine).
+    JoyScript::Init(); // dev aid UA_JOY_SCRIPT: virtual sticks / throttles, either path (inert unless set)
+    s_sticks = true;
+#ifdef UA_VR_ENABLED
+    if ( VR::Active() )
+        s_sticks = false;
+#endif
+    sdlInputLog("Raw joysticks: %s\n", s_sticks ? "every stick, throttle and pedals (STICK AND THROTTLE)" : "the 1998 single-device path (VR session)");
+    if ( s_sticks )
+    {
+        char want[64];
+        SDL_JoystickGetGUIDString(_joyWantGuid, want, sizeof(want));
+        bool none = true;
+        for (size_t i = 0; i < sizeof(SDL_JoystickGUID); i++)
+            none = none && ((const uint8_t *)&_joyWantGuid)[i] == 0;
+        JoyDevices::Init(none ? std::string() : std::string(want));
+    }
+#endif
+
     JoyPickAndOpen();
 
     _mLstate = false;
@@ -1816,3 +2228,247 @@ void NC_STACK_winp::InitFirst()
     System::EventsAddHandler(InputWatch);
 }
 
+
+#ifndef __ANDROID__
+bool NC_STACK_winp::SticksOn()
+{
+    return s_sticks;
+}
+
+SDL_Haptic *NC_STACK_winp::GetJoyHaptic()
+{
+    if ( !s_sticks || _gameCtrl )
+        return _joyHaptic; // a game controller's own (as before), never a stick's behind it
+    return _joyHaptic ? _joyHaptic : JoyDevices::Haptic();
+}
+
+float NC_STACK_winp::JoyThrottleLever()
+{
+    return s_sticks ? s_stickLever : -1.0f;
+}
+
+float NC_STACK_winp::JoyThrottleLeverMid()
+{
+    return s_stickLeverMid;
+}
+
+void NC_STACK_winp::SetStickPage(bool open)
+{
+    if ( s_stickPage && !open )
+        JoyDevices::SuppressHeld(); // each control held now waits for its own release
+    s_stickPage = open;
+}
+
+void NC_STACK_winp::ReopenPad()
+{
+    if ( s_sticks )
+        JoyPickAndOpen();
+}
+
+void NC_STACK_winp::StickMissionStarted()
+{
+    if ( !s_sticks )
+        return;
+    JoyDevices::MissionStarted();
+    s_arb = JoyBind::ThrottleArb();
+    s_stickLever = -1.0f;
+}
+
+void NC_STACK_winp::SetJoystickOffQuery(bool (*q)())
+{
+    s_joyOffQuery = q;
+}
+
+// The game controller for the new path: env/sdlJoy.txt GUID among the game controllers, else the
+// first one; none while the stick chosen in env/sdlJoy.txt is connected (it is used alone, as before).
+void NC_STACK_winp::JoyPickAndOpenSticks()
+{
+    if ( _joyHandle )
+        return;
+    if ( JoyDevices::Exclusive() )
+    {
+        sdlInputLog("Game controller: none (the stick chosen in env/sdlJoy.txt is used alone)\n");
+        return;
+    }
+    int pick = -1, firstCtrl = -1;
+    for (int i = 0; i < SDL_NumJoysticks(); i++)
+    {
+        if ( SDL_IsGameController(i) != SDL_TRUE )
+            continue;
+        SDL_JoystickGUID jGUID = SDL_JoystickGetDeviceGUID(i);
+        char guidBuff[64];
+        SDL_JoystickGetGUIDString(jGUID, guidBuff, sizeof(guidBuff));
+        const char *cName = SDL_GameControllerNameForIndex(i);
+        sdlInputLog("Found game controller #%d: %s\n\tGUID:%s\n", i, cName ? cName : "?", guidBuff);
+        if ( pick == -1 && sdlGUIDcmp(jGUID, _joyWantGuid) )
+            pick = i;
+        if ( firstCtrl == -1 )
+            firstCtrl = i;
+    }
+    if ( pick == -1 )
+        pick = firstCtrl;
+    if ( pick == -1 )
+    {
+        sdlInputLog("No game controller found\n");
+        return;
+    }
+    JoyOpenDevice(pick);
+}
+
+// Joystick-class devices onto the engine's virtual joystick, together with whatever a game
+// controller gave this poll (the input pushed further wins):
+//   Steer -> JOYX, Pitch -> JOYY, Rudder -> JOYRUDDER (trimmed so steer + rudder stays in range),
+//   Gun up/down -> JOYHATY, Gun left/right -> JOYHATX (the aim buttons / hat when the gun axes are idle),
+//   Throttle: the input moved last wins between an absolute lever and the relative inputs (game
+//   controller R1/L1, stick forward/back buttons, a centred throttle axis, a 1998-mapped stick).
+//   A lever in charge gives 0..1 (JoyThrottleLever; GetSlider sees +lever); a lever in charge that
+//   goes away stays in charge at 0 until another throttle input is used.
+// Buttons and hat directions do their CONTROLLER BUTTONS action (src/pad_remap.h). "Enable
+// Joystick" off and the open page: nothing from the sticks.
+void NC_STACK_winp::CheckSticks(uint32_t *btnState)
+{
+    JoyBind::Output o;
+    JoyBind::LegacyOut lg;
+    bool anyLegacy = false;
+    JoyDevices::Poll(o, lg, anyLegacy);
+    const bool off = s_joyOffQuery && s_joyOffQuery();
+    if ( off || s_stickPage )
+    {
+        o = JoyBind::Output();
+        anyLegacy = false;
+        if ( off )
+        {
+            s_arb = JoyBind::ThrottleArb();
+            while ( !s_stickHotkeys.empty() )
+                s_stickHotkeys.pop();
+        }
+    }
+    const PadRemap::Output po = JoyBind::ButtonActions(o);
+
+    auto merge = [](int &dst, int v) {
+        if ( std::abs(v) > std::abs(dst) )
+            dst = v;
+    };
+    auto f300 = [](float v) { return (int)std::lround(v * 300.0f); };
+    merge(_joyXYpos.x, f300(o.axis[JoyBind::AX_STEER]));
+    merge(_joyXYpos.y, f300(o.axis[JoyBind::AX_PITCH]));
+    merge(_joyZRZpos.y, f300(o.axis[JoyBind::AX_RUDDER]));
+    if ( anyLegacy )
+    {
+        merge(_joyXYpos.x, lg.x);
+        merge(_joyXYpos.y, lg.y);
+        merge(_joyZRZpos.y, lg.zy);
+    }
+    if ( o.axisBound[JoyBind::AX_STEER] || o.axisBound[JoyBind::AX_RUDDER] || anyLegacy )
+        _joyZRZpos.y = JoyBind::ClampRudder(_joyXYpos.x, _joyZRZpos.y);
+
+    // hat up = +300; a stick pushed forward reads negative
+    int gx = 0, gy = 0;
+    merge(gx, f300(o.axis[JoyBind::AX_GUNX]));
+    merge(gy, f300(-o.axis[JoyBind::AX_GUNY]));
+    if ( gx == 0 && gy == 0 )
+    {
+        gx = po.hatX;
+        gy = po.hatY;
+    }
+    if ( anyLegacy && gx == 0 && gy == 0 )
+    {
+        gx = lg.povx;
+        gy = lg.povy;
+    }
+    merge(_joyPov.x, gx);
+    merge(_joyPov.y, gy);
+
+    // throttle: relative inputs (pad R1/L1 is already in _joyZRZpos.x)
+    const int padThr = _gameCtrl ? s_padOut.throttle : 0;
+    int rel = padThr;
+    bool relMomentary = padThr != 0;
+    const int btnThr = po.throttle > 300 ? 300 : (po.throttle < -300 ? -300 : po.throttle);
+    const int axisThr = o.axisBound[JoyBind::AX_THROTTLE] ? f300(o.axis[JoyBind::AX_THROTTLE]) : 0;
+    // a 1998-mapped stick with 2 axes or fewer drives full ahead, as before, only without a game controller
+    const int legacyThr = !anyLegacy ? 0 : ((lg.zx == -300 && _gameCtrl) ? 0 : lg.zx);
+    if ( std::abs(btnThr) > std::abs(rel) ) { rel = btnThr; relMomentary = true; }
+    if ( std::abs(axisThr) > std::abs(rel) ) { rel = axisThr; relMomentary = false; }
+    if ( std::abs(legacyThr) > std::abs(rel) ) { rel = legacyThr; relMomentary = false; }
+
+    const float lever = JoyBind::Arbitrate(s_arb, o.leverBound, o.lever, rel);
+    if ( lever >= 0.0f )
+    {
+        s_stickLever = lever;                              // gone: parked at 0, no thrust
+        s_stickLeverMid = o.leverBound ? o.leverMid : 0.0f;
+        _joyZRZpos.x = -(int)std::lround(s_stickLever * 300.0f); // GetSlider negates: slider 14 = lever
+        _padThrottle = false;
+    }
+    else
+    {
+        s_stickLever = -1.0f;
+        _joyZRZpos.x = rel;
+        if ( rel != 0 )
+            _padThrottle = relMomentary;   // the value and its kind travel together
+    }
+
+    *btnState |= po.joyBits | (anyLegacy ? lg.bits : 0);
+
+    if ( po.esc != s_stickEsc )
+    {
+        if ( po.esc )
+            KeyDown(Input::KC_ESCAPE);
+        else if ( !_joyStartHeld )
+            KeyUp(Input::KC_ESCAPE);
+        s_stickEsc = po.esc;
+    }
+    if ( po.pause != s_stickPause )
+    {
+        if ( po.pause )
+            KeyDown(Input::KC_PAUSE);
+        else if ( !_joyPauseHeld )
+            KeyUp(Input::KC_PAUSE);
+        s_stickPause = po.pause;
+    }
+
+    const uint64_t newHot = po.hotkeys & ~s_stickHot;
+    for (int id = 0; id < 64; id++)
+        if ( newHot & ((uint64_t)1 << id) )
+        {
+            s_stickHotkeys.push(id);
+            if ( _joyDebug || JoyScript::Active() )
+                sdlInputLog("stick: hotkey %d\n", id);
+        }
+    s_stickHot = po.hotkeys;
+    s_stickInp = po.inpButtons;
+    s_stickHeld = po.joyBits || po.esc || po.pause || po.hotkeys || po.inpButtons || o.leverBound || anyLegacy
+                  || o.axisBound[JoyBind::AX_STEER] || o.axisBound[JoyBind::AX_PITCH] || o.axisBound[JoyBind::AX_RUDDER];
+
+    if ( JoyScript::Active() )
+        JoyScript::Report(o, _joyXYpos.x, _joyXYpos.y, _joyZRZpos.x, _joyZRZpos.y, _joyPov.x, _joyPov.y, *btnState,
+                          s_stickLever, s_arb.leverOn, off);
+}
+
+// the last stick went away: nothing it held stays held (a lever in charge stays at no thrust)
+void NC_STACK_winp::ReleaseSticks()
+{
+    if ( JoyDevices::Count() > 0 )
+        return;
+    if ( s_stickEsc && !_joyStartHeld )
+        KeyUp(Input::KC_ESCAPE);
+    if ( s_stickPause && !_joyPauseHeld )
+        KeyUp(Input::KC_PAUSE);
+    s_stickEsc = s_stickPause = false;
+    s_stickHot = 0;
+    s_stickInp = 0;
+    while ( !s_stickHotkeys.empty() )
+        s_stickHotkeys.pop();
+    if ( s_arb.leverOn )
+        s_stickLever = 0.0f;
+    if ( !_gameCtrl )
+    {
+        for (int i = 0; i < 8; i++)
+            if ( _joyButtonStates & (1 << i) )
+                KeyUp(i + Input::KC_JOYB0);
+        _joyButtonStates = 0;
+        _joyXYpos = Common::Point();
+        _joyZRZpos = Common::Point();
+        _joyPov = Common::Point();
+    }
+}
+#endif

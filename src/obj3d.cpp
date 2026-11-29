@@ -1,5 +1,6 @@
 #include "system/gfx_glow.h"
 #include "obj3d.h"
+#include "rotor_disc.h"
 #include "image.h"
 #include "env.h"
 #include "system/inivals.h"
@@ -127,12 +128,41 @@ NC_STACK_Obj3D *NC_STACK_Obj3D::LoadObj3DDisk(const std::string &diskPath)
     return NULL;
 }
 
+// HD rotor blur cards (rotor_disc.h). UA_ROTOR_FIX=0 = the 0.8.5 look (before/after checks);
+// UA_ROTOR_STRENGTH=<0..1> look-dev scale. The Quest keeps its look (its own release line).
+// Scale: the 1998 PROP1.ANM sprite (FX2.ILBM, luminance-as-alpha) emits a mean coverage of ~82/255 over
+// its disc; the HD HUBI2/HUBI3/WASP blur ~159/255 and HUBI1/HUBI5 ~107/255 (same measure, pack 0.8.0;
+// 0.8.1 is the same picture shrunk onto a larger card). Half brings the family mean to the 1998 one.
+static bool RotorDiscFix()
+{
+#ifdef __ANDROID__
+    return false;
+#else
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *v = getenv("UA_ROTOR_FIX");
+        on = (v && v[0] == '0') ? 0 : 1;
+    }
+    return on == 1;
+#endif
+}
+
+static float RotorDiscScale()
+{
+    static float k = -1.0f;
+    if (k < 0.0f)
+        k = RotorDisc::ScaleFromEnv(getenv("UA_ROTOR_STRENGTH"));
+    return k;
+}
+
 bool NC_STACK_Obj3D::ParseObj(FSMgr::FileHandle *fil)
 {
     if (!fil->OK())
         return false;
     
     std::string line;
+    std::string group; // current "g" / "o" name (rotor blur cards, see rotor_disc.h)
     while ( fil->ReadLine(&line) && !line.empty() )
     {
         size_t pos = line.find_first_of("#\n\r");
@@ -147,7 +177,9 @@ bool NC_STACK_Obj3D::ParseObj(FSMgr::FileHandle *fil)
         if (tokens.empty())
             continue;
         
-        if (!StriCmp(tokens[0], "v"))
+        if (!StriCmp(tokens[0], "g") || !StriCmp(tokens[0], "o"))
+            group = tokens.size() > 1 ? tokens[1] : std::string();
+        else if (!StriCmp(tokens[0], "v"))
         {
             _v.emplace_back( std::stof(tokens[1]), -std::stof(tokens[2]), std::stof(tokens[3]) );
             // HD buildings: optional per-vertex colour "v x y z r g b" (0..1) multiplies the material
@@ -186,6 +218,13 @@ bool NC_STACK_Obj3D::ParseObj(FSMgr::FileHandle *fil)
                     prm = _currentMtl->GenParams();
                 else
                     prm.Flags |= GFX::RFLAGS_FOG | GFX::RFLAGS_SHADED;
+                if (_currentMtl && (prm.Flags & GFX::RFLAGS_LUMTRACY) && RotorDiscFix() && RotorDisc::IsRotorGroup(group))
+                {
+                    // HD rotor blur: out of the glow, 1998 sprite strength (rotor_disc.h). A separate mesh
+                    // from the gun flash on the same map (FindMeshByRenderParams compares flags + colour).
+                    prm.Flags |= GFX::RFLAGS_NO_GLOW;
+                    prm.Color.a *= RotorDiscScale();
+                }
 
                 GFX::TMesh *msh = FindMeshByRenderParams(&Meshes, prm);
                 if (!msh)

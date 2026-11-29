@@ -1,4 +1,5 @@
 #include "analyzer.h"
+#include "analyzer_logic.h"
 #include "../yw.h"
 #include "../yparobo.h"
 #include "../yw_internal.h"
@@ -118,7 +119,7 @@ bool GameAnalyzer::IsHSLowHP(NC_STACK_ypaworld *world)
     
 bool GameAnalyzer::IsHasBackupPS(NC_STACK_ypaworld *world)
 {
-    for(const auto it : world->_powerStations)
+    for (const auto &it : world->_powerStations)
     {
         if (it.second.pCell)
         {
@@ -145,7 +146,7 @@ bool GameAnalyzer::IsAnySquadInFight(NC_STACK_ypaworld *world)
     
 bool GameAnalyzer::IsOwnPowerStation(NC_STACK_ypaworld *world)
 {
-    for(const auto it : world->_powerStations)
+    for (const auto &it : world->_powerStations)
     {
         if (it.second.pCell)
         {
@@ -158,17 +159,10 @@ bool GameAnalyzer::IsOwnPowerStation(NC_STACK_ypaworld *world)
     
 bool GameAnalyzer::IsOnHighPowerStation(NC_STACK_ypaworld *world)
 {
-    const TPowerStationInfo *maxPwr = NULL;
-    for(const auto it : world->_powerStations)
-    {
-        if (it.second.pCell)
-        {
-            if (it.second.pCell->owner == world->_userRobo->_owner
-             && (!maxPwr || maxPwr->EffectivePower < it.second.EffectivePower) )
-                maxPwr = &it.second;
-        }
-    }
-    
+    const uint8_t owner = world->_userRobo->_owner;
+    const TPowerStationInfo *maxPwr = AnalyzerLogic::StrongestOwnStation(world->_powerStations,
+        [owner](const TPowerStationInfo &ps) { return ps.pCell->owner == owner; });
+
     if (maxPwr && world->_userRobo->_pSector == maxPwr->pCell)
         return true;
     
@@ -184,7 +178,7 @@ bool GameAnalyzer::IsPowerEffLow(NC_STACK_ypaworld *world)
     
 bool GameAnalyzer::IsSpottedEnemyPS(NC_STACK_ypaworld *world)
 {
-    for(const auto it : world->_powerStations)
+    for (const auto &it : world->_powerStations)
     {
         if (it.second.pCell)
         {
@@ -277,7 +271,7 @@ bool GameAnalyzer::IsSpottedEnemyHSwithPS(NC_STACK_ypaworld *world)
          &&  hs->_status != BACT_STATUS_DEAD
          &&  hs->_pSector->IsCanSee( world->_userRobo->_owner ) )
         {
-            for(const auto it : world->_powerStations)
+            for (const auto &it : world->_powerStations)
             {
                 if (it.second.pCell && it.second.pCell->owner == hs->_owner 
                  && it.second.pCell->IsCanSee(world->_userRobo->_owner))
@@ -319,10 +313,8 @@ bool GameAnalyzer::IsFewOwnSectors(NC_STACK_ypaworld *world)
             see++;
     }
 
-    float prc = ((float)see) / ((float)world->_countSectorsPerOwner[world->_userRobo->_owner]);
-    if (prc < 0.75)
-        return true;
-    return false; 
+    // Owned compared with seen (the visible sectors include the owned ones).
+    return AnalyzerLogic::FewOwnSectors((int32_t)world->_countSectorsPerOwner[world->_userRobo->_owner], see);
 }
 
 bool GameAnalyzer::IsReadyToBeam(NC_STACK_ypaworld *world)

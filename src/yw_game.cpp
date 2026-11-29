@@ -13,6 +13,7 @@
 #include "yw_internal.h"
 #include "pad_script.h"
 #include "yw.h"
+#include "game_clock.h"
 #include "yw_net.h"
 #include "windp.h"
 #include "loaders.h"
@@ -21,6 +22,7 @@
 #include "reforge_trails.h"
 #include "reforge_marks.h"
 #include "gfxsettings.h"
+#include "aituning.h"
 #include "obj3d.h"
 
 #include "yparobo.h"
@@ -30,6 +32,9 @@
 #include "system/inivals.h"
 #include "system/perf.h"
 #include "reforge_sky.h"
+#include "background_mode.h"
+#include "wrapal.h"
+#include "render_scale.h"
 #include <algorithm>
 #include <chrono>
 #include <limits>
@@ -222,15 +227,22 @@ int NC_STACK_ypaworld::LevelCommonLoader(TLevelDescription *mapp, int levelID, i
     // draw distance now; model/renderer levels via a set reload in yw_LoadSet().
     GfxSettings::OnLevelLoad(this);
     ReforgeMarks::OnLevelLoad(); // gfx MARKS: empty pools (no-op at level 0)
-    if ( _GameShell && (_GameShell->GFXFlags & World::GFX_FLAG_FARVIEW) )
+    // Enemy commanders (src/aituning.h): the switch or the tuning file, read again at every mission start
+    // (a new mission, a saved game); multiplayer always the 1998 commander (ypaworld_func179 says so too)
+    AITune::Apply(_isNetGame);
+    if ( _GameShell )
     {
-        // Only when the draw-distance level asks for a different window than
-        // the one in force: re-applying an unchanged far view would rescale the
-        // sky falloff the ini re-reads reset (not byte-identical to before).
-        int want = GfxSettings::ViewSectors( System::IniConf::GfxViewSectors.Get<int>() );
-        want = std::max((int)YW_RENDER_SECTORS_FAR, std::min((int)YW_RENDER_SECTORS_MAX, want)) | 1;
-        if ( want != getYW_visSectors() )
-            SetFarView(true);
+        // Only when the window that should be drawn, or the simulation's, differs from the one in
+        // force: re-applying an unchanged far view would rescale the sky falloff the ini re-reads
+        // reset (not byte-identical to before).
+        const bool farView = (_GameShell->GFXFlags & World::GFX_FLAG_FARVIEW) != 0;
+        const int ini = System::IniConf::GfxViewSectors.Get<int>();
+        auto clampFar = [](int s) { return std::max((int)YW_RENDER_SECTORS_FAR, std::min((int)YW_RENDER_SECTORS_MAX, s)) | 1; };
+        const int own = GfxSettings::ViewSectorsChosen(ini);
+        const int wantDraw = (farView || own > 0) ? clampFar(own > 0 ? own : GfxSettings::ViewSectors(ini)) : YW_RENDER_SECTORS_DEF;
+        const int wantSim = farView ? clampFar(GfxSettings::ViewSectorsSim(ini)) : YW_RENDER_SECTORS_DEF;
+        if ( wantDraw != _drawSectors || wantSim != getYW_visSectors() )
+            SetFarView(farView);
     }
 
     // Namespace the HD texture dump/override trees before anything for this
@@ -291,9 +303,53 @@ int NC_STACK_ypaworld::LevelCommonLoader(TLevelDescription *mapp, int levelID, i
     if ( VR::Active() )
         levelMode = yw_VRDefaultMode();
 #endif
-    if ( levelMode != GFX::Engine.GetGfxMode() || _GameShell->IsWindowedFlag() != GFX::Engine.GetGfxMode().windowed )
+    // Mission phase first (Fill's box differs between menus and missions even when the
+    // logical size does not). LayoutStale: the Interface size / Aspect settings give this
+    // mission another logical size than the menus had, even at the same resolution.
+    GFX::Engine.SetLayoutPhase(true);
+    if ( levelMode != GFX::Engine.GetGfxMode() || _GameShell->IsWindowedFlag() != GFX::Engine.GetGfxMode().windowed
+         || GFX::Engine.LayoutStale(true) )
     {
-        GFX::Engine.SetResolution(levelMode, _GameShell->IsWindowedFlag());
+        if ( !GFX::Engine.SetResolution(levelMode, _GameShell->IsWindowedFlag(), true) )
+        {
+            // the size did not work: the last one that did (before the latest change), else 640 x 480. The game
+            // resolution follows what is in use, so the profile (saved after the mission) never keeps a failed size.
+            std::vector<Common::Point> tries;
+            const Common::Point prev = _GameShell->_gfxModeLastGood;
+            if ( prev.x > 0 && prev != Common::Point(levelMode.w, levelMode.h) )
+                tries.push_back(prev);
+            tries.push_back(Common::Point(GFX::DEFAULT_WIDTH, GFX::DEFAULT_HEIGHT));
+            bool ok = false;
+            for (const Common::Point &t : tries)
+                if ( GFX::GFXEngine::Instance.GetGfxModeIndex(t) >= 0 &&
+                     (ok = GFX::Engine.SetResolution(t, _GameShell->IsWindowedFlag(), true)) )
+                    break;
+            const GFX::GfxMode used = GFX::Engine.GetGfxMode();
+            printf("display: %dx%d did not work; playing at %dx%d%s\n", levelMode.w, levelMode.h, used.w, used.h,
+                   ok ? " (now the saved game resolution)" : " (no size could be set up cleanly)");
+            // only a size the player picked in this session gives way in the profile; a saved one is kept
+            // (tried again next mission, written back unchanged)
+            if ( ok && !_GameShell->_resChosenThisSession )
+                printf("display: %dx%d is the profile's saved size: kept, %dx%d for this mission only\n", levelMode.w,
+                       levelMode.h, used.w, used.h);
+#ifdef UA_VR_ENABLED
+            if ( ok && !VR::Active() && _GameShell->_resChosenThisSession )
+#else
+            if ( ok && _GameShell->_resChosenThisSession )
+#endif
+            {
+                _gfxMode = used;
+                _gameDefaultRes = Common::Point(used.w, used.h);
+                _GameShell->_gfxMode = used;
+                const int idx = GFX::GFXEngine::Instance.GetGfxModeIndex(Common::Point(used.w, used.h));
+                _GameShell->_gfxModeIndex = idx < 0 ? 0 : idx;
+                _GameShell->game_default_res = (used.w << 12) | used.h;
+                // kept from now on: the first-start screen size is not tried again, and no question comes
+                _GameShell->NoteResFitAnswered(_GameShell->UserName);
+            }
+        }
+        else
+            _GameShell->_gfxModeLastGood = Common::Point(levelMode.w, levelMode.h);
 
         _screenSize = GFX::Engine.GetScreenSize();
 
@@ -1823,7 +1879,7 @@ bool NC_STACK_ypaworld::IsVisibleMapPos(vec2d pos)
         return pt.x >= g_vrDioWin[0] && pt.x <= g_vrDioWin[2] && pt.y >= g_vrDioWin[1] && pt.y <= g_vrDioWin[3];
 #endif
     Common::Point dist = _viewerBact->_cellId.AbsDistance( pt ); 
-    if ( dist.x + dist.y <= (_renderSectors - 1) / 2 )
+    if ( dist.x + dist.y <= (_drawSectors - 1) / 2 )
         return true;
 
     return false;
@@ -2039,9 +2095,9 @@ static NC_STACK_ypabact *VRFindBact(NC_STACK_ypaworld *yw, uint32_t gid)
 void NC_STACK_ypaworld::RenderFillers(baseRender_msg *arg)
 {
     //Render landscape linking parts
-    for (int i = 0; i < _renderSectors; i++)
+    for (int i = 0; i < _drawSectors; i++)
     {
-        for (int j = 0; j < _renderSectors - 1; j++)
+        for (int j = 0; j < _drawSectors - 1; j++)
         {
             TRenderingSector &sct = rendering_sectors[j][i];
             TRenderingSector &sct2 = rendering_sectors[j + 1][i];
@@ -2061,9 +2117,9 @@ void NC_STACK_ypaworld::RenderFillers(baseRender_msg *arg)
         }
     }
 
-    for (int i = 0; i < _renderSectors - 1; i++)
+    for (int i = 0; i < _drawSectors - 1; i++)
     {
-        for (int j = 0; j < _renderSectors; j++)
+        for (int j = 0; j < _drawSectors; j++)
         {
             TRenderingSector &sct = rendering_sectors[j][i];
             TRenderingSector &sct2 = rendering_sectors[j][i + 1];
@@ -2964,10 +3020,10 @@ void NC_STACK_ypaworld::RenderDiorama(const VR::DioramaWindow &w, baseRender_msg
     if ( W <= 0 || H <= 0 || N > YW_RENDER_SECTORS_MAX )
         return;
 
-    const int savedRS = _renderSectors;
+    const int savedRS = _drawSectors;
     const Common::Point savedCell = _viewerBact->_cellId;
     const auto savedOflags = _viewerBact->_oflags;
-    _renderSectors = N; // RenderFillers' window; IsVisibleMapPos (super items) radius
+    _drawSectors = N; // RenderFillers' window; IsVisibleMapPos (super items) radius
     _viewerBact->_cellId = Common::Point(w.x0 + W / 2, w.y0 + H / 2);
     _viewerBact->_oflags |= BACT_OFLAG_ALWAYSREND; // the player's own unit / station is on the table too
     // UA_VR_DIO_SEEALL=1 (sim dev aid): every unit is drawn (no fog of war)
@@ -3172,7 +3228,7 @@ void NC_STACK_ypaworld::RenderDiorama(const VR::DioramaWindow &w, baseRender_msg
     g_vrDioramaSkip = 0;
     _viewerBact->_oflags = savedOflags;
     _viewerBact->_cellId = savedCell;
-    _renderSectors = savedRS;
+    _drawSectors = savedRS;
 }
 #endif
 
@@ -3182,6 +3238,12 @@ void NC_STACK_ypaworld::RenderGame(base_64arg *bs64, int a2)
         return;
 
     Perf::Scope perfRnd(Perf::RND);
+
+#if UA_RSCALE_ROW
+    // render scale: the whole world pass into a smaller target (nothing at 100 %, the default), scaled up into the
+    // frame after EndScene below, before the HUD and the 2D layer
+    GFX::Engine.WorldPassBegin();
+#endif
 
     TF::TForm3D *v5 = TF::Engine.GetViewPoint();
 
@@ -3226,12 +3288,12 @@ void NC_STACK_ypaworld::RenderGame(base_64arg *bs64, int a2)
 
     rndrs.minZ = 1.0;
 
-    if ( _renderSectors == 5 )
+    if ( _drawSectors == 5 )
         rndrs.maxZ = 1500.0;
-    else if ( _renderSectors <= YW_RENDER_SECTORS_FAR )
+    else if ( _drawSectors <= YW_RENDER_SECTORS_FAR )
         rndrs.maxZ = 3500.0;
     else // extended far view: scale the stock 9-sector cull distance with the window radius
-        rndrs.maxZ = 3500.0 * ( ((_renderSectors - 1) / 2) / ((YW_RENDER_SECTORS_FAR - 1) / 2.0) );
+        rndrs.maxZ = 3500.0 * ( ((_drawSectors - 1) / 2) / ((YW_RENDER_SECTORS_FAR - 1) / 2.0) );
 
     // The stock GL far plane (8192) must cover the extended cull distance,
     // or the outer terrain ring gets clipped before it can fade out.
@@ -3248,13 +3310,13 @@ void NC_STACK_ypaworld::RenderGame(base_64arg *bs64, int a2)
     else
     {
 #endif
-    int v6 = _renderSectors - 1;
+    int v6 = _drawSectors - 1;
 
     // Clear the whole window RenderFillers may read (one sector beyond the
     // diamond) so no stale visibility flags survive a view-distance change.
-    for (int j = 0; j <= _renderSectors; j++)
+    for (int j = 0; j <= _drawSectors; j++)
     {
-        for (int i = 0; i <= _renderSectors; i++)
+        for (int i = 0; i <= _drawSectors; i++)
         {
             rendering_sectors[j][i].dword4 = 0;
             rendering_sectors[j][i].dword8 = 0;
@@ -3361,6 +3423,9 @@ void NC_STACK_ypaworld::RenderGame(base_64arg *bs64, int a2)
     GFX::Engine.AtmosDrawWeather(bs64->DTime / 1000.0f);
 
     GFX::Engine.EndScene();
+#if UA_RSCALE_ROW
+    GFX::Engine.WorldPassEnd(); // the world scaled up into the frame (render scale below 100 % only)
+#endif
 
 #ifdef UA_VR_ENABLED
     if ( vrWorld )
@@ -4471,32 +4536,81 @@ void NC_STACK_ypaworld::RefreshUnitPRT(NC_STACK_ypabact *unit, NC_STACK_ypabact 
 }
 
 
+#if UA_BACKGROUND_ROW
+// In background (src/background_mode.h): the sound side, on every change of the window (System's hook, also
+// while a video plays: its sound goes through the same OpenAL output), and the pause side, every mission frame.
+static BackgroundMode::Sound s_bgSound;
+static BackgroundMode::Pause s_bgPause;
+
+void yw_BackgroundChanged(bool background)
+{
+    const int mode = System::BackgroundSetting();
+    const int c = BackgroundMode::SoundChange(s_bgSound, background, mode);
+    if ( c == 0 )
+        return;
+    waldev *dev = SFXEngine::SFXe.digDriver;
+    const float g = dev ? dev->SetBackgroundMute(c > 0) : -1.0f;
+    if ( c > 0 )
+        printf("background: sound muted (in background: %s; gain %.3f kept)\n", BackgroundMode::Key(mode), g);
+    else
+        printf("background: sound back at gain %.3f\n", g);
+}
+#endif
+
+// the mission is paused because the window is away (IN BACKGROUND: PAUSE AND MUTE): the graphics benchmark skips
+// those frames (they draw the pause screen, not the mission)
+bool yw_BackgroundPaused()
+{
+#if UA_BACKGROUND_ROW
+    return s_bgPause.ours;
+#else
+    return false;
+#endif
+}
+
 int ypaworld_func64__sub4(NC_STACK_ypaworld *yw, base_64arg *arg)
 {
     if ( yw->_isNetGame )
         return 0;
 
-    if ( !yw->_gamePaused )
+    // The pause gate (src/background_mode.h GateFrame): the Pause key pauses, any key continues, as in 1998. With IN
+    // BACKGROUND: PAUSE AND MUTE a single-player mission is also paused while the window is away and only that pause
+    // is lifted when it is back; while away no input lifts any pause (KEEP RUNNING / MUTE and VR builds: as 1998).
+#if UA_BACKGROUND_ROW
+    static BackgroundMode::Pause &pause = s_bgPause;
+    const bool bg = System::InBackground();
+    const int mode = System::BackgroundSetting();
+#else
+    static BackgroundMode::Pause pause;
+    const bool bg = false;
+    const int mode = BackgroundMode::KEEP;
+#endif
+    static bool lastBg = false;
+    BackgroundMode::Gate g = {yw->_gamePaused, (uint32_t)yw->_gamePausedTimeStamp, (uint32_t)arg->TimeStamp};
+    int ev = BackgroundMode::EV_NONE;
+    const bool pauseKey = arg->field_8->HotKeyID == 32 || arg->field_8->KbdLastHit == Input::KC_PAUSE;
+    const int r = BackgroundMode::GateFrame(pause, g, bg, mode, false, pauseKey, arg->field_8->KbdLastHit != Input::KC_NONE, &ev);
+    yw->_gamePaused = g.paused;
+    yw->_gamePausedTimeStamp = g.pausedStamp;
+    arg->TimeStamp = g.timeStamp;
+    switch ( ev )
     {
-        if ( arg->field_8->HotKeyID == 32 || arg->field_8->KbdLastHit == Input::KC_PAUSE )
-        {
-            yw->_gamePaused = true;
-            yw->_gamePausedTimeStamp = arg->TimeStamp;
-            if ( PadScript::Active() )
-                fprintf(stderr, "pad script: game paused\n");
-        }
+    case BackgroundMode::EV_AUTO_PAUSE: printf("background: mission paused (in background: pause and mute)\n"); break;
+    case BackgroundMode::EV_AUTO_LIFT:  printf("background: pause lifted, the window is back\n"); break;
+    case BackgroundMode::EV_HELD:       printf("background: input while away dropped: the pause stays (%s)\n", pause.ours ? "automatic" : "the player's"); break;
+    case BackgroundMode::EV_KEY_PAUSE:  if ( PadScript::Active() ) fprintf(stderr, "pad script: game paused\n"); break;
+    case BackgroundMode::EV_KEY_RESUME: if ( PadScript::Active() ) fprintf(stderr, "pad script: game continues\n"); break;
+    default: break;
+    }
+    if ( bg != lastBg && g.paused && !pause.ours && ev == BackgroundMode::EV_NONE && mode == BackgroundMode::PAUSE )
+        printf("background: the mission was already paused by the player: left as it is\n");
+    lastBg = bg;
+    if ( r == 0 )
         return 0;
-    }
+    if ( ev == BackgroundMode::EV_KEY_RESUME )
+        return 1;   // the resuming frame (as 1998)
+    {
 
-    if ( arg->field_8->KbdLastHit != Input::KC_NONE )
-    {
-        if ( PadScript::Active() )
-            fprintf(stderr, "pad script: game continues\n");
-        yw->_gamePaused = false;
-        arg->TimeStamp = yw->_gamePausedTimeStamp;
-    }
-    else
-    {
         GFX::Engine.BeginFrame();
 
         /*yw->_win3d->setRSTR_BGpen(0);
@@ -6413,13 +6527,13 @@ void NC_STACK_ypaworld::debug_info_draw(TInputState *inpt)
                 FontUA::next_line(&dbg_txt);
             }
 
-            int this_time = _timeStamp / 1024;
+            int this_time = GameClock::DisplaySeconds((uint32_t)_timeStamp, 1024); // game_clock.h
             int all_time;
 
             if ( _isNetGame )
                 all_time = 0;
             else
-                all_time = (_timeStamp + _playersStats[1].ElapsedTime) / 1024;
+                all_time = GameClock::DisplaySeconds((uint64_t)(uint32_t)_timeStamp + (uint32_t)_playersStats[1].ElapsedTime, 1024);
 
             sub_445654(
                       this,

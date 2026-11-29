@@ -1,3 +1,4 @@
+#include "route_queue.h"
 #ifdef UA_VR_ENABLED
 #include "vr/vr_radio.h"
 #include "vr/vr.h"
@@ -9,6 +10,7 @@
 #include "log.h"
 #include "yw.h"
 #include "yparobo.h"
+#include "save_safety.h"
 #include "frame_rate.h"
 #include "test_probes.h"
 
@@ -1713,6 +1715,91 @@ void NC_STACK_yparobo::doUserCommands(update_msg *arg)
         arg->selectBact->_status_flg |= BACT_STFLAG_WAYPOINTCCL;
         sub_4A448C(arg->selectBact);
         break;
+
+    case World::DOACTION_WP_AFTER:
+    {
+        // Shift-click with "adds to route" on (src/route_queue.h): a squad sent to a map position
+        // gets the route "that position, then the click": the 1998 begin step to the position,
+        // then the append below. Not a map target any more: a new route at the click, as in 1998.
+        const vec3d click = arg->target_point;
+        if ( arg->selectBact->_primTtype == BACT_TGT_TYPE_CELL )
+        {
+            arg->target_point = arg->selectBact->_primTpos;
+            arg->user_action = World::DOACTION_WP_BEGIN;
+            doUserCommands(arg);
+            arg->target_point = click;
+            arg->user_action = World::DOACTION_WP_APPEND;
+            doUserCommands(arg);
+        }
+        else
+        {
+            arg->user_action = World::DOACTION_WP_BEGIN;
+            doUserCommands(arg);
+        }
+        arg->user_action = World::DOACTION_WP_AFTER;
+    }
+    break;
+
+    case World::DOACTION_WP_APPEND:
+    {
+        // The click added at the end of the route (a loop keeps looping, with the new stop), like
+        // the 1998 add step, except that a stop which does not fit (32 points, ground path
+        // included) is refused with a message and the route kept, never cut short.
+        NC_STACK_ypabact *sq = arg->selectBact;
+        const int n = sq->_waypoints_count;
+        if ( !(sq->_status_flg & BACT_STFLAG_WAYPOINT) || n <= 0 )
+        {
+            arg->user_action = World::DOACTION_WP_BEGIN;   // the route went away this frame: as 1998
+            doUserCommands(arg);
+            arg->user_action = World::DOACTION_WP_APPEND;
+            break;
+        }
+
+        bool ground = sq->_bact_type == BACT_TYPES_TANK || sq->_bact_type == BACT_TYPES_CAR;
+        if ( !ground )
+            for (NC_STACK_ypabact* &kid : sq->_kidList)
+                ground = ground || kid->_bact_type == BACT_TYPES_TANK || kid->_bact_type == BACT_TYPES_CAR;
+
+        int steps = 0;
+        bool noPath = false;
+        if ( ground )
+        {
+            arg124.from = sq->_waypoints[n - 1].XZ();
+            arg124.to = arg->target_point.XZ();
+            arg124.steps_cnt = RouteQueue::MAX_WAYPOINTS;
+            arg124.field_12 = 1;
+            if ( PathFinder(&arg124) && arg124.steps_cnt > 0 )
+                steps = arg124.steps_cnt;
+            else
+                noPath = true;
+        }
+
+        if ( n >= RouteQueue::MAX_WAYPOINTS || !RouteQueue::Fits(n, steps) )
+        {
+            _world->RouteFullNotice();
+            break;
+        }
+
+        if ( steps > 0 )
+        {
+            for (int i = 0; i < steps; i++)
+            {
+                sq->_waypoints[n + i].x = arg124.waypoints[i].x;
+                sq->_waypoints[n + i].z = arg124.waypoints[i].z;
+            }
+            sq->_waypoints_count = n + steps;
+        }
+        else
+        {
+            sq->_waypoints[n].x = arg->target_point.x;
+            sq->_waypoints[n].z = arg->target_point.z;
+            sq->_waypoints_count = n + 1;
+            if ( noPath && _world->_GameShell )
+                SFXEngine::SFXe.startSound(&_world->_GameShell->samples1_info, World::SOUND_ID_ERROR);
+        }
+        sub_4A448C(sq);
+    }
+    break;
 
     default:
         break;
@@ -5913,7 +6000,9 @@ void NC_STACK_yparobo::ypabact_func65__sub0()
                 _position = _old_pos;
                 _roboYPos = _old_pos.y;
 
-                if ( !_world->SaveGame( fmt::sprintf("save:%s/%d.fin", _world->_GameShell->UserName, _world->_levelInfo.LevelID) ) )
+                // a practice replay keeps the won end state of the real win (save_safety.h)
+                if ( SaveSafety::EndRules(_world->_practiceReplay, true, false, false).writeWonState &&
+                     !_world->SaveGame( fmt::sprintf("save:%s/%d.fin", _world->_GameShell->UserName, _world->_levelInfo.LevelID) ) )
                     ypa_log_out("Warning, final sgm save error\n");
 
                 _position = tt;

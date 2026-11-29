@@ -112,7 +112,44 @@ function run(argv) {
         }
         if (why) out.push('latest_ignored\t' + why);
     }
+    // pack_patches (0.8.6 and later): small signed updates of an installed Reforge pack, one per pack version step:
+    //   "pack_patches": [{"from": "0.8.0", "to": "0.8.1", "name": "<file>.zip", "url": "https://<release host>/.../<file>.zip",
+    //                     "bytes": 123, "sha256": "<hex>", "manifest": "<base64>", "sig": "<base64 DER>"}]
+    // Only the shape is checked here (the launcher checks the signature, the manifest and the file). A problem drops only
+    // this field (one "pack_patches_ignored" line); apps before 0.8.6 skip the key (they read only the keys they know).
+    if ('pack_patches' in j) {
+        var pw = patchesWhy(j.pack_patches, hosts, local), q;
+        if (pw) out.push('pack_patches_ignored\t' + pw);
+        else for (q = 0; q < j.pack_patches.length; q++) {
+            var x = j.pack_patches[q];
+            out.push(['pack_patch', x.from, x.to, x.name, x.url, x.bytes, x.sha256, x.manifest, x.sig].join('\t'));
+        }
+    }
     return out.join('\n');
+}
+
+// pack_patches: a list of 1 to 8 entries; '' when the shape is fine, else the reason.
+function patchesWhy(p, hosts, local) {
+    if (!Array.isArray(p) || p.length < 1 || p.length > 8) return 'pack_patches: a list of 1 to 8 entries';
+    var ver = /^[0-9]{1,6}(\.[0-9]{1,6}){1,3}$/, i, x, k, m, host;
+    for (i = 0; i < p.length; i++) {
+        x = p[i]; k = 'pack_patches[' + i + ']';
+        if (x === null || typeof x !== 'object' || Array.isArray(x)) return k + ': not an object';
+        if (typeof x.from !== 'string' || !ver.test(x.from)) return k + '.from';
+        if (typeof x.to !== 'string' || !ver.test(x.to)) return k + '.to';
+        if (typeof x.name !== 'string' || !/^[A-Za-z0-9._-]{1,100}\.zip$/.test(x.name) || x.name.indexOf('..') >= 0) return k + '.name';
+        if (typeof x.url !== 'string' || x.url.length > 512) return k + '.url';
+        m = /^(https|http):\/\/([A-Za-z0-9.-]+)(:[0-9]{1,5})?((\/[A-Za-z0-9._~-]+)+)$/.exec(x.url);
+        if (!m || /\/\.{1,2}(\/|$)/.test(m[4]) || m[4].slice(-x.name.length - 1) !== '/' + x.name) return k + '.url';
+        host = m[2].toLowerCase();
+        if (m[1] === 'http') { if (!(local && host === '127.0.0.1' && m[3])) return k + '.url'; }
+        else if (m[3] || !hosts.some(function (h) { h = h.toLowerCase(); return host === h || host.slice(-h.length - 1) === '.' + h; })) return k + '.url';
+        if (typeof x.bytes !== 'number' || x.bytes % 1 !== 0 || x.bytes < 1 || x.bytes > 1e10) return k + '.bytes';
+        if (typeof x.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(x.sha256)) return k + '.sha256';
+        if (typeof x.manifest !== 'string' || !/^[A-Za-z0-9+\/]{20,1024}={0,2}$/.test(x.manifest)) return k + '.manifest';
+        if (typeof x.sig !== 'string' || !/^[A-Za-z0-9+\/]{20,200}={0,2}$/.test(x.sig)) return k + '.sig';
+    }
+    return '';
 }
 
 // "update": {"url": "<file>", "manifest": "<base64>", "sig": "<base64>"}: the file on the release page (or on

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Reproducible, metadata-free zip of one or more folders.
 
-    python3 mkzip.py [--date YYYY-MM-DD] <out.zip> <folder> [<folder> ...]
+    python3 mkzip.py [--date YYYY-MM-DD] [--first <file name>] <out.zip> <folder> [<folder> ...]
 
 Each folder is stored under its own name. What goes in, and what does not:
-  - entries sorted by path; folders get their own entries
+  - entries sorted by path; folders get their own entries; --first <file name>: that file of a folder comes right after
+    the folder's own entry (the first file the player sees when the zip is listed or unpacked)
   - every entry carries the same timestamp: --date at 00:00 (default: $SOURCE_DATE_EPOCH, else 1980-01-01)
   - Unix modes normalised: folders and executables 755, other files 644; symlinks stored as links
   - no extra fields (no owner uid/gid, no extended timestamps), no comments
@@ -47,11 +48,20 @@ def entries(folder):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--date')
+    ap.add_argument('--first', default='')
     ap.add_argument('out')
     ap.add_argument('folders', nargs='+')
     a = ap.parse_args()
     when = date_tuple(a.date)
     items = sorted(e for f in a.folders for e in entries(f))
+    if a.first:
+        for f in a.folders:
+            base = os.path.basename(os.path.normpath(f)) + '/'
+            hit = [e for e in items if e[0] == base + a.first]
+            if not hit:
+                sys.exit('mkzip: %s has no %s' % (f, a.first))
+            items.remove(hit[0])
+            items.insert(items.index(next(e for e in items if e[0] == base)) + 1, hit[0])
     if os.path.exists(a.out):
         os.remove(a.out)
     with zipfile.ZipFile(a.out, 'w', allowZip64=True) as z:

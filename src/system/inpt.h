@@ -345,6 +345,11 @@ public:
     // throttle axis stays wherever it was left, so only the pad's may also drive a
     // tank in the "stick drives" layout.
     static bool PadThrottleButtons();
+#ifndef __ANDROID__
+    // A force-feedback device is going away: every effect bound to it is stopped, destroyed and
+    // unbound, so nothing uses the handle after SDL closes it (later effect calls do nothing).
+    void ReleaseHaptic(SDL_Haptic *dev);
+#endif
 
     void AddClickBoxFront(ClickBox *box);
     void AddClickBoxBack(ClickBox *box);

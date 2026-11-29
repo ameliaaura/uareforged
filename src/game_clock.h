@@ -47,6 +47,16 @@ uint32_t FrameTicks(State &st, uint32_t measured, Mode mode);
 Mode CurrentMode();                 // from UA_GAME_CLOCK (unset = fixed rate)
 uint32_t FrameTicks(uint32_t measured);
 void Reset();                       // a new mission / shell start: drop the carry
+
+// Whole seconds to SHOW for a span of game ticks (mission time, overall time, the
+// play time in the save list). With the fixed-rate clock a real second is exactly
+// kTicksPerSecond ticks, so the shown time is real time. The 1998 screens divided by
+// 1024 (debriefing) or by 1000 (save list), so they ran ahead of a stopwatch by 6 % /
+// 8 % (at 60 fps) and disagreed with each other. MODE_1998 (and the Quest, whose clock
+// is unchanged) keeps the 1998 divisor `legacyDivisor` exactly. Display only: the
+// game speed and the saved tick counts are not touched.
+uint32_t DisplaySeconds(uint64_t ticks, uint32_t legacyDivisor, Mode mode);
+uint32_t DisplaySeconds(uint64_t ticks, uint32_t legacyDivisor);   // CurrentMode()
 }
 
 #endif

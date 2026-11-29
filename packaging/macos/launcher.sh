@@ -18,15 +18,15 @@
 # (hd-models/, hd-textures/, hd-fmv/, ui/, ground/ inside it). Without it the game draws the 1998 look.
 # The pack stores files that many levels share once; on first launch (and after a pack update) the
 # launcher runs the pack's install-links.sh, which rebuilds the per-level layout as hard links.
-# First launch with no game folder: one "Set up UA Reforged" step fetches the community OpenUA Standalone Package
-# (from the Metropolis Dawn community's own server) and the Reforge pack in one go, or uses the player's own folder.
-# Every later start shows a small launcher: the campaign, Play, Install on my Quest, and Get the Reforge pack while
-# none is installed. All of it lives in downloads.sh; every address is in Contents/Resources/downloads.txt
+# First launch with no game folder: one "Get Urban Assault and play" step fetches the community OpenUA Standalone
+# Package (from the Metropolis Dawn community's own server) and the Reforge pack in one go, or uses the player's own
+# folder; one disk-space check comes first, and when it is done the game starts straight away. Every later start shows
+# a small launcher: the campaign, Play, Install on my Quest, and Get the Reforge pack while none is installed. All of it lives in downloads.sh; every address is in Contents/Resources/downloads.txt
 # (+ the site's links.json).
 #
-# "Install on my Quest" (quest.sh): installs UA Reforged VR on a Meta Quest plugged in by USB. On the first-launch
-# dialog and the launcher, offered by itself when one is plugged in at launch; the Option key while opening the app
-# (or --quest) still works too.
+# "Install on my Quest" (quest.sh): installs UA Reforged VR on a Meta Quest plugged in by USB. On the launcher, and on
+# the first-launch dialog only when one is plugged in (or the Option key / --quest asked for it); offered by itself
+# when one is plugged in at launch.
 #
 # Dialogs show no file paths: a player's path holds their account name. launcher.log keeps the paths.
 #
@@ -40,7 +40,7 @@
 # answers the new-version notice. Arguments go to the engine.
 #
 # New-version notice (update_check in downloads.sh): when links.json names a newer Mac version than this app, one
-# dialog before the game starts (Update now / Later / Don't remind me for this version / What's new). Update now
+# dialog before the launcher (Update now / Later / Don't remind me for this version / What's new). Update now
 # downloads the signed update, checks it, swaps the app (the old one stays as a hidden backup until the new one has
 # started) and starts the new version. Offline or anything odd: no dialog, no wait.
 
@@ -56,8 +56,24 @@ LOG="$SUPPORT/launcher.log"
 WRITABLE="ENV SAVE Ghorsave Taersave Ghor_env Taer_env NUCLEUS.INI joyconf.txt"
 OWNED="res fonts hd-models hd-textures hd-fmv"   # built by the launcher, never linked straight to the player's folder
 
+# alert <text>: an error notice with Get help (the site's help page, which links the Discord community). The text goes
+# in as an argument, never into the script.
 alert() {
-    /usr/bin/osascript -e "display alert \"UA Reforged\" message \"$1\" as critical" >/dev/null 2>&1
+    echo "alert: $1"
+    [ -n "${UA_NOTICE_AUTO:-}${UA_DIALOG_SNAP:-}" ] && return 0
+    local b; b="$(/usr/bin/osascript - "$1" 2>/dev/null <<'EOF'
+on run argv
+    try
+        return button returned of (display alert "UA Reforged" message (item 1 of argv) as critical buttons {"Get help", "OK"} default button "OK")
+    on error
+        return ""
+    end try
+end run
+EOF
+)"
+    if [ "$b" = "Get help" ]; then
+        /usr/bin/open "$(awk -F'\t' '$1 == "support_url" { print $2; exit }' "$CONTENTS/Resources/downloads.txt" 2>/dev/null | grep . || echo https://uareforged.pages.dev/faq/)"
+    fi
 }
 fail() { alert "$1"; exit 1; }
 
@@ -86,6 +102,9 @@ update_finish
 # the site's links.json, read once per start in the background (the setup, the pack, the Quest install and the
 # new-version notice all use that one read)
 links_prefetch
+# the pack locks: shared use lock for this whole run (the game inherits it), the update lock when no other copy has it;
+# an update cut off earlier is finished or undone here
+pack_locks_open
 # no game folder yet: "Set up UA Reforged" (the game + the Reforge pack in one step, or your own folder)
 setup_first
 [ -n "${UA_GAME_DIR:-}" ] || printf '%s\n' "$GAME" > "$CONF"
@@ -95,8 +114,19 @@ stats_ask
 export UA_SETTINGS_DIR="$SUPPORT"
 # a Meta Quest plugged in (or Option held): offer to install UA Reforged VR on it
 quest_offer
-# the launcher: campaign, Play, Install on my Quest, Get the Reforge pack (UA_CAMPAIGN skips it)
+# a newer UA Reforged is out (links.json "latest"): one small notice before the launcher, then the start goes on (a slow
+# links.json is not stopped here: the pack update check uses it, and the notice then comes just before the game)
+update_check early
+# the launcher: campaign, Play, Install on my Quest, Get the Reforge pack (UA_CAMPAIGN skips it). Right after a finished
+# setup the game starts straight away (Urban Assault); every later start shows the launcher.
+# the game's first-start look choice: only for the start straight after this launcher's first setup (UA_FIRST_SETUP=1,
+# this run and its own RESTART NOW starts only)
+unset UA_FIRST_SETUP
+[ -n "$SETUP_DONE" ] && export UA_FIRST_SETUP=1
 campaign="${UA_CAMPAIGN:-}"
+if [ -z "$campaign" ] && [ -n "$SETUP_DONE" ]; then
+    campaign=base; printf '%s\n' "$campaign" > "$SUPPORT/campaign.txt"; echo "launcher: skipped (first start after the setup)"
+fi
 [ -n "$campaign" ] || play_menu
 
 # writable state: copied once from the player's folder
@@ -111,6 +141,8 @@ done
 for src in "$GAME"/*; do
     name="$(basename "$src")"
     case " $WRITABLE $OWNED " in *" $name "*) continue ;; esac
+    # a tuning file the player put aside in Options ("Use the switch instead" renames it ai-tuning.off.txt) stays aside
+    [ "$name" = ai-tuning.txt ] && [ -e "$RUN/ai-tuning.off.txt" -o -L "$RUN/ai-tuning.off.txt" ] && continue
     if [ -L "$RUN/$name" ] || [ ! -e "$RUN/$name" ]; then ln -sfn "$src" "$RUN/$name"; fi
 done
 # the engine's own shaders (the Reforged renderer needs its versions)
@@ -121,9 +153,14 @@ mkdir -p "$RUN/fonts"
 for f in "$OWN/fonts"/* "$GAME/fonts"/*; do [ -f "$f" ] && ln -sfn "$f" "$RUN/fonts/$(basename "$f")"; done
 # the optional Reforge pack: offer the one-click download when none is installed
 pack_offer
-if [ -f "$PACK/LINKS.tsv" ] && { [ ! -f "$PACK/.links-done" ] || [ "$PACK/LINKS.tsv" -nt "$PACK/.links-done" ]; }; then
+# a small signed update for the installed pack (links.json "pack_patches"): one question, a few MB, swapped in safely
+pack_patch_check
+# a pack another copy is switching right now, or one that could not be put back: this start runs without it
+[ -n "$PP_UNSAFE" ] && PACK="$SUPPORT/reforge-pack.unavailable"
+if [ -f "$PACK/LINKS.tsv" ] && { [ ! -f "$PACK/.links-done" ] || [ "$PACK/LINKS.tsv" -nt "$PACK/.links-done" ]; } && pp_use_ex; then
     echo "reforge pack: rebuilding shared files (install-links.sh)"
     /bin/sh "$PACK/install-links.sh" || alert "The Reforge pack is incomplete (see launcher.log). The game starts with what is there."
+    pp_use_sh
 fi
 if [ -d "$PACK/hd-models" ]; then
     ln -sfn "$PACK/hd-models" "$RUN/hd-models"
@@ -153,20 +190,26 @@ esac
 # no network side features in this build
 unset UA_RADIO UA_RADIO_LLM
 
-# a newer UA Reforged is out (links.json "latest"): one small notice, then the game starts either way
-update_check
+# the new-version notice, when links.json came in too late for it before the launcher
+update_check_late
 
+# from here on only the shared use lock (the game holds it while it runs)
+pack_locks_done
 cd "$RUN" || fail "UA Reforged could not open its game folder."
 echo "campaign=$campaign"
-if [ ${#ENVARGS[@]} -gt 0 ]; then "$ENGINE" "${ENVARGS[@]}" "$@"; else "$ENGINE" "$@"; fi
-rc=$?
-echo "engine exit $rc"
+# the game; RESTART NOW in it starts it again here (engine_run_loop in downloads.sh: exit code 85, at most 6 starts)
+if [ ${#ENVARGS[@]} -gt 0 ]; then engine_run_loop "${ENVARGS[@]}" "$@"; else engine_run_loop "$@"; fi
 if [ $rc -ne 0 ]; then
     echo "stopped: the engine exited with code $rc"
-    msg="The game stopped unexpectedly (code $rc). Its log file has the details."
+    msg="$(tsub "$T_CRASH" CODE "$rc") $T_HELP_LINE"
     echo "notice: $msg"
     if [ -n "${UA_NOTICE_AUTO:-}" ]; then [ "$UA_NOTICE_AUTO" = help ] && show_in_finder "$RUN/ENV/ypa_log.txt"
-    elif [ "$(ask "$msg" "OK" "Show log in Finder" "OK")" = "Show log in Finder" ]; then show_in_finder "$RUN/ENV/ypa_log.txt"; fi
+    else
+        case "$(ask "$msg" "OK" "Show log in Finder" "$T_BTN_HELP" "OK")" in
+            "Show log in Finder") show_in_finder "$RUN/ENV/ypa_log.txt" ;;
+            "$T_BTN_HELP") open_help "$(support_url)" ;;
+        esac
+    fi
     exit 1
 fi
 exit 0

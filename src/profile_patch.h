@@ -20,6 +20,9 @@ namespace ProfilePatch
 // means "default", e.g. "padbtn_"); every other line is kept as it was.
 bool PatchInputSection(std::string &text, const std::vector<std::string> &fresh,
                        const std::string &dropPrefix = std::string());
+// the same with several such prefixes
+bool PatchInputSection(std::string &text, const std::vector<std::string> &fresh,
+                       const std::vector<std::string> &dropPrefixes);
 
 // Replace the file at `path` with `data` through a uniquely named sibling temp file
 // (write, flush, sync, close, rename over). On any failure the old file stays as it

@@ -261,6 +261,9 @@ build_package() {
     ( cd "$st" && tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$EPOCH" -cf - "$NAME" | gzip -9n > "$tgz" )
     rm -rf "$st"
     ( cd "$OUT" && sha256sum "$NAME.AppImage" "$NAME.tar.gz" | tee "$NAME.sha256" )
+    # the read-me as plain text next to the AppImage (the one inside it can't be read before it runs): how to make it
+    # executable and start it, for the release page next to the AppImage
+    cp "$PKGDIR/README-linux.txt" "$OUT/$NAME-README.txt"
     ls -l "$img" "$tgz"
 }
 

@@ -78,7 +78,7 @@ function Run-Start([string]$name, [string]$ver, [hashtable]$envs, [string]$skip 
     [IO.File]::WriteAllText($script:DL_CONF, $txt)
     $script:SUPPORT = "$T\sup-$name"; [void][IO.Directory]::CreateDirectory($SUPPORT); $script:LOG = "$SUPPORT\launcher.log"
     if ($skip) { [IO.File]::WriteAllText("$SUPPORT\update-skip.txt", $skip) }
-    $script:LINKS_DONE = $false; $script:LINKS_PRE = $null; $script:LINKS_PRE_SRC = ''; $script:L_LATEST = ''; $script:L_LATEST_URL = ''
+    $script:LINKS_DONE = $false; $script:LINKS_SLOW = $false; $script:LINKS_PRE = $null; $script:LINKS_PRE_SRC = ''; $script:L_LATEST = ''; $script:L_LATEST_URL = ''
     $script:UPDATE_HANDED = $false; $script:DL_DIR = ''
     foreach ($n in @('UA_LINKS_FILE', 'UA_LINKS_URL', 'UA_LINKS_ALLOW_LOCAL', 'UA_UPDATE_AUTO', 'ASK_ANSWER')) { Remove-Item "Env:$n" -ErrorAction SilentlyContinue }
     foreach ($k in $envs.Keys) { Set-Item "Env:$k" $envs[$k] }
@@ -301,8 +301,10 @@ foreach ($m in @('u_nosig', 'u_hostbad', 'u_notexe', 'u_manjunk')) {
 }
 # a copy unpacked from the zip (no Uninstall.exe) and a program folder it may not write to
 [IO.File]::Delete("$INST\Uninstall.exe")
+$l = Run-Start 'uzipdlg' '0.8.5' @{ UA_LINKS_FILE = "$T\fx\u_good.json"; UA_LINKS_ALLOW_LOCAL = '1' }
+if ($l -match "buttons \[Don't remind me for this version\|Later\|Download\] default \[Download\]" -and $l -match 'unpacked from the zip, so it cannot update itself' -and $l -match 'get the installer once' -and $l -notmatch 'Update now' -and $l -match 'GAME STARTS') { Ok 'zip copy: the notice offers Download (not Update now) and says why' } else { Bad 'zip copy: dialog' $l }
 $l = URun 'uzip' 'u_good'
-if ($l -match 'unpacked from the zip' -and $l -match 'update page: .*\(test run' -and $l -match 'GAME STARTS') { Ok 'zip copy: explained, download page, nothing downloaded' } else { Bad 'zip copy' $l }
+if ($l -match 'update page: .*\(test run' -and $l -notmatch 'update: ' -and -not [IO.Directory]::Exists("$T\sup-uzip\update-download") -and $l -match 'GAME STARTS') { Ok 'zip copy: download page, nothing downloaded, no failure notice' } else { Bad 'zip copy' $l }
 [IO.File]::WriteAllText("$INST\Uninstall.exe", 'x')
 $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 & icacls.exe $INST /deny "${me}:(W)" | Out-Null

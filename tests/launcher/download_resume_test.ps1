@@ -1,7 +1,8 @@
 # Tests for the Windows launcher downloads carrying on where they stopped (packaging/windows/launcher/downloads.ps1:
 # Dl-Precheck, Dl-Fetch, Dl-Again, Game-Get, Pack-Get). The Windows twin of download_resume_test.sh: a local server on
 # 127.0.0.1 drops connections half way, ends transfers early, stalls, ignores or refuses Range requests, sends a damaged
-# file and serves a new version of a file; downloads are stopped and the launcher "restarted". Windows PowerShell 5.1,
+# file and serves a new version of a file (modes also used by pack_patch_test.ps1: redir = 302 to http, huge = 200
+# without a length, 20 MB more than the file); downloads are stopped and the launcher "restarted". Windows PowerShell 5.1,
 # curl.exe (Windows 10 1803+). No dialog is ever shown (Ask is a stub), no browser is opened.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File download_resume_test.ps1 -Launcher <folder with downloads.ps1>
 # Exit 0 = all passed.
@@ -48,6 +49,12 @@ public class UaDlServer {
             if (parts.Length != 2 || !File.Exists(Path.Combine(dir, parts[1]))) { Head(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n"); c.Close(); return; }
             string mode = parts[0], name = parts[1], f = Path.Combine(dir, name);
             byte[] data = File.ReadAllBytes(f); long size = data.Length;
+            if (mode == "redir") { Head(s, "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:" + ((IPEndPoint)l.LocalEndpoint).Port + "/ok/" + name + "\r\nContent-Length: 0\r\nConnection: close\r\n"); c.Close(); Note(mode + " " + name + " range=- -> 302 sent=0"); return; }
+            if (mode == "huge") {
+                Head(s, "HTTP/1.0 200 OK\r\nContent-Type: application/zip\r\nConnection: close\r\n"); long hs = 0;
+                try { s.Write(data, 0, data.Length); hs = data.Length; byte[] z = new byte[1048576]; for (int k = 0; k < 20; k++) { s.Write(z, 0, z.Length); hs += z.Length; } } catch { }
+                c.Close(); Note(mode + " " + name + " range=- -> 200 sent=" + hs); return;
+            }
             string tag = "\"" + size.ToString("x") + "-" + File.GetLastWriteTimeUtc(f).Ticks.ToString("x") + "\"";
             bool check = rng == "bytes=0-1023"; int n = 0;
             if (!check) lock (count) { int v; count.TryGetValue(mode + "/" + name, out v); n = v + 1; count[mode + "/" + name] = n; }
@@ -108,6 +115,7 @@ function Dl-Status([int]$pct, [string]$text) { $script:STATUS.Add("$pct`t$text")
 # Use <case>: a support folder of its own (kept between runs of the same case = a restart of the launcher)
 function Use([string]$c) {
     $script:SUPPORT = "$T\sup-$c"; [void][IO.Directory]::CreateDirectory($script:SUPPORT)
+    $script:PACK = Join-Path $script:SUPPORT 'reforge-pack'; $script:PP_USE_FS = $null; $script:PP_UPD_FS = $null; $script:PP_WRITER = $false; $script:PP_USE = ''
     $script:LOG = "$T\$c.log"; $script:DL_PARTS = Join-Path $script:SUPPORT 'partial-downloads'
     $script:PACK_DL = Join-Path $script:SUPPORT 'reforge-pack-download'; $script:GAME_DL = Join-Path $script:SUPPORT 'game-download'
     $script:GAME_ORIG = Join-Path $script:SUPPORT 'game-original'; $script:PACK_OFF = Join-Path $script:SUPPORT 'reforge-pack-offer-off'
@@ -226,7 +234,7 @@ function Set-Parts([string]$mode) {
     [IO.File]::WriteAllText("$HERE\downloads.txt", $t); Load-Conf
 }
 Set-Parts 'flaky6'; Use 'pack'; $env:UA_PACK_AUTO = 'yes'; $env:UA_RETRY_AUTO = '2'
-Links-Load; $rc = Pack-Get; Log "RESULT pack_get rc=$rc"
+Pack-LocksOpen; Links-Load; $rc = Pack-Get; Pack-LocksDone; Log "RESULT pack_get rc=$rc"
 $ag = ([regex]::Matches([IO.File]::ReadAllText("$T\pack.log"), 'again: again')).Count
 if ($ag -eq 2 -and (LogHas 'pack' 'does not unpack|not a Reforge pack') -and -not (LogHas 'pack' 'damaged or not the expected')) { Ok 'pack: Try again (twice) carried on, both parts downloaded and SHA-256 checked' } else { Bad "pack: Try again ($ag)" "$T\pack.log" }
 Set-Parts 'flaky99'; Use 'packl'; $env:UA_RETRY_AUTO = ''
@@ -234,12 +242,12 @@ Set-Parts 'flaky99'; Use 'packl'; $env:UA_RETRY_AUTO = ''
 [IO.File]::WriteAllBytes((Part 'packl' 'part1.zip'), [byte[]]([IO.File]::ReadAllBytes("$S\part1.zip")[0..699999]))
 $tag = '"' + (Size "$S\part1.zip").ToString('x') + '-' + (Get-Item "$S\part1.zip").LastWriteTimeUtc.Ticks.ToString('x') + '"'
 [IO.File]::WriteAllText((Part 'packl' 'part1.zip') + '.id', "bytes=1500000 sha256=$P1 tag=$tag`n")
-Links-Load; $rc = Pack-Get; Log "RESULT pack_get rc=$rc"
+Pack-LocksOpen; Links-Load; $rc = Pack-Get; Pack-LocksDone; Log "RESULT pack_get rc=$rc"
 if ((LogHas 'packl' 'again: later') -and (Size (Part 'packl' 'part1.zip')) -eq 700000 -and (LogHas 'packl' '700 KB of 2\.7 MB are already downloaded|700 KB of 3 MB are already downloaded|700 KB of 2 MB are already downloaded')) { Ok 'pack: Not now keeps the partial part; the notice says how much is here' } else { Bad 'pack: Not now' "$T\packl.log" }
 Set-Parts 'ok'; Use 'packo'
 [void][IO.Directory]::CreateDirectory("$T\sup-packo\reforge-pack-download")
 [IO.File]::WriteAllBytes("$T\sup-packo\reforge-pack-download\part1.zip", [byte[]]([IO.File]::ReadAllBytes("$S\part1.zip")[0..599999]))
-Links-Load; $rc = Pack-Get; Log "RESULT pack_get rc=$rc"
+Pack-LocksOpen; Links-Load; $rc = Pack-Get; Pack-LocksDone; Log "RESULT pack_get rc=$rc"
 if ((LogHas 'packo' 'carrying on from 600 KB') -and (Count 'ok part1.zip range=600000 ') -ge 1) { Ok 'pack: a part an older version stopped carries on (Range from 600000)' } else { Bad "pack: older version's part" "$T\packo.log" }
 } finally {
     $srv.Stop()

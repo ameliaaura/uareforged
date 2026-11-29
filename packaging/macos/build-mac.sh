@@ -224,14 +224,15 @@ build_zip() {
     local st="$OUT/zipstage"; rm -rf "$st" "$ZIP"; mkdir -p "$st/UA Reforged"
     # a clean copy: no extended attributes, resource forks or ACLs; signed again after stripping
     ditto --norsrc --noextattr --noacl "$APP" "$st/UA Reforged/$APPNAME.app"
-    cp "$PKGDIR/README-mac.txt" "$st/UA Reforged/README.txt"
+    # the read-me says how to get past the macOS warning, so its name asks to be read first (and it is the zip's first file)
+    cp "$PKGDIR/README-mac.txt" "$st/UA Reforged/READ ME FIRST - how to open on a Mac.txt"
     cp "$ROOT/LICENSE" "$st/UA Reforged/LICENSE-engine-GPL-2.0.txt"
     printf 'Source code (GNU GPL version 2) of this build of the UA Reforged engine, version %s:\n    %s\n' \
         "$VERSION" "$SOURCE_URL" > "$st/UA Reforged/SOURCE.txt"
     sign_app "$st/UA Reforged/$APPNAME.app"
     xattr -cr "$st"
     # one fixed timestamp, normalised modes, no owner ids / extra fields / AppleDouble entries (mkzip.py)
-    python3 "$PKGDIR/mkzip.py" --date "$RELEASE_DATE" "$ZIP" "$st/UA Reforged"
+    python3 "$PKGDIR/mkzip.py" --date "$RELEASE_DATE" --first "READ ME FIRST - how to open on a Mac.txt" "$ZIP" "$st/UA Reforged"
     rm -rf "$st"
     ls -l "$ZIP"; ( cd "$OUT" && shasum -a 256 "$(basename "$ZIP")" | tee "$(basename "$ZIP").sha256" )
 }

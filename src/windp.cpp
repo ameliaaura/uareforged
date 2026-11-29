@@ -547,8 +547,15 @@ size_t NC_STACK_windp::GetCaps(IDVPair *stak)
 
 size_t NC_STACK_windp::LockSession(int *arg)
 {
-    // lock session
-    printf("%s\n", __PRETTY_FUNCTION__);
+    // 1 = closed to new players (game started, or every station taken),
+    // 0 = open again. Without this a player who joins after the start gets
+    // game messages in the lobby and the game stops with an error.
+    if (zhost && arg)
+    {
+        zhost->ShowSession(*arg == 0);
+        printf("[MP-NET] session %s to new players\n", *arg ? "closed" : "open");
+        fflush(stdout);
+    }
     return 0;
 }
 

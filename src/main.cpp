@@ -2,9 +2,11 @@
 #ifdef UA_VR_ENABLED
 #include "vr/vr.h"
 #endif
+#include "import_page.h"
 #include "system/fsmgr.h"
 #include "reforge.h"
 #include "system/system.h"
+#include "dev_input.h"
 #include "env.h"
 #include "system/perf.h"
 
@@ -13,6 +15,9 @@
 #include "system/inpt.h"
 #include "winp.h"
 #include "pad_page.h"
+#ifndef __ANDROID__
+#include "stick_page.h"
+#endif
 #include "wintimer.h"
 
 #include "ade.h"
@@ -48,15 +53,28 @@
 #include "gui/uamsgbox.h"
 #include "gui/uaempty.h"
 #include "system/movie.h"
+#include "look_switch.h"
+#include "newcomer.h"
+#include "cinema_page.h"
 #include "system/inivals.h"
 #include "obj3d.h"
 #include "aituning.h"
 #include "gfxsettings.h"
+#include "app_restart.h"
 #include "game_clock.h"
+#include "save_safety.h"
 #include "test_probes.h"
 #include "usage_stats.h"
 #include <atomic>
 #include "version.h"
+#include "help_link.h"
+#include "url_opener.h"
+#include "report_box.h"
+#include "background_mode.h"
+#include "frame_limit.h"
+#include "frame_pacer.h"
+#include <ctime>
+void yw_UrlOpenFailed(NC_STACK_ypaworld *yw, const std::string &url); // yw_func2.cpp (yw_internal.h)
 
 
 #ifdef _WIN32
@@ -70,6 +88,7 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 #endif
 
 int dword_513638 = 0;
+static bool g_quitSaved = false; // Quit already saved the profile (or the player chose to leave without)
 int dword_51362C = 0;
 int dword_513630 = 0;
 std::string buildDate;
@@ -177,12 +196,7 @@ std::vector<int> AutostartLevels()
 
     const char *lvl = getenv("UA_AUTOSTART_LEVEL");
     if ( !lvl )
-    {
-        // First-launch graphics benchmark (gfxsettings.cpp): one silent level run.
-        if ( GfxSettings::BenchLevelId() > 0 )
-            ids.push_back( GfxSettings::BenchLevelId() );
-        return ids;
-    }
+        return ids;   // the first-launch benchmark is started from the title menu (BenchFromTitle)
 
     std::string v(lvl);
     size_t at = 0;
@@ -211,6 +225,16 @@ void AutostartLevelTimeout()
     {
         const char *v = getenv("UA_AUTOSTART_SECONDS");
         limitMs = (v && v[0]) ? atoi(v) * 1000 : 0;
+    }
+
+    // Esc during the graphics benchmark: the level ends now (left early: the benchmark's own rules decide)
+    if ( GfxSettings::BenchRunning() && LookSwitch::TakeBenchSkip() &&
+         ypaworld->GetLevelInfo().State == TLevelInfo::STATE_PLAYING )
+    {
+        GfxSettings::BenchSkip();   // nothing saved, whatever was measured (left-early rules)
+        ypaworld->GetLevelInfo().State = TLevelInfo::STATE_ABORTED;
+        printf("[SEQ] level %d: benchmark skipped (Esc)\n", ypaworld->GetLevelInfo().LevelID);
+        return;
     }
 
     // The graphics benchmark level ends itself; never any later level.
@@ -290,7 +314,8 @@ int s_statsPresetSeen = -1000; // the GfxSettings preset last told to NotePreset
 const char *StatsPreset()
 {
     GfxSettings::Init();
-    switch ( GfxSettings::GetPreset() )
+    // the look in force: the player's preset, or the look switch's peek (F10)
+    switch ( LookSwitch::PlayerPeek() != GfxSettings::PRESET_NONE ? LookSwitch::PlayerPeek() : GfxSettings::GetPreset() )
     {
     case GfxSettings::PRESET_ORIGINAL: return "original";
     case GfxSettings::PRESET_LOW: return "low";
@@ -325,8 +350,19 @@ void StatsReportCounts(int level)
 }
 
 #if !defined(__ANDROID__)
+static bool s_openOk = true;         // the last StatsOpenUrl result
+static std::string s_openUrl;        // ... and its address
 bool StatsOpenUrl(const std::string &url)
 {
+    s_openUrl = url;
+    s_openOk = false;
+    // test aid: UA_OPEN_URL_FAIL=1 = the system opener reports a failure (the message the player then sees)
+    if ( const char *f = getenv("UA_OPEN_URL_FAIL") )
+        if ( f[0] == '1' )
+        {
+            printf("open url: dev aid UA_OPEN_URL_FAIL: %s not opened\n", url.c_str());
+            return false;
+        }
     // test runs: UA_OPEN_URL_LOG=<file> notes the address instead of opening a browser window
     if ( const char *log = getenv("UA_OPEN_URL_LOG") )
         if ( log[0] )
@@ -336,9 +372,22 @@ bool StatsOpenUrl(const std::string &url)
                 return false;
             fprintf(f, "%s\n", url.c_str());
             fclose(f);
+            s_openOk = true;
             return true;
         }
-    return SDL_OpenURL(url.c_str()) == 0;
+#if defined(__linux__)
+    // SDL_OpenURL runs xdg-open and may report success when it is missing: then show the address instead
+    if ( !UrlOpener::UnixOpenerAvailable(getenv("PATH")) )
+    {
+        printf("open url: no %s on PATH (xdg-utils not installed), %s not opened\n", UrlOpener::kUnixOpener,
+               url.c_str());
+        return false;
+    }
+#endif
+    s_openOk = SDL_OpenURL(url.c_str()) == 0;
+    if ( !s_openOk )
+        printf("open url: the system could not open %s (%s)\n", url.c_str(), SDL_GetError());
+    return s_openOk;
 }
 #endif
 
@@ -383,7 +432,7 @@ void StatsStart()
     }
 #endif
     UsageStats::Launch(StatsPreset(), gpu ? gpu : "", hw);
-    s_statsPresetSeen = GfxSettings::GetPreset();
+    s_statsPresetSeen = GfxSettings::GetPreset(); // no peek before the first mission
     if ( g_statsAudioFailed.load() )
         UsageStats::Error("audio_device_failed");
     StatsReportCounts(-1);
@@ -437,7 +486,8 @@ void StatsLevelEnd(const char *result, bool quitting)
 void StatsTick()
 {
     UsageStats::SessionTick();
-    const int p = GfxSettings::GetPreset();
+    // the player's look: a compare screenshot's two internal switches are not look changes
+    const int p = LookSwitch::PlayerPeek() != GfxSettings::PRESET_NONE ? LookSwitch::PlayerPeek() : GfxSettings::GetPreset();
     if ( p != s_statsPresetSeen )
     {
         s_statsPresetSeen = p;
@@ -477,15 +527,59 @@ void StatsGameplayFrame()
 }
 }
 
+const char *yw_StatsPreset()
+{
+    return StatsPreset();
+}
+
 // "Report a bug" (desktop Options, VR pause menu): the site's form in the browser with a new reference; with
 // stats on also a bug_report event with it. Returns the reference ("" when none could be made).
 std::string StatsReportBug()
 {
     const int level = UsageStats::MissionRunning() && ypaworld ? ypaworld->GetLevelInfo().LevelID : -1;
+#if !defined(__ANDROID__)
+    s_openOk = true;
+    s_openUrl.clear();
+#endif
     const std::string ref = UsageStats::ReportBug(StatsPreset(), level);
+#if !defined(__ANDROID__)
+    if ( !s_openOk )
+    {
+        // the address without its page anchor, for typing
+        std::string shown = s_openUrl;
+        const size_t hash = shown.find('#');
+        if ( hash != std::string::npos )
+            shown.erase(hash);
+        yw_UrlOpenFailed(ypaworld, shown);
+        return ref;
+    }
+#endif
     printf("report a bug: browser opened%s%s\n", ref.empty() ? "" : ", reference ", ref.c_str());
     return ref;
 }
+
+// Help (title, Options, F1, the in-mission "?" after its question): the site's How to play page.
+bool yw_OpenHowToPlay()
+{
+#if defined(__ANDROID__)
+    printf("help: no browser page on this platform (as in 1998)\n");
+    return false;
+#else
+    const bool ok = StatsOpenUrl(HelpLink::kHowToPlayUrl);
+    printf("help: how to play page %s\n", ok ? "handed to the browser" : "could not be opened");
+    if ( !ok )
+        yw_UrlOpenFailed(ypaworld, HelpLink::kHowToPlayUrl);
+    return ok;
+#endif
+}
+
+#if !defined(__ANDROID__)
+// Options > Edit tuning file (yw_func2.cpp): a file or folder handed to the system opener, as Help's address is
+bool yw_OpenSystem(const std::string &target)
+{
+    return StatsOpenUrl(target);
+}
+#endif
 
 // Graphics benchmark bracket: sound and frame cap off while it runs.
 void BenchBracket(bool on)
@@ -499,6 +593,62 @@ void BenchBracket(bool on)
     SFXEngine::SFXe.SetMusicVolume(on ? 0 : userdata.musicVolume);
 }
 
+// Look switch (src/look_switch.h, LookSnapshot): after the mission was reloaded from its snapshot, the
+// loading time is not game time and the keys pressed meanwhile do not count.
+void LookReloadHousekeeping()
+{
+    userdata.ResetInputPeriod = true;
+    s_statsFrameLast = 0; // nor a slow frame in the performance summary
+    Input::Engine.QueryInput(&input_states);
+    input_states.KbdLastHit = Input::KC_NONE;
+    input_states.KbdLastDown = Input::KC_NONE;
+    input_states.HotKeyID = -1;
+}
+
+void yw_NoteLoadFailed();
+
+// in-mission message (the message line, as the look switch's)
+static void MissionMessage(const std::string &txt)
+{
+    yw_arg159 m;
+    m.txt = txt;
+    m.unit = NULL;
+    m.Priority = 100;
+    m.MsgID = 0;
+    ypaworld->ypaworld_func159(&m);
+}
+
+// A saved mission could not be loaded after the running one was taken down (LoadGame cleaned up its half-built
+// level): back to the campaign map with the state from before the mission, as after an aborted mission, and a
+// notice. Returns 0 only when the menu cannot be opened (as before).
+static int BackToMenuAfterFailedLoad(const char *what)
+{
+    ypa_log_out("%s: the saved mission could not be loaded; back to the menu\n", what);
+    printf("UA: %s: the saved mission could not be loaded; back to the menu\n", what);
+    fflush(stdout);
+    ypaworld->_levelInfo.State = TLevelInfo::STATE_ABORTED;
+    ypaworld->DeleteLevel();
+    if ( !ypaworld->LoadSettings("settings.tmp", userdata.UserName, (World::SDF_BUDDY | World::SDF_PROTO | World::SDF_USER), false) )
+        ypa_log_out("Warning: pre-mission state not restored\n");
+    dword_513638 = 0;
+    GameScreenMode = GAME_SCREEN_MODE_UNKNOWN;
+    world_update_arg.TimeStamp = 0;
+    userdata.lastInputEvent = 0;
+    yw_NoteLoadFailed();
+    if ( !ypaworld->OpenGameShell() )
+    {
+        ypa_log_out("GameShell-Error!!!\n");
+        ypaworld->DeinitGameShell();
+        return 0;
+    }
+    GameScreenMode = GAME_SCREEN_MODE_MENU;
+    ypaworld->_levelInfo.State = TLevelInfo::STATE_MENU;
+    Input::Engine.QueryInput(&input_states);
+    return 1;
+}
+
+bool yw_BackgroundPaused();   // yw_game.cpp: the mission is paused because the window is away (IN BACKGROUND)
+
 int ProcessGameplayFrame()
 {
     FFSelfTest();
@@ -509,10 +659,22 @@ int ProcessGameplayFrame()
         static uint64_t last = 0;
         uint64_t now = SDL_GetPerformanceCounter();
         BenchBracket(true);
-        if ( last )
+        // a mission paused because the window is away (IN BACKGROUND) draws the pause screen: not sampled, and the
+        // first frame after it (its time spans the pause) neither
+        static bool skipLogged = false;
+        if ( yw_BackgroundPaused() )
+        {
+            if ( !skipLogged )
+                printf("gfx: benchmark: the mission is paused (window in the background): those frames are not sampled\n");
+            skipLogged = true;
+            now = 0;
+        }
+        else if ( last )
             GfxSettings::BenchFrame( (now - last) * 1000.0 / SDL_GetPerformanceFrequency() );
         last = now;
     }
+
+    DevInput::GameplayFrame(ypaworld); // dev aid UA_GAME_INPUT (inert unless set)
 
     {
         Perf::Scope perfProc(Perf::PROC);
@@ -526,6 +688,13 @@ int ProcessGameplayFrame()
     // After Process(): a gameplay frame resets the level state, so a forced
     // end set before it would be swallowed.
     AutostartLevelTimeout();
+    DevInput::AfterProcess(ypaworld); // dev aid UA_GAME_INPUT save / load (inert unless set)
+
+    // look switch (F10 / Esc menu): a requested switch or the steps of a compare screenshot, between frames
+    if ( ypaworld->GetLevelInfo().State == TLevelInfo::STATE_PLAYING )
+        LookSwitch::Frame(ypaworld);
+    if ( LookSwitch::InterceptMissionExit(ypaworld) )
+        return 1; // a compare's temporary look ended the mission: the checkpoint was put back, the mission goes on
 
     const TLevelInfo &levelInfo = ypaworld->GetLevelInfo();
 
@@ -534,6 +703,14 @@ int ProcessGameplayFrame()
     case TLevelInfo::STATE_COMPLETED:
     case TLevelInfo::STATE_ABORTED:
     {
+        printf("UA: level %d ended (%s) after %u s of mission time\n", levelInfo.LevelID,
+               levelInfo.State == TLevelInfo::STATE_COMPLETED ? "won" : "left",
+               GameClock::DisplaySeconds((uint32_t)ypaworld->_timeStamp, 1024));
+        fflush(stdout);
+        LookSwitch::MissionEnded();
+        Newcomer::MissionEnded(ypaworld);
+        if ( levelInfo.State == TLevelInfo::STATE_COMPLETED )
+            Newcomer::LevelWon(ypaworld, levelInfo.LevelID); // Training Mission 1 won: the title card is done
         StatsLevelEnd(StatsResult(levelInfo.State), false);
         if ( GfxSettings::BenchRunning() )
         {
@@ -543,8 +720,13 @@ int ProcessGameplayFrame()
 
         ypaworld->DeleteLevel();
 
-        if ( dword_513638 || levelInfo.State == TLevelInfo::STATE_ABORTED )
+        // 1998: an aborted / lost mission (and a network game) goes back to the state taken
+        // before it; a practice replay of a won mission always does (save_safety.h)
+        if ( SaveSafety::EndRules(ypaworld->_practiceReplay, levelInfo.State == TLevelInfo::STATE_COMPLETED,
+                                  levelInfo.State == TLevelInfo::STATE_ABORTED, dword_513638 != 0).restorePreMission )
         {
+            if ( ypaworld->_practiceReplay )
+                printf("UA: practice replay of level %d ended: campaign progress back to before it\n", levelInfo.LevelID);
             if ( !ypaworld->LoadSettings("settings.tmp", 
                                          userdata.UserName,
                                          (World::SDF_BUDDY | World::SDF_PROTO | World::SDF_USER),
@@ -614,12 +796,45 @@ int ProcessGameplayFrame()
     case TLevelInfo::STATE_RESTART:
     {
         const int restartLevel = levelInfo.LevelID;
+        // a restart file the game cannot load is refused before the mission is taken down: the mission goes on
+        if ( !ypaworld->_replayFreshRequested &&
+             !UserData::IsLoadableSave( fmt::sprintf("save:%s/%d.rst", userdata.UserName, restartLevel) ) )
+        {
+            ypa_log_out("Restart refused: the restart file cannot be loaded; the mission goes on\n");
+            ypaworld->_levelInfo.State = TLevelInfo::STATE_PLAYING;
+            MissionMessage(Locale::Text::Advanced(Locale::ADV_SAVE_DAMAGED));
+            break;
+        }
+        LookSwitch::MissionEnded();
+        Newcomer::MissionEnded(ypaworld);
         StatsLevelEnd(StatsResult(levelInfo.State), false);
         StatsLevelRequested();
+        const bool fresh = ypaworld->_replayFreshRequested;
         ypaworld->DeleteLevel();
 
-        if ( !ypaworld->LoadGame( fmt::sprintf("save:%s/%d.rst", userdata.UserName, levelInfo.LevelID) ) )
-            ypa_log_out("Warning, load error\n");
+        if ( fresh )
+        {
+            // "Replay from the start" in a won mission (save_safety.h): back to the state
+            // the mission started from, then the level built fresh, as the first time
+            ypaworld->_replayFreshRequested = false;
+            if ( !ypaworld->LoadSettings("settings.tmp", userdata.UserName,
+                                         (World::SDF_BUDDY | World::SDF_PROTO | World::SDF_USER), false) )
+                ypa_log_out("Warning: pre-mission state not restored\n");
+            ypaworld->_forceFreshStart = true;
+            yw_arg161 fr;
+            fr.lvlID = restartLevel;
+            fr.field_4 = 0;
+            printf("UA: level %d: replay from the start\n", restartLevel);
+            fflush(stdout);
+            if ( !ypaworld->ypaworld_func183(&fr) )
+            {
+                ypa_log_out("Sorry, unable to init this level!\n");
+                ypaworld->DeinitGameShell();
+                return 0;
+            }
+        }
+        else if ( !ypaworld->LoadGame( fmt::sprintf("save:%s/%d.rst", userdata.UserName, levelInfo.LevelID) ) )
+            return BackToMenuAfterFailedLoad("Restart");
         StatsLevelBegin(restartLevel);
 
         Input::Engine.QueryInput(&input_states);
@@ -629,7 +844,11 @@ int ProcessGameplayFrame()
     case TLevelInfo::STATE_SAVE:
     {
         if ( !ypaworld->SaveGame( fmt::sprintf("save:%s/%d.sgm", userdata.UserName, 0) ) )
+        {
             ypa_log_out("Warning, Save error\n");
+            // no "game saved" message for a save that failed (the failed-save notice shows)
+            ypaworld->_levelInfo.State = TLevelInfo::STATE_PLAYING;
+        }
 
         Input::Engine.QueryInput(&input_states);
     }
@@ -637,12 +856,24 @@ int ProcessGameplayFrame()
 
     case TLevelInfo::STATE_LOAD:
     {
+        // a mission save the game cannot load (damaged, a 4-byte file) is refused before the running
+        // mission is taken down: the mission goes on (loading it crashed the game)
+        if ( !UserData::IsLoadableSave( fmt::sprintf("save:%s/%d.sgm", userdata.UserName, 0) ) )
+        {
+            ypa_log_out("Load refused: the mission save cannot be loaded; the mission goes on\n");
+            ypaworld->_levelInfo.State = TLevelInfo::STATE_PLAYING;
+            MissionMessage(Locale::Text::Advanced(Locale::ADV_SAVE_DAMAGED));
+            break;
+        }
+        LookSwitch::MissionEnded();
+        Newcomer::MissionEnded(ypaworld);
         StatsLevelEnd(StatsResult(levelInfo.State), false);
         StatsLevelRequested();
         ypaworld->DeleteLevel();
+        ypaworld->ClearWonReplay();
 
         if ( !ypaworld->LoadGame( fmt::sprintf("save:%s/%d.sgm", userdata.UserName, 0) ) )
-            ypa_log_out("Warning, load error\n");
+            return BackToMenuAfterFailedLoad("Load");
         StatsLevelBegin(ypaworld->GetLevelInfo().LevelID);
 
         Input::Engine.QueryInput(&input_states);
@@ -799,6 +1030,7 @@ int ProcessMenuFrame()
     userdata.Input = &input_states;
 
     ypaworld->ProcessGameShell();
+    CinemaPage::DevAid(ypaworld); // dev aid UA_SHOW_CINEMA (inert unless set)
 
     // Dev aid: UA_AUTOSTART_LEVEL=<id> starts that level from the menu with no
     // input, after a short settle delay. Synthetic input never reaches the SDL
@@ -821,11 +1053,41 @@ int ProcessMenuFrame()
                 // UA_SHOW_INPUT=buttons: and the CONTROLLER BUTTONS page on top
                 if ( strstr(si, "buttons") )
                     PadPage::Open(ypaworld, false);
+#ifndef __ANDROID__
+                // UA_SHOW_INPUT=stick: and the STICK AND THROTTLE page on top
+                else if ( strstr(si, "stick") )
+                    StickPage::Open(ypaworld);
+#endif
             }
         }
         else
             showInputWait = 0;
     }
+
+#ifdef UA_TEST_HOOKS
+    // test aid (test builds only): UA_TEST_LANG_SWITCH=<frames>:<language> switches the language after that many
+    // menu frames the way the Language page does (ReloadLanguage), e.g. to a catalogue that is missing
+    {
+        static int langWait = -1;
+        static std::string langName;
+        if ( langWait < 0 )
+        {
+            langWait = 0;
+            if ( const char *v = getenv("UA_TEST_LANG_SWITCH") )
+                if ( const char *c = strchr(v, ':') )
+                {
+                    langWait = atoi(v);
+                    langName = c + 1;
+                }
+        }
+        if ( langWait > 0 && --langWait == 0 )
+        {
+            printf("[SEQ] test aid: language switch to %s\n", langName.c_str());
+            userdata.default_lang_dll = &langName;
+            ypaworld->ReloadLanguage();
+        }
+    }
+#endif
 
     // Dev aid (UI graphics): UA_SHOW_BRIEFING=<level id> opens the single-player
     // campaign map after 200 menu frames and the briefing of that level 150
@@ -866,14 +1128,528 @@ int ProcessMenuFrame()
                 ypaworld->InitBriefing(briefLvl);
             }
         }
+        // UA_SHOW_BRIEFING=<id>,play: 200 frames into the briefing, start the level as Enter does (a mission
+        // started from the campaign map: its end shows the debriefing, unlike UA_AUTOSTART_LEVEL's title start)
+        static int playWait = -1;
+        if ( playWait < 0 )
+        {
+            const char *sb = getenv("UA_SHOW_BRIEFING");
+            playWait = (sb && strstr(sb, "play")) ? 200 : 0;
+        }
+        if ( playWait > 0 && briefWait == 0 && briefLvl > 0 && ypaworld->_levelInfo.State == TLevelInfo::STATE_BRIEFING &&
+             --playWait == 0 )
+        {
+            printf("[SEQ] briefing %d: play (as Enter)\n", briefLvl);
+            fflush(stdout);
+            ypaworld->_briefScreen.Stage = TBriefengScreen::STAGE_PLAYLEVEL;
+        }
+    }
+
+#ifndef __ANDROID__
+    // TV mode's pad pointer in the menus (the Cinema page has its own controller keys)
+    NC_STACK_winp::SetPadPointer(!CinemaPage::IsOpen());
+
+    // Dev aid (screen fit): UA_CLICK_AT=<frame>:<x>:<y>[,...] pushes a real SDL left click
+    // (button down, then up the next frame) at window-unit position x,y on that menu frame,
+    // through the normal event path (high-DPI conversion, frame box, hit-testing). Logs
+    // where it lands. Inert unless set.
+    {
+        static int clickInit = 0;
+        static std::vector<std::array<int, 3>> clicks;
+        static int clickFrame = 0;
+        if ( !clickInit )
+        {
+            clickInit = 1;
+            if ( const char *ca = getenv("UA_CLICK_AT") )
+                for (const char *c = ca; c && *c; )
+                {
+                    int f = 0, x = 0, y = 0;
+                    if ( sscanf(c, "%d:%d:%d", &f, &x, &y) == 3 )
+                        clicks.push_back({f, x, y});
+                    c = strchr(c, ',');
+                    if ( c ) c++;
+                }
+        }
+        // UA_REBUILD_MODES_AT=<frame>: rebuild the resolution list as a display change does
+        // (a second display cannot be attached to a hidden run); Options then logs the selection.
+        static int rebuildAt = getenv("UA_REBUILD_MODES_AT") ? atoi(getenv("UA_REBUILD_MODES_AT")) : -1;
+        if ( rebuildAt > 0 && clicks.empty() )
+            clickFrame++;
+        if ( rebuildAt > 0 && clickFrame == rebuildAt )
+        {
+            GFX::GFXEngine::Instance.RebuildModeList();
+            printf("[MODES] rebuilt at frame %d\n", clickFrame);
+        }
+        if ( !clicks.empty() )
+        {
+            clickFrame++;
+            // 20 frames after each click: which screen is open (did the click do something?)
+            for (const auto &k : clicks)
+                if ( clickFrame == k[0] + 20 )
+                {
+                    printf("[CLICK] frame %d (click at %d,%d +20): screen %d, confirm box %d, options page %d, advanced %d\n",
+                           clickFrame, k[1], k[2], (int)userdata.EnvMode, userdata.confirmMode, userdata.optionsPage,
+                           userdata.confGfxAdvanced ? 1 : 0);
+                    fflush(stdout);
+                }
+            for (const auto &k : clicks)
+                if ( clickFrame == k[0] || clickFrame == k[0] + 1 )
+                {
+                    SDL_Event e;
+                    memset(&e, 0, sizeof(e));
+                    e.type = clickFrame == k[0] ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
+                    SDL_Window *w = SDL_GL_GetCurrentWindow();
+                    e.button.windowID = w ? SDL_GetWindowID(w) : 0;
+                    e.button.button = SDL_BUTTON_LEFT;
+                    e.button.state = clickFrame == k[0] ? SDL_PRESSED : SDL_RELEASED;
+                    e.button.clicks = 1;
+                    e.button.x = k[1];
+                    e.button.y = k[2];
+                    SDL_PushEvent(&e);
+                    if ( clickFrame == k[0] )
+                    {
+                        const Common::Point d = System::WindowToDrawable(Common::Point(k[1], k[2]));
+                        const Common::Point l = GFX::GFXEngine::Instance.ConvertPosTo2DStuff(d);
+                        const Common::Point ws = System::GetWindowSize(), ds = System::GetResolution();
+                        printf("[CLICK] frame %d window %d,%d (window %dx%d) -> drawable %d,%d (drawable %dx%d) -> logical %d,%d\n",
+                               clickFrame, k[1], k[2], ws.x, ws.y, d.x, d.y, ds.x, ds.y, l.x, l.y);
+                        fflush(stdout);
+                    }
+                }
+        }
+    }
+#endif
+
+#ifndef __ANDROID__
+    // Dev aid (Import saves): UA_DROP_AT=<frame>:<folder> pushes a real SDL_DROPFILE of that folder at that menu
+    // frame; UA_TYPE_AT=<frame>:<text> types the text through SDL_TEXTINPUT (one character a frame from that frame)
+    // and presses Enter after it. Both through SDL's own event queue. Inert unless set.
+    {
+        static int init = 0, frame = 0, dropAt = -1, typeAt = -1;
+        static std::string dropPath, typeText;
+        if ( !init )
+        {
+            init = 1;
+            if ( const char *d = getenv("UA_DROP_AT") )
+                if ( const char *c = strchr(d, ':') )
+                {
+                    dropAt = atoi(d);
+                    dropPath = c + 1;
+                }
+            if ( const char *t = getenv("UA_TYPE_AT") )
+                if ( const char *c = strchr(t, ':') )
+                {
+                    typeAt = atoi(t);
+                    typeText = c + 1;
+                }
+        }
+        if ( dropAt > 0 || typeAt > 0 )
+        {
+            frame++;
+            if ( frame == dropAt )
+            {
+                SDL_Event e;
+                SDL_zero(e);
+                e.type = SDL_DROPFILE;
+                e.drop.file = SDL_strdup(dropPath.c_str());
+                SDL_PushEvent(&e);
+                printf("[DROP] folder dropped at menu frame %d\n", frame);
+            }
+            const int k = frame - typeAt;
+            if ( typeAt > 0 && k >= 0 && k < (int)typeText.size() )
+            {
+                SDL_Event e;
+                SDL_zero(e);
+                e.type = SDL_TEXTINPUT;
+                e.text.text[0] = typeText[k];
+                SDL_PushEvent(&e);
+            }
+            else if ( typeAt > 0 && (k == (int)typeText.size() + 2 || k == (int)typeText.size() + 3) )
+            {
+                SDL_Event e;
+                SDL_zero(e);
+                e.type = k == (int)typeText.size() + 2 ? SDL_KEYDOWN : SDL_KEYUP;
+                e.key.state = e.type == SDL_KEYDOWN ? SDL_PRESSED : SDL_RELEASED;
+                e.key.keysym.scancode = SDL_SCANCODE_RETURN;
+                e.key.keysym.sym = SDLK_RETURN;
+                SDL_PushEvent(&e);
+                if ( e.type == SDL_KEYDOWN )
+                    printf("[TYPE] typed %d characters and Enter by menu frame %d\n", (int)typeText.size(), frame);
+            }
+        }
+    }
+#endif
+
+#ifndef __ANDROID__
+    // Dev aid (menu tests): UA_CLICK_ID=<frame>:<button id>[,...] pushes a real SDL left click (down, then up
+    // the next frame) on the centre of that button of the open menu page (Options, its ADVANCED and Display
+    // pages, Input, the confirm box), through the normal event path, wherever the page puts it. Ids 1 / 2 / 3
+    // press Esc / Enter / Down arrow instead (key down, then up). Frames count from the first menu frame. Logs
+    // where it clicked. Inert unless set.
+    {
+        static int idInit = 0;
+        static std::vector<std::array<int, 2>> idClicks;
+        static int idFrame = 0;
+        static Common::Point idWin;
+        if ( !idInit )
+        {
+            idInit = 1;
+            if ( const char *ca = getenv("UA_CLICK_ID") )
+                for (const char *c = ca; c && *c; )
+                {
+                    int f = 0, id = 0;
+                    if ( sscanf(c, "%d:%d", &f, &id) == 2 )
+                        idClicks.push_back({f, id});
+                    c = strchr(c, ',');
+                    if ( c ) c++;
+                }
+        }
+        if ( !idClicks.empty() )
+        {
+            idFrame++;
+            for (const auto &k : idClicks)
+                if ( idFrame == k[0] + 20 )
+                {
+                    printf("[CLICKID] frame %d (id %d +20): screen %d, confirm box %d, options page %d, advanced %d\n",
+                           idFrame, k[1], (int)userdata.EnvMode, userdata.confirmMode, userdata.optionsPage,
+                           userdata.confGfxAdvanced ? 1 : 0);
+                    fflush(stdout);
+                }
+            for (const auto &k : idClicks)
+            {
+                if ( k[1] >= 1 && k[1] <= 3 )
+                {
+                    if ( idFrame == k[0] || idFrame == k[0] + 1 )
+                    {
+                        static const SDL_Keycode keys[3] = {SDLK_ESCAPE, SDLK_RETURN, SDLK_DOWN};
+                        static const SDL_Scancode scans[3] = {SDL_SCANCODE_ESCAPE, SDL_SCANCODE_RETURN, SDL_SCANCODE_DOWN};
+                        SDL_Event e;
+                        memset(&e, 0, sizeof(e));
+                        e.type = idFrame == k[0] ? SDL_KEYDOWN : SDL_KEYUP;
+                        e.key.state = idFrame == k[0] ? SDL_PRESSED : SDL_RELEASED;
+                        e.key.keysym.sym = keys[k[1] - 1];
+                        e.key.keysym.scancode = scans[k[1] - 1];
+                        SDL_PushEvent(&e);
+                        if ( idFrame == k[0] )
+                            printf("[CLICKID] frame %d key %s\n", idFrame, k[1] == 1 ? "Esc" : k[1] == 2 ? "Enter" : "Down");
+                    }
+                    continue;
+                }
+                if ( idFrame == k[0] )
+                {
+                    idWin = Common::Point(-1, -1);
+                    NC_STACK_button *sets[] = {userdata.confirm_button, userdata.gfxadv_button, userdata.video_button,
+                                               userdata.button_input_button, userdata.titel_button};
+                    for (NC_STACK_button *b : sets)
+                    {
+                        if ( !b || !b->visible || idWin.x >= 0 )
+                            continue;
+                        const int i = b->GetIndexByID(k[1]);
+                        if ( i < 0 || (b->field_d8[i].flags & NC_STACK_button::FLAG_DISABLED) )
+                            continue;
+                        const NC_STACK_button::button_str2 &w = b->field_d8[i];
+                        const TileMap *t = GFX::Engine.GetTileset(w.tileset_down);
+                        const int lx = b->getBTN_x() + w.xpos + w.width / 2;
+                        const int ly = b->getBTN_y() + w.ypos + (t ? t->h : 16) / 2;
+                        int bx, by, bw, bh;
+                        GFX::Engine.FrameBox(&bx, &by, &bw, &bh);
+                        const Common::Point lg = GFX::Engine.GetScreenSize(), ds = System::GetResolution(), ws = System::GetWindowSize();
+                        const int dx = bx + (int)((long long)lx * bw / std::max(1, lg.x));
+                        const int dy = by + (int)((long long)ly * bh / std::max(1, lg.y));
+                        idWin = Common::Point((int)((long long)dx * ws.x / std::max(1, ds.x)), (int)((long long)dy * ws.y / std::max(1, ds.y)));
+                        printf("[CLICKID] frame %d button %d at logical %d,%d -> window %d,%d\n", idFrame, k[1], lx, ly, idWin.x, idWin.y);
+                    }
+                    if ( idWin.x < 0 )
+                        printf("[CLICKID] frame %d button %d not on the open page\n", idFrame, k[1]);
+                    fflush(stdout);
+                }
+#ifdef UA_TEST_HOOKS
+                if ( idFrame == k[0] && idWin.x >= 0 )
+                {
+                    // test builds: the pointer moves onto the button first, as before a real click, so the
+                    // page's hover (its tooltip line) follows it and stays there after the click
+                    SDL_Event m;
+                    memset(&m, 0, sizeof(m));
+                    m.type = SDL_MOUSEMOTION;
+                    SDL_Window *mw = SDL_GL_GetCurrentWindow();
+                    m.motion.windowID = mw ? SDL_GetWindowID(mw) : 0;
+                    m.motion.x = idWin.x;
+                    m.motion.y = idWin.y;
+                    SDL_PushEvent(&m);
+                }
+#endif
+                if ( (idFrame == k[0] || idFrame == k[0] + 1) && idWin.x >= 0 )
+                {
+                    SDL_Event e;
+                    memset(&e, 0, sizeof(e));
+                    e.type = idFrame == k[0] ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
+                    SDL_Window *win = SDL_GL_GetCurrentWindow();
+                    e.button.windowID = win ? SDL_GetWindowID(win) : 0;
+                    e.button.button = SDL_BUTTON_LEFT;
+                    e.button.state = idFrame == k[0] ? SDL_PRESSED : SDL_RELEASED;
+                    e.button.clicks = 1;
+                    e.button.x = idWin.x;
+                    e.button.y = idWin.y;
+                    SDL_PushEvent(&e);
+                }
+            }
+        }
+    }
+#endif
+
+    // Dev aid (Help): UA_HELP_TITLE=<frames> presses the title screen's Help after that many shell
+    // frames (as the button's click does: the next shell frame opens the page). Inert unless set.
+    {
+        static int helpWait = -2;
+        if ( helpWait == -2 )
+        {
+            const char *h = getenv("UA_HELP_TITLE");
+            helpWait = (h && h[0]) ? atoi(h) : -1;
+        }
+        if ( helpWait > 0 && ypaworld && userdata.EnvMode == ENVMODE_TITLE && --helpWait == 0 )
+        {
+            ypaworld->_helpURL = Locale::Text::Help(Locale::HELP_MAIN);
+            printf("help: dev aid UA_HELP_TITLE pressed the title Help\n");
+        }
+    }
+
+    // Dev aid (profiles): UA_PROFILE_SEQ=<op>,<op>... runs the Save/Load page's own functions one by one, each once
+    // the shell is idle (a menu up, no level, no box) for 60 frames: new:<name> (NEW GAME as <name>), load:<name>,
+    // delete:<name> (the DELETE row; logs whether the folder went and the list changed), save:<name> (SAVE under
+    // that name: a new name copies the profile), import:<folder> (Import saves from that folder: every importable
+    // profile), savepage (opens the Save/Load page; must be the last op), importpage:<folder> (the page with Import
+    // saves open on that folder; last op), resume (LOAD MISSION on the campaign map, confirmed; LoadGame logs the level
+    // and the game time it loaded at), play:<level> (its briefing,
+    // started as Enter after 200 frames). A debriefing is left after 400 frames (as its Esc). A first item
+    // @<frames> waits that many shell frames before the first op (after other dev aids). Inert unless set.
+    {
+        static std::vector<std::string> ops;
+        static size_t next = 0;
+        static int idle = 0, playWait = 0, debrief = 0, init = 0, startWait = 0;
+        if ( !init )
+        {
+            init = 1;
+            if ( const char *v = getenv("UA_PROFILE_SEQ") )
+            {
+                std::string all = v;
+                for (size_t p = 0; p <= all.size(); )
+                {
+                    const size_t c = all.find(',', p);
+                    const std::string op = all.substr(p, c == std::string::npos ? std::string::npos : c - p);
+                    if ( !op.empty() && op[0] == '@' )
+                        startWait = atoi(op.c_str() + 1);
+                    else if ( !op.empty() )
+                        ops.push_back(op);
+                    if ( c == std::string::npos )
+                        break;
+                    p = c + 1;
+                }
+            }
+        }
+        TLevelInfo &li = ypaworld->GetLevelInfo();
+        if ( !ops.empty() && li.State == TLevelInfo::STATE_DEBRIEFING && ++debrief == 400 )
+        {
+            printf("[SEQ] profile seq: leave the debriefing\n");
+            ypaworld->_briefScreen.Stage = TBriefengScreen::STAGE_CANCEL;
+        }
+        if ( li.State != TLevelInfo::STATE_DEBRIEFING )
+            debrief = 0;
+        if ( playWait > 0 && li.State == TLevelInfo::STATE_BRIEFING && --playWait == 0 )
+        {
+            printf("[SEQ] profile seq: briefing: play (as Enter)\n");
+            ypaworld->_briefScreen.Stage = TBriefengScreen::STAGE_PLAYLEVEL;
+        }
+        const bool shellIdle = li.State == TLevelInfo::STATE_MENU && !userdata.confirmMode && !playWait &&
+                               userdata.envAction.action == EnvAction::ACTION_NONE &&
+                               (userdata.EnvMode == ENVMODE_TITLE || userdata.EnvMode == ENVMODE_SINGLEPLAY);
+        idle = shellIdle ? idle + 1 : 0;
+        if ( startWait > 0 )
+        {
+            startWait--;
+            idle = 0;
+        }
+        if ( next < ops.size() && idle >= 60 )
+        {
+            idle = 0;
+            const std::string op = ops[next++];
+            const size_t colon = op.find(':');
+            const std::string what = op.substr(0, colon), arg = colon == std::string::npos ? "" : op.substr(colon + 1);
+            int index = 0, i = 1;
+            for (const auto &pr : userdata.profiles)
+            {
+                if ( !StriCmp(pr.name, arg) )
+                    index = i;
+                i++;
+            }
+            printf("[SEQ] profile seq: %s (profile now %s)\n", op.c_str(), userdata.UserName.c_str());
+            if ( what == "new" )
+            {
+                userdata.userNameDir = arg;
+                userdata.diskListActiveElement = 0;
+                userdata.sb_0x46cdf8();
+            }
+            else if ( what == "load" && index )
+            {
+                userdata.diskListActiveElement = index;
+                userdata.sub_46C914();
+                // what the campaign map shows for it: missions won, missions open, play time, a mission save
+                int won = 0, open = 0;
+                for (const TMapRegionInfo &m : ypaworld->_globalMapRegions.MapRegions)
+                {
+                    won += m.Status == TMapRegionInfo::STATUS_COMPLETED;
+                    open += m.Status == TMapRegionInfo::STATUS_ENABLED;
+                }
+                printf("[SEQ] profile %s loaded: %d missions won, %d open, play time %d, mission save %s\n", arg.c_str(), won, open,
+                       ypaworld->_playersStats[1].ElapsedTime, UserData::IsHasSGM(arg, 0) ? "yes" : "no");
+            }
+            else if ( what == "resume" && userdata.EnvMode == ENVMODE_SINGLEPLAY )
+            {
+                // LOAD MISSION on the campaign map, confirmed (the confirm box's own steps)
+                if ( UserData::IsHasSGM(userdata.UserName, 0) )
+                {
+                    userdata.sgmSaveExist = 0;
+                    ypaworld->_isNetGame = false;
+                    userdata.sub_bar_button->HideScreen();
+                    userdata.envAction.action = EnvAction::ACTION_LOAD;
+                    userdata.envAction.params[0] = 0;
+                }
+                else
+                    printf("[SEQ] profile seq: no mission save to resume for %s\n", userdata.UserName.c_str());
+            }
+            else if ( what == "save" )
+            {
+                // SAVE under <name> (the Save page's own function; a new name makes a copy of the profile)
+                userdata.userNameDir = arg;
+                userdata.diskListActiveElement = index;
+                userdata.sb_0x46ca74();
+            }
+            else if ( what == "delete" && index )
+            {
+                userdata.diskListActiveElement = index;
+                userdata.userNameDir = arg;
+                userdata.sub_46C748();
+                bool listed = false;
+                for (const auto &pr : userdata.profiles)
+                    listed = listed || !StriCmp(pr.name, arg);
+                FSMgr::iNode *n = FSMgr::iDir::findNode(correctSeparatorAndExt(Common::Env.ApplyPrefix("save:" + arg)));
+                printf("[SEQ] profile seq: after delete %s: folder %s, %s\n", arg.c_str(), n ? "STILL THERE" : "gone",
+                       listed ? "still listed" : "not listed");
+            }
+            else if ( what == "import" )
+            {
+                // Import saves (import_page.h) from the folder <arg>: every importable profile, as IMPORT does
+                ImportPage::DevImport(&userdata, arg);
+            }
+            else if ( what == "savepage" && userdata.EnvMode == ENVMODE_TITLE )
+            {
+                // the Save/Load page, as its title button opens it (clicks / screenshots follow with UA_CLICK_AT)
+                userdata.ShowSaveLoadMenu();
+            }
+            else if ( what == "importpage" && userdata.EnvMode == ENVMODE_TITLE )
+            {
+                // the Save/Load page with Import saves open, looking in the folder <arg> (as typed + Enter)
+                userdata.ShowSaveLoadMenu();
+                ImportPage::DevShow(&userdata, arg);
+            }
+#ifdef UA_TEST_HOOKS
+            else if ( what == "loadfuzz" )
+            {
+                // TEST ONLY: every file in SAVE/<arg>, in name order: the Load Mission check, then the loader itself
+                // (also for the files the check refuses), the level taken down after each. One line before each
+                // load (a crash names its file) and one after; the game ends after the last.
+                userdata.SaveSettings();
+                ypaworld->CloseGameShell();
+                std::vector<std::string> names;
+                FSMgr::DirIter dir = uaOpenDir("save:" + arg);
+                FSMgr::iNode *nd;
+                while ( dir && dir.getNext(&nd) )
+                    if ( nd->getType() == FSMgr::iNode::NTYPE_FILE )
+                        names.push_back(nd->getName());
+                std::sort(names.begin(), names.end());
+                int checkOk = 0, loaded = 0;
+                for (const std::string &n : names)
+                {
+                    const std::string path = "save:" + arg + "/" + n;
+                    printf("[FUZZ] try %s\n", n.c_str());
+                    fflush(stdout);
+                    const bool ck = UserData::IsLoadableSave(path);
+                    const bool ld = ypaworld->LoadGame(path) != 0;
+                    if ( ld )
+                        ypaworld->DeleteLevel();
+                    checkOk += ck;
+                    loaded += ld;
+                    printf("[FUZZ] %s check=%s loader=%s\n", n.c_str(), ck ? "ok" : "refused", ld ? "loaded" : "refused");
+                    fflush(stdout);
+                }
+                printf("[FUZZ] done: %d files, check ok %d, loaded %d\n", (int)names.size(), checkOk, loaded);
+                fflush(stdout);
+                exit(0);
+            }
+#endif
+            else if ( what == "play" && userdata.EnvMode == ENVMODE_SINGLEPLAY )
+            {
+                ypaworld->InitBriefing(atoi(arg.c_str()));
+                playWait = 200;
+            }
+            else
+                printf("[SEQ] profile seq: %s not possible here\n", op.c_str());
+            printf("[SEQ] profile seq: done %s (profile now %s)\n", op.c_str(), userdata.UserName.c_str());
+        }
+    }
+
+    // Dev aid (Help key): UA_KEY_F1_AT=<menu frame>[,<frame>...] pushes a real F1 keydown through SDL's event
+    // path at those shell frames, followed by an auto-repeat keydown (must be ignored) and the keyup.
+    {
+        static std::vector<int> at;
+        static int frame = 0, init = 0;
+        if ( !init )
+        {
+            init = 1;
+            if ( const char *v = getenv("UA_KEY_F1_AT") )
+                for (const char *c = v; c && *c; )
+                {
+                    if ( atoi(c) > 0 )
+                        at.push_back(atoi(c));
+                    c = strchr(c, ',');
+                    if ( c ) c++;
+                }
+        }
+        if ( !at.empty() )
+        {
+            frame++;
+            for (int f : at)
+            {
+                SDL_Event e;
+                SDL_zero(e);
+                e.key.keysym.scancode = SDL_SCANCODE_F1;
+                e.key.keysym.sym = SDLK_F1;
+                if ( frame == f || frame == f + 1 )
+                {
+                    e.type = SDL_KEYDOWN;
+                    e.key.state = SDL_PRESSED;
+                    e.key.repeat = frame == f + 1; // the second one is an auto-repeat
+                    SDL_PushEvent(&e);
+                    printf("[KEY] F1 %s pushed at shell frame %d\n", e.key.repeat ? "repeat" : "keydown", frame);
+                }
+                else if ( frame == f + 2 )
+                {
+                    e.type = SDL_KEYUP;
+                    e.key.state = SDL_RELEASED;
+                    SDL_PushEvent(&e);
+                }
+            }
+        }
     }
 
     // Dev aid (graphics settings): UA_SHOW_OPTIONS=1 opens Options after 200
     // menu frames (menu screenshots); =<code>,<code>,... then plays Graphics-row
-    // clicks (1142 preset, 1143 feature, 1144 level, 1145 Original, 1146 Skies) one per 30
-    // frames, 1124 = OK, 1125 = Cancel, 1240 = SEND ANONYMOUS USAGE STATS. UA_SHOW_OPTIONS_AFTER=N waits until N
+    // clicks (1142 LOOK, 1245 QUALITY, 1143 ADVANCED, 1401.. ADVANCED rows, 1453 reset, 1454 BACK, 1455 its Display
+    // and compatibility page, 1246 that page's Advanced graphics, 1247 its Back, 1147 Aspect,
+    // 1148 Interface size, 1290 TV mode, 1295 SCREEN SYNC, 1296 FRAME RATE LIMIT, 1297 IN BACKGROUND, 1298 MONITOR) one per 30
+    // frames, 1124 = OK, 1125 = Cancel, 1240 = SEND ANONYMOUS USAGE STATS, 1294 = Enemy commanders, 1456 = Edit tuning file (Display and compatibility). UA_SHOW_OPTIONS_AFTER=N waits until N
     // autostart levels were played (runtime-switch tests); autostart waits for
-    // the clicks. Inert unless set.
+    // the clicks. Inert unless set. Test builds: UA_SHOW_OPTIONS_EVERY=1 plays the same clicks again on the title
+    // after every autostart level (an Options change before each mission: the interface-switch cycle runs).
     static bool optPending = false;
     static size_t optAfter = 0;
     {
@@ -881,6 +1657,23 @@ int ProcessMenuFrame()
         static std::vector<int> optCodes;
         static size_t optNext = 0;
         static bool opened = false;
+#ifdef UA_TEST_HOOKS
+        {
+            static const bool every = getenv("UA_SHOW_OPTIONS_EVERY") && atoi(getenv("UA_SHOW_OPTIONS_EVERY")) > 0;
+            static size_t armedAt = 0;
+            if ( every && optWait == 0 && !optPending && !optCodes.empty() && autostartNext > armedAt &&
+                 userdata.EnvMode == ENVMODE_TITLE && !userdata.confirmMode && userdata.envAction.action == EnvAction::ACTION_NONE )
+            {
+                armedAt = autostartNext;
+                optNext = 0;
+                opened = false;
+                optPending = true;
+                optWait = 60;
+                printf("[SEQ] options clicks again before level %d of the list\n", (int)autostartNext + 1);
+                fflush(stdout);
+            }
+        }
+#endif
         if ( optWait < 0 )
         {
             optWait = 0;
@@ -905,7 +1698,11 @@ int ProcessMenuFrame()
         }
         if ( optPending && autostartNext >= optAfter && optWait > 0 && --optWait == 0 )
         {
-            if ( !opened && userdata.EnvMode != ENVMODE_SETTINGS )
+            // UA_SHOW_OPTIONS=input opens the Input page instead (its invert rows; no codes)
+            static const bool inputPage = getenv("UA_SHOW_OPTIONS") && !strcmp(getenv("UA_SHOW_OPTIONS"), "input");
+            if ( !opened && inputPage )
+                userdata.ShowInputSettings();
+            else if ( !opened && userdata.EnvMode != ENVMODE_SETTINGS )
                 userdata.ShowOptionsMenu();
             opened = true;
             if ( optNext < optCodes.size() )
@@ -913,7 +1710,7 @@ int ProcessMenuFrame()
                 int code = optCodes[optNext++];
                 printf("[SEQ] options code %d\n", code);
                 fflush(stdout);
-                if ( code >= 1142 && code <= 1146 )
+                if ( (code >= 1142 && code <= 1149) || code == 1245 || code == 1246 || code == 1247 || code == 1290 || code == 1295 || code == 1296 || code == 1297 || code == 1298 || (code >= 1401 && code <= 1455) )
                     userdata.GfxMenuCode(code);
                 else if ( code == 1124 )
                     userdata.sb_0x46aa8c();
@@ -924,8 +1721,14 @@ int ProcessMenuFrame()
                     yw_UsageStatsToggle();
                     userdata.video_button->SetText(1240, yw_UsageStatsCaption());
                 }
-                else if ( code == 1241 ) // REPORT A BUG
-                    StatsReportBug();
+                else if ( code == 1241 ) // REPORT A BUG: the report box (the browser form where it cannot open)
+                {
+                    ReportBox::Open(ypaworld, "options");
+                    if ( !ReportBox::IsOpen() )
+                        StatsReportBug();
+                }
+                else if ( code == 1294 || code == 1456 ) // Enemy commanders (src/options_layout.h ID_CMDR) / Edit tuning file
+                    userdata.CommanderCode(code);
                 optWait = 30;
             }
             else
@@ -958,8 +1761,103 @@ int ProcessMenuFrame()
     if ( userdata.envAction.action == EnvAction::ACTION_NONE )
         userdata.MpAutoDrive();
 
+    // First-launch graphics benchmark (gfxsettings.cpp): one silent level run, started from the title menu once the
+    // look is chosen (the first-start look choice comes first; the benchmark measures that look's quality)
+    {
+        static int titleFrames = 0;
+        titleFrames = (userdata.EnvMode == ENVMODE_TITLE && !userdata.confirmMode) ? titleFrames + 1 : 0;
+        if ( titleFrames >= 60 && userdata.envAction.action == EnvAction::ACTION_NONE && !AppRestart::Requested() &&
+             getenv("UA_AUTOSTART_LEVEL") == nullptr )
+        {
+            const int id = GfxSettings::BenchTake();
+            if ( id > 0 )
+            {
+                printf("[SEQ] graphics benchmark: level %d\n", id);
+                fflush(stdout);
+                userdata.envAction.action = EnvAction::ACTION_PLAY;
+                userdata.envAction.params[0] = id;
+                userdata.envAction.params[1] = id;
+            }
+        }
+    }
+
+    // Dev aid: UA_QUIT_AT_TITLE=<frames>: after every UA_AUTOSTART_LEVEL level was played, quit through the normal
+    // Exit path once back on the title for that many frames (clean-quit checks). Inert unless set.
+    {
+        static int quitWait = -2;
+        if ( quitWait == -2 )
+        {
+            const char *q = getenv("UA_QUIT_AT_TITLE");
+            quitWait = (q && q[0]) ? atoi(q) : -1;
+        }
+        if ( quitWait > 0 && !AutostartLevels().empty() && autostartNext >= AutostartLevels().size() &&
+             userdata.EnvMode == ENVMODE_TITLE && userdata.envAction.action == EnvAction::ACTION_NONE && --quitWait == 0 )
+        {
+            printf("[SEQ] dev aid UA_QUIT_AT_TITLE: quit\n");
+            userdata.envAction.action = EnvAction::ACTION_QUIT;
+        }
+    }
+
+    // RESTART NOW (app_restart.h): leave through the normal quit (the profile is saved) once back in the menu
+    if ( AppRestart::Requested() && userdata.envAction.action == EnvAction::ACTION_NONE )
+        userdata.envAction.action = EnvAction::ACTION_QUIT;
+
+    // a mission kept for a restart (LookSnapshot::WriteResume): it comes back once the player's profile is up, on a
+    // normal desktop start only (a harness run or a VR session in the same folder neither loads nor consumes it)
+    static bool resumeLoad = false;
+    static const bool resumeStart = []() {
+        for (const char *k : {"UA_AUTOSTART_LEVEL", "UA_SHOW_OPTIONS", "UA_SHOW_INPUT", "UA_SHOW_BRIEFING", "UA_SHOW_CINEMA", "UA_VR"})
+            if ( getenv(k) && getenv(k)[0] )
+            {
+                printf("restart: %s set: a kept mission is left for a normal start\n", k);
+                return false;
+            }
+        return true;
+    }();
+    if ( userdata.envAction.action == EnvAction::ACTION_NONE && !AppRestart::Requested() && resumeStart &&
+#ifdef UA_VR_ENABLED
+         !VR::Active() &&
+#endif
+         LookSnapshot::ResumePending(userdata.UserName) )
+    {
+        resumeLoad = true;
+        // loaded as the campaign map's Load does (from the single-player screen), so the mission's end shows the
+        // debriefing and the map again, as it would have without the restart (from the title it skipped both)
+        if ( userdata.EnvMode == ENVMODE_TITLE )
+        {
+            userdata.titel_button->HideScreen();
+            userdata.sub_bar_button->ShowScreen();
+            userdata.EnvMode = ENVMODE_SINGLEPLAY;
+        }
+        userdata.envAction.action = EnvAction::ACTION_LOAD;
+    }
+
     if ( userdata.envAction.action == EnvAction::ACTION_QUIT )
+    {
+#ifndef __ANDROID__
+        // save while the menu is still up: if it fails the player sees why and can fix it
+        // and Quit again (saving again) or Quit again within the notice to leave without it
+        const bool saved = userdata.SaveSettings();
+        if ( !saved && AppRestart::Requested() )
+        {
+            // RESTART NOW, but the profile could not be saved: no restart (it would start from the old profile); the
+            // player stays in the game with the saving-failed notice, and a later Quit asks as usual
+            AppRestart::Cancel();
+            ypa_log_out("Restart: the profile could not be saved; restart cancelled, staying in the menu\n");
+            userdata.envAction.action = EnvAction::ACTION_NONE;
+            return 1;
+        }
+        if ( !saved && !SaveSafety::QuitRetryPending(SDL_GetTicks()) )
+        {
+            SaveSafety::ArmQuitRetry(SDL_GetTicks());
+            ypa_log_out("Quit: the profile could not be saved; staying in the menu (Quit again to leave anyway)\n");
+            userdata.envAction.action = EnvAction::ACTION_NONE;
+            return 1;
+        }
+        g_quitSaved = true;   // nothing more to save on the way out
+#endif
         return 0;
+    }
     else if ( userdata.envAction.action == EnvAction::ACTION_PLAY )
     {
         StatsLevelRequested();
@@ -970,6 +1868,7 @@ int ProcessMenuFrame()
 
         if ( !userdata.SaveBuildProtoState() )
             return 0;
+        dword_513638 = 0; // single player: the snapshot is restored only when this mission is aborted
 
         yw_arg161 v22;
         v22.lvlID = userdata.envAction.params[0];
@@ -999,11 +1898,21 @@ int ProcessMenuFrame()
 
         if ( !userdata.SaveBuildProtoState() )
             return 0;
+        dword_513638 = 0; // as above: only an abort of this mission restores the snapshot
 
-        if ( !ypaworld->LoadGame( fmt::sprintf("save:%s/%d.sgm", userdata.UserName, 0) ) )
+        ypaworld->ClearWonReplay();
+        const bool resume = resumeLoad;
+        resumeLoad = false;
+        if ( resume ? !LookSnapshot::LoadResume(ypaworld) : !ypaworld->LoadGame( fmt::sprintf("save:%s/%d.sgm", userdata.UserName, 0) ) )
         {
             ypa_log_out("Error while loading level (level %d, User %s\n", a4.LevelID, userdata.UserName.c_str());
 
+            if ( !resume )
+            {
+                // a damaged mission save (LoadGame took its half-built level down): the menu comes back
+                userdata.envAction.action = EnvAction::ACTION_NONE;
+                return BackToMenuAfterFailedLoad("Load Mission");
+            }
             ypaworld->DeinitGameShell();
             return 0;
         }
@@ -1068,6 +1977,14 @@ int ProcessMenuFrame()
         else
         {
             ypa_log_out("Sorry, unable to init player!\n");
+            // the demo never ran: put back the state taken for it and drop its restore flag,
+            // so a later mission's win is not rolled back to it
+            if ( dword_513638 )
+            {
+                ypaworld->LoadSettings("settings.tmp", userdata.UserName,
+                                       (World::SDF_BUDDY | World::SDF_PROTO | World::SDF_USER), false);
+                dword_513638 = 0;
+            }
             world_update_arg.TimeStamp = 0;
             userdata.lastInputEvent = 0;
 
@@ -1142,8 +2059,13 @@ int ProcessNextFrame()
     world_update_arg.TimeStamp += input_states.Period;
     
 
-    // If mouse captured, enable releative mouse control
-    if (ypaworld->_mouseGrabbed)
+#if !defined(__ANDROID__)
+    // Send Feedback (src/report_box.h): its key opens it; while it is open the frame's input is the box's
+    ReportBox::Frame(ypaworld, &input_states, GameScreenMode == GAME_SCREEN_MODE_MENU, GameScreenMode == GAME_SCREEN_MODE_GAME);
+#endif
+
+    // If mouse captured, enable releative mouse control (not while the report box is open: the pointer is needed)
+    if (ypaworld->_mouseGrabbed && !ReportBox::IsOpen())
         System::SetReleativeMouse(true);
     else
         System::SetReleativeMouse(false);
@@ -1262,6 +2184,14 @@ int WinMain__sub0__sub0()
     Common::Env.AddGlobalIniKey("input.button[23] = winp:joyb7");
 
     audio_inited = SFXEngine::SFXe.init();
+#if UA_BACKGROUND_ROW
+    {
+        // IN BACKGROUND (src/background_mode.h): the window's changes mute (yw_game.cpp)
+        void yw_BackgroundChanged(bool background);
+        System::SetBackgroundHook(yw_BackgroundChanged);
+        System::BackgroundSetting();   // read and logged once
+    }
+#endif
     input_inited = Input::Engine.Init();
     tform_inited = TF::Engine.Init();
 
@@ -1372,7 +2302,8 @@ void sub_4113E8()
         }
         else if ( GameScreenMode == GAME_SCREEN_MODE_MENU )
         {
-            userdata.SaveSettings();
+            if ( !g_quitSaved )
+                userdata.SaveSettings();
             ypaworld->CloseGameShell();
             ypaworld->DeinitGameShell();
         }
@@ -1393,6 +2324,10 @@ int WinMain__sub0__sub1()
     ypaworld = Nucleus::CInit<NC_STACK_ypaworld>( { {NC_STACK_ypaworld::YW_ATT_BUILD_DATE, std::string(buildDate)} } );
     
     Gui::UA::yw = ypaworld;
+#ifndef __ANDROID__
+    // "Enable Joystick" off silences the sticks too (src/winp.cpp CheckSticks)
+    NC_STACK_winp::SetJoystickOffQuery([]() { return ypaworld && (ypaworld->_preferences & World::PREF_JOYDISABLE) != 0; });
+#endif
     
     if ( !ypaworld )
     {
@@ -1493,6 +2428,48 @@ int WinMain__sub0()
     return 0;
 }
 
+#ifndef __ANDROID__
+// The frame cap's clock (src/frame_pacer.h): the performance counter in ms; sleeps of any length where the
+// system has them (nanosleep), whole milliseconds on Windows (SDL_Delay).
+struct PaceClock
+{
+    double k = 1000.0 / SDL_GetPerformanceFrequency();   // ms per counter tick
+#ifdef UA_TEST_HOOKS
+    double asked = 0, longest = 0;                        // test builds' [FPS] line
+#endif
+    double Now() { return SDL_GetPerformanceCounter() * k; }
+    void SleepMs(double ms)
+    {
+#ifdef UA_TEST_HOOKS
+        const double t0 = Now();
+        asked += ms;
+#endif
+#ifdef _WIN32
+        SDL_Delay((uint32_t)ms);
+#else
+        struct timespec ts;
+        ts.tv_sec = (time_t)(ms / 1000.0);
+        ts.tv_nsec = (long)((ms - ts.tv_sec * 1000.0) * 1000000.0);
+        nanosleep(&ts, NULL);
+#endif
+#ifdef UA_TEST_HOOKS
+        longest = std::max(longest, Now() - t0);
+#endif
+    }
+    void GiveWay() { SDL_Delay(0); }
+};
+
+// UA_PACE_LOG: seconds between pacing summary lines (unset = none; empty, 0 or not a number = 5; at least 1)
+static double PaceLogSeconds()
+{
+    const char *e = getenv("UA_PACE_LOG");
+    if ( !e )
+        return 0;
+    const double s = atof(e);
+    return s > 0 ? std::max(1.0, s) : 5.0;
+}
+#endif
+
 uint32_t maxTicks = 1000/60; // init on 60FPS
 
 #ifdef __ANDROID__
@@ -1505,15 +2482,18 @@ int main(int argc, char *argv[])
 {
 #ifdef _WIN32
     // Windows: the launcher pipes the console output into engine.log; unbuffered, so nothing is lost on a crash.
+    // (No _IOLBF here: the Windows C runtime treats it as full buffering, which held back the last lines.)
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
-#endif
+#else
     // Line-buffer stdout/stderr so logs are visible when redirected to a file
     setvbuf(stdout, NULL, _IOLBF, 0);
     setvbuf(stderr, NULL, _IOLBF, 0);
+#endif
 
     for(int i = 0; i < argc; ++i)
         System::AddCmdLine( std::string(argv[i]) );
+    AppRestart::SaveArgs(argc, argv);
 
     System::IniConf::Init();
 
@@ -1594,6 +2574,37 @@ int main(int argc, char *argv[])
 
     while ( true )
     {
+#ifdef UA_TEST_HOOKS
+        // test builds: UA_TEST_FPS_LOG=1 prints the frames really run every two seconds (a hidden window is never
+        // synced, so this is the frame cap at work wherever a frame costs less than the cap allows), with the time per
+        // frame spent working (frame + events, the swap included), in the swap, asked of the sleep and really slept,
+        // and the frames that started late (more than a period behind: the pacing starts afresh)
+        static const bool fpsLog = getenv("UA_TEST_FPS_LOG") != NULL;
+        static uint64_t tWork = 0, tSleepAsk = 0, tSleepGot = 0, tSwap = 0, tYield = 0, tMaxSleep = 0;
+        static uint32_t nLate = 0, nSleeps = 0, nYields = 0;
+        {
+            static uint32_t fpsT0 = 0, fpsN = 0;
+            if ( fpsLog )
+            {
+                const uint32_t t = SDL_GetTicks();
+                tSwap += System::TestTakeSwapTicks();
+                if ( !fpsT0 )
+                    fpsT0 = t;
+                else if ( ++fpsN, t - fpsT0 >= 2000 )
+                {
+                    const double ms = 1000.0 / SDL_GetPerformanceFrequency() / fpsN;
+                    printf("[FPS] %u frames in %u ms = %.1f fps (cap %u); per frame: work %.2f ms (swap %.2f), sleep asked %.2f ms, "
+                           "slept %.2f ms (of it yields %.2f ms); %u sleeps, %u yields, longest sleep %.1f ms; %u late\n", fpsN, t - fpsT0,
+                           fpsN * 1000.0 / (t - fpsT0), GFX::Engine.FpsMaxHz, tWork * ms, tSwap * ms, tSleepAsk * ms, tSleepGot * ms,
+                           tYield * ms, nSleeps, nYields, tMaxSleep * 1000.0 / SDL_GetPerformanceFrequency(), nLate);
+                    fpsT0 = t;
+                    fpsN = 0;
+                    tWork = tSleepAsk = tSleepGot = tSwap = tYield = tMaxSleep = 0;
+                    nLate = nSleeps = nYields = 0;
+                }
+            }
+        }
+#endif
 
         if (GFX::Engine.FpsMaxTicks == 0)
         {
@@ -1618,36 +2629,77 @@ int main(int argc, char *argv[])
         {
             // Desktop frame cap on the performance counter (sub-millisecond): exactly FpsMaxHz
             // frames per second (the whole-ms FpsMaxTicks gave 166 fps for 144 Hz, 125 for 120).
-            // Deadlines advance by one period, so short and long frames average out; more than a
-            // frame behind (a hitch, a load) starts afresh instead of running fast to catch up.
+            // The wait: src/frame_pacer.h (short sleeps, a learnt yield tail, sleeps stretched by the
+            // system allowed for). With screen sync on the swap waits for the refresh as well.
+#ifdef UA_TEST_HOOKS
+            const uint64_t workStart = SDL_GetPerformanceCounter();
+#endif
             if ( !ProcessNextFrame() )
                 break;
 
             if ( System::ProcessEvents() )
                 break;
 
-            static uint64_t nextFrame = 0;
-            const uint64_t freq = SDL_GetPerformanceFrequency();
-            const uint64_t hz = GFX::Engine.FpsMaxHz ? GFX::Engine.FpsMaxHz : 60;
-            const uint64_t period = freq / hz;
-            uint64_t now = SDL_GetPerformanceCounter();
-            nextFrame += period;
-            if ( now >= nextFrame + period || nextFrame > now + 2 * period )
-                nextFrame = now;              // behind by a frame or more (or a stale deadline)
-            else
+            static PaceClock clock;
+            static FramePacer::Pacer pacer;
+            // UA_PACE_LOG=<seconds> (any build; empty or not a number = every 5 s, at least 1 s): a pacing summary line,
+            // for checking the cap on a player's machine (frame-to-frame p50 / p95, time spent sleeping and yielding).
+            // Unset, the wait keeps no statistics.
+            static const double paceLog = PaceLogSeconds();
+#ifdef UA_TEST_HOOKS
+            pacer.collect = paceLog > 0 || fpsLog;
+#else
+            pacer.collect = paceLog > 0;
+#endif
+            const uint32_t hz = GFX::Engine.FpsMaxHz ? GFX::Engine.FpsMaxHz : 60;   // read every frame
+            const double period = 1000.0 / hz;
+#ifdef _WIN32
+            pacer.sleep.gran = 1.0;   // SDL_Delay: whole milliseconds
+#else
+            pacer.sleep.gran = 0;     // nanosleep: any length
+#endif
+#ifdef UA_TEST_HOOKS
+            const double sleptBefore = pacer.stats.sleepMs, yieldBefore = pacer.stats.yieldMs;
+            const unsigned sleepsBefore = pacer.stats.sleeps, yieldsBefore = pacer.stats.yields, lateBefore = pacer.stats.late;
+            tWork += SDL_GetPerformanceCounter() - workStart;
+#endif
+            pacer.Wait(clock, period);
+#ifdef UA_TEST_HOOKS
+            if ( fpsLog )
             {
-                // sleep in whole ms while more than 2 ms remain, then yield to the deadline
-                const uint64_t spin = freq / 500;
-                while ( now < nextFrame )
+                const double tick = SDL_GetPerformanceFrequency() / 1000.0;
+                tSleepAsk += (uint64_t)(clock.asked * tick);
+                tSleepGot += (uint64_t)((pacer.stats.sleepMs - sleptBefore + pacer.stats.yieldMs - yieldBefore) * tick);
+                tYield += (uint64_t)((pacer.stats.yieldMs - yieldBefore) * tick);
+                if ( clock.longest * tick > tMaxSleep )
+                    tMaxSleep = (uint64_t)(clock.longest * tick);
+                nSleeps += pacer.stats.sleeps - sleepsBefore;
+                nYields += pacer.stats.yields - yieldsBefore;
+                nLate += pacer.stats.late - lateBefore;
+                clock.asked = clock.longest = 0;
+            }
+#endif
+            if ( paceLog > 0 )
+            {
+                static double paceT0 = -1;
+                const double now = pacer.stats.lastStart;
+                if ( paceT0 < 0 )
                 {
-                    const uint64_t left = nextFrame - now;
-                    if ( left > spin )
-                        SDL_Delay((uint32_t)((left - spin) * 1000 / freq));
-                    else
-                        SDL_Delay(0);
-                    now = SDL_GetPerformanceCounter();
+                    paceT0 = now;
+                    pacer.stats.Reset();
+                }
+                else if ( now - paceT0 >= paceLog * 1000.0 )
+                {
+                    printf("[PACE] %s\n", pacer.Summary((int)hz, period).c_str());
+                    fflush(stdout);
+                    paceT0 = now;
+                    pacer.stats.Reset();
                 }
             }
+#ifdef UA_TEST_HOOKS
+            else if ( pacer.stats.frames >= 100000 )
+                pacer.stats.Reset();   // the frame log only: totals kept bounded
+#endif
         }
 #else
         else
@@ -1691,7 +2743,13 @@ int main(int argc, char *argv[])
     // quitting: a mission in progress keeps its perf summary for the next start; unsent events too
     StatsLevelEnd(StatsResult(TLevelInfo::STATE_ABORTED), true);
     if ( GfxSettings::BenchRunning() )
-        GfxSettings::BenchLevelEnded(); // closed during the benchmark: counts as left early
+    {
+        GfxSettings::BenchSkip();       // closed during the benchmark: left early, whatever it measured
+        GfxSettings::BenchLevelEnded();
+    }
+    LookSwitch::Shutdown(); // a compare PNG still being written is finished before SDL goes
+    ReportBox::Shutdown();  // a report still being sent is cancelled (300 ms at most)
+    GFX::Engine.PanelRelease(); // the hint panel's GL objects, while the context is still current
     UsageStats::Shutdown();
 
     ypaworld->DeleteNewGuiElements();
@@ -1704,5 +2762,9 @@ int main(int argc, char *argv[])
 #endif
     System::Deinit();
 
+    if ( AppRestart::Requested() )
+        return AppRestart::Finish();
+    printf("UA: quit complete\n");
+    fflush(stdout);
     return 0;
 }

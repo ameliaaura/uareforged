@@ -8,23 +8,39 @@
 // build reserve and price surcharge, aggression-threshold semantics, morale
 // hysteresis and the unit-brain cadences — were welded into ypabact.cpp and
 // yparobo.cpp. This module lifts them into one struct of tunables that can be
-// overridden by a plain text file read from the engine CWD at startup (the CWD
+// overridden by a plain text file read from the engine CWD at mission start (the CWD
 // is the game-data directory, same as every other data file the engine reads).
 //
 // Contract:
-//  - No file present  -> every value below keeps its compiled-in default AND
-//    the commander runs the CLASSIC path: behavior is bit-identical to a build
-//    without this module. Float-context constants are stored as double with
-//    the exact original literals so the arithmetic stays identical.
-//  - File present     -> values are overridden per key; the commander defaults
-//    to the INFLUENCE path unless the file says "commander = classic".
+//  - Which commander a mission gets is decided at every mission start (new
+//    mission, saved game, multiplayer) by Decide() below:
+//      multiplayer           -> built-in values, CLASSIC (every machine the same,
+//                               whatever a player's switch or file says)
+//      tuning file present   -> the file wins: values overridden per key, the
+//                               commander INFLUENCE unless it says
+//                               "commander = classic"
+//      no file, switch 1998  -> built-in values, CLASSIC: bit-identical to a
+//                               build without this module (the default)
+//      no file, Smarter      -> built-in values, INFLUENCE (what a file with
+//                               only "commander = influence" gives)
+//    Float-context constants are stored as double with the exact original
+//    literals so the arithmetic stays identical.
+//  - The file is read again at every mission start, so an edit applies at the
+//    next mission without a restart.
+//  - The switch (Options: Enemy commanders) is saved in the player's profile
+//    (user.txt, "enemy_commander = 1998|smarter"); older versions skip the line.
 //  - UA_AI_TUNING=<path> overrides the file location (testing aid, so smokes
 //    never have to write into the player's game-data directory).
 //  - UA_AI_DEBUG=1 -> dump every effective value at load and log commander
 //    decisions to stderr, "[UA_AI] ..." (same pattern as UA_JOY_DEBUG).
 //
-// Nothing here is ever persisted: saves (SAVE/<profile>/user.txt) are
-// untouched, so save-format stays byte-compatible with the 0.5 build.
+// Nothing of the commander itself is ever persisted: saved games are
+// untouched, so a game saved under one commander loads under the other (the
+// enemy simply plans with the commander in force from then on).
+
+#include <istream>
+#include <string>
+#include <vector>
 
 namespace AITune
 {
@@ -115,12 +131,80 @@ extern Values g;
 // UA_AI_DEBUG=1 in the environment (cached after first call).
 bool Debug();
 
-// Read UA_AI_TUNING (or ./ai-tuning.txt) once at startup. Safe to call before
-// any world exists; logs the effective values to stderr when Debug().
-void Load();
-
 // "[UA_AI] " printf to stderr; no-op unless Debug().
 void Log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+// ---- The player's switch (Options: Enemy commanders) ----
+enum EChoice
+{
+    CHOICE_1998    = 0, // the 1998 commander (default)
+    CHOICE_SMARTER = 1, // the influence commander with the built-in values
+};
+void SetChoice(int choice);
+int  Choice();
+// profile value <-> text ("1998" / "smarter"); anything else reads as 1998
+const char *ChoiceKey(int choice);
+int  ChoiceFromKey(const std::string &key);
+
+// ---- Where the values of a mission come from ----
+enum ESource
+{
+    SOURCE_1998    = 0, // built-in values, classic commander
+    SOURCE_SMARTER = 1, // built-in values, influence commander
+    SOURCE_FILE    = 2, // the tuning file
+    SOURCE_NET     = 3, // multiplayer: built-in values, classic commander
+};
+// The precedence rule (see the contract above). Pure, for the unit test.
+ESource Decide(bool fileExists, bool netGame, int choice);
+
+// The tuning file's path: UA_AI_TUNING, else ./ai-tuning.txt (the engine's
+// working directory is the game-data folder).
+std::string FilePath();
+// Where "Use the switch instead" moves it: ai-tuning.off.txt next to it
+// (ai-tuning.off-2.txt, -3, ... when that name is taken; never overwrites).
+std::string OffPath(const std::string &path);
+bool FileExists(const std::string &path);
+
+// Parse tuning text into v (unknown keys, bad values and lines without '='
+// warn on stderr and are skipped; values that would break the game are put
+// back in range, see Sanitize). Sets v.CommanderMode to INFLUENCE first,
+// as the file's presence opts in. Returns the number of warnings.
+int ParseText(std::istream &in, Values &v, const std::string &name);
+// Every value (and the commander) the same.
+bool Equal(const Values &a, const Values &b);
+// Put values the game cannot work with back in range (division by zero,
+// not-a-number, endless growth). Returns how many were changed.
+int Sanitize(Values &v, const std::string &name);
+
+// Read the tuning file (if any) at start-up; logs when Debug().
+void Load();
+
+// Every mission start (LevelCommonLoader): decide and set g; one log line
+// "commander: ..." says which. Returns the source.
+ESource Apply(bool netGame);
+
+// ---- "Edit tuning file" (Options) ----
+// The text of a fresh tuning file when the shipped example is missing: every
+// key with its built-in value and a comment.
+std::string DefaultsText();
+// Places the shipped ai-tuning.example.txt may be, relative to the engine
+// program's folder (macOS app, Windows install folder, Linux AppImage, a
+// build folder).
+std::vector<std::string> ExampleCandidates(const std::string &baseDir);
+enum EEnsure
+{
+    ENSURE_EXISTED       = 0, // the file was there already
+    ENSURE_RESTORED      = 1, // ai-tuning.off.txt renamed back (the player's own edits)
+    ENSURE_FROM_EXAMPLE  = 2, // copied from the shipped example
+    ENSURE_FROM_DEFAULTS = 3, // the example was missing: written from DefaultsText()
+    ENSURE_FAILED        = 4, // could not be written
+};
+EEnsure EnsureFile(const std::string &path, const std::vector<std::string> &exampleCandidates);
+// "Use the switch instead": rename the file to OffPath(). Returns the new
+// path, "" when it could not be renamed (the file stays as it was).
+std::string TurnOff(const std::string &path);
+// file:// address of an absolute path (macOS opens files by address).
+std::string FileUrl(const std::string &absPath);
 
 // The desire-delay formula, one home instead of eight copy-pastes:
 // classic delay = timeScale * (100 - budget) / 100, then scaled.

@@ -2,6 +2,7 @@
 #   macOS:   packaging/macos/build-mac.sh        (Apple Silicon app + zip)
 #   Windows: packaging/windows/build-windows.sh  (cross-built on macOS with mingw-w64: installer + zip)
 #   Linux:   unit tests and the launcher tests only (the AppImage is built on Ubuntu 22.04, docs/BUILD-Linux.md)
+#   Windows: the PowerShell launcher tests on a Windows runner (Windows PowerShell 5.1)
 # The third-party libraries are cached between runs; a cold run builds them from source and takes longer.
 # No game data is used or needed: these jobs only check that everything compiles and packages.
 name: Build
@@ -34,8 +35,32 @@ jobs:
         run: |
           c++ -std=c++14 -Wall -Isrc tests/controller_settings_test.cpp src/profile_patch.cpp -o "$RUNNER_TEMP/controller_settings_test"
           (cd "$RUNNER_TEMP" && ./controller_settings_test)
+          c++ -std=c++14 -Wall -Isrc tests/display_layout_test.cpp src/profile_patch.cpp -o "$RUNNER_TEMP/display_layout_test"
+          (cd "$RUNNER_TEMP" && ./display_layout_test)
+          c++ -std=c++14 -Wall -Isrc tests/display_modes_test.cpp -o "$RUNNER_TEMP/display_modes_test"
+          "$RUNNER_TEMP/display_modes_test"
+          c++ -std=c++14 -Wall -Isrc tests/screen_sync_test.cpp -o "$RUNNER_TEMP/screen_sync_test"
+          "$RUNNER_TEMP/screen_sync_test"
+          c++ -std=c++14 -Wall -Isrc tests/frame_limit_test.cpp -o "$RUNNER_TEMP/frame_limit_test"
+          "$RUNNER_TEMP/frame_limit_test"
+          c++ -std=c++14 -Wall -Isrc tests/frame_pacer_test.cpp -o "$RUNNER_TEMP/frame_pacer_test"
+          "$RUNNER_TEMP/frame_pacer_test"
+          c++ -std=c++14 -Wall -Isrc tests/live_settings_test.cpp -o "$RUNNER_TEMP/live_settings_test"
+          "$RUNNER_TEMP/live_settings_test"
+          c++ -std=c++14 -Wall -Isrc tests/background_mode_test.cpp -o "$RUNNER_TEMP/background_mode_test"
+          "$RUNNER_TEMP/background_mode_test"
+          c++ -std=c++14 -Wall -Isrc tests/monitor_choice_test.cpp -o "$RUNNER_TEMP/monitor_choice_test"
+          "$RUNNER_TEMP/monitor_choice_test"
+          c++ -std=c++14 -Wall -Isrc tests/render_scale_test.cpp -o "$RUNNER_TEMP/render_scale_test"
+          "$RUNNER_TEMP/render_scale_test"
           c++ -std=c++14 -Wall -Isrc tests/pad_remap_test.cpp src/pad_remap.cpp src/profile_patch.cpp -o "$RUNNER_TEMP/pad_remap_test"
           (cd "$RUNNER_TEMP" && ./pad_remap_test)
+          c++ -std=c++14 -Wall -Isrc tests/joy_bind_test.cpp src/joy_bind.cpp src/pad_remap.cpp -o "$RUNNER_TEMP/joy_bind_test"
+          "$RUNNER_TEMP/joy_bind_test"
+          c++ -std=c++14 -Wall -Isrc tests/joy_rest_test.cpp src/joy_bind.cpp src/pad_remap.cpp -o "$RUNNER_TEMP/joy_rest_test"
+          "$RUNNER_TEMP/joy_rest_test"
+          c++ -std=c++14 -Wall -Itests/fake_sdl -Isrc tests/ff_release_test.cpp -o "$RUNNER_TEMP/ff_release_test"
+          "$RUNNER_TEMP/ff_release_test"
           c++ -std=c++14 -Wall -Isrc tests/tex_cleanup_test.cpp src/tex_cleanup.cpp -o "$RUNNER_TEMP/tex_cleanup_test"
           (cd "$RUNNER_TEMP" && ./tex_cleanup_test)
           c++ -std=c++17 -Wall tests/gl_texture_init_test.cpp -o "$RUNNER_TEMP/gl_texture_init_test"
@@ -46,8 +71,84 @@ jobs:
           "$RUNNER_TEMP/frame_rate_test" -v
           c++ -std=c++14 -Wall -Isrc tests/ui_font_cover_test.cpp -o "$RUNNER_TEMP/ui_font_cover_test"
           "$RUNNER_TEMP/ui_font_cover_test" locale
+          c++ -std=c++14 -Wall -Itests/locale_stub -Isrc tests/locale_builtin_test.cpp src/locale/builtin.cpp \
+              src/locale/lang_de.cpp src/locale/lang_fr.cpp src/locale/lang_ru.cpp src/locale/lang_ja.cpp \
+              src/locale/default.cpp src/pad_remap.cpp -o "$RUNNER_TEMP/locale_builtin_test"
+          "$RUNNER_TEMP/locale_builtin_test" locale
+          c++ -std=c++14 -Wall -Itests/locale_stub -Isrc tests/locale_loader_test.cpp src/locale/locale.cpp \
+              src/locale/builtin.cpp src/locale/lang_de.cpp src/locale/lang_fr.cpp src/locale/lang_ru.cpp \
+              src/locale/lang_ja.cpp src/locale/default.cpp src/system/fsmgr.cpp src/save_safety.cpp \
+              -o "$RUNNER_TEMP/locale_loader_test"
+          "$RUNNER_TEMP/locale_loader_test"
           c++ -std=c++17 -Wall -Isrc tests/profile_name_test.cpp -o "$RUNNER_TEMP/profile_name_test"
           "$RUNNER_TEMP/profile_name_test"
+          c++ -std=c++14 -Wall -Isrc tests/inorder_test.cpp -o "$RUNNER_TEMP/inorder_test"
+          "$RUNNER_TEMP/inorder_test"
+          c++ -std=c++14 -Wall -Isrc tests/look_logic_test.cpp src/look_logic.cpp src/profile_patch.cpp -o "$RUNNER_TEMP/look_logic_test"
+          (cd "$RUNNER_TEMP" && ./look_logic_test)
+          c++ -std=c++14 -Wall -Isrc tests/newcomer_logic_test.cpp src/newcomer_logic.cpp -o "$RUNNER_TEMP/newcomer_logic_test"
+          "$RUNNER_TEMP/newcomer_logic_test"
+          c++ -std=c++14 -Wall -Isrc tests/pause_menu_test.cpp src/pause_menu.cpp -o "$RUNNER_TEMP/pause_menu_test"
+          "$RUNNER_TEMP/pause_menu_test"
+          c++ -std=c++14 -Wall -Isrc tests/report_logic_test.cpp src/report_logic.cpp -o "$RUNNER_TEMP/report_logic_test"
+          "$RUNNER_TEMP/report_logic_test"
+          c++ -std=c++14 -Wall -Isrc tests/report_list_test.cpp src/report_list.cpp src/report_logic.cpp src/save_safety.cpp \
+              src/system/fsmgr.cpp -pthread -o "$RUNNER_TEMP/report_list_test"
+          "$RUNNER_TEMP/report_list_test" "$RUNNER_TEMP"
+          c++ -std=c++14 -Wall -DUA_CURL_SENDER_TEST -Isrc tests/report_sender_test.cpp src/usage_stats.cpp src/usage_stats_platform.cpp \
+              src/usage_stats_crash.cpp src/usage_stats_net_apple.mm -framework Foundation -o "$RUNNER_TEMP/report_sender_test"
+          "$RUNNER_TEMP/report_sender_test"
+          c++ -std=c++14 -Wall -Isrc tests/version_label_test.cpp -o "$RUNNER_TEMP/version_label_test"
+          "$RUNNER_TEMP/version_label_test"
+          c++ -std=c++14 -Wall -DUA_VR_NEWLOOK -Isrc tests/version_label_test.cpp -o "$RUNNER_TEMP/version_label_vr_test"
+          "$RUNNER_TEMP/version_label_vr_test"
+          c++ -std=c++14 -Wall -DGFX_SETTINGS_TEST -Isrc tests/gfx_look_test.cpp src/gfx_look.cpp src/gfxsettings.cpp \
+              src/save_safety.cpp -o "$RUNNER_TEMP/gfx_look_test"
+          (cd "$RUNNER_TEMP" && ./gfx_look_test)
+          # the same settings built as a VR build (no render scale there: the saved level is inert and kept)
+          c++ -std=c++14 -Wall -DGFX_SETTINGS_TEST -DUA_VR_ENABLED=1 -Isrc tests/gfx_look_test.cpp src/gfx_look.cpp \
+              src/gfxsettings.cpp src/save_safety.cpp -o "$RUNNER_TEMP/gfx_look_test_vr"
+          (cd "$RUNNER_TEMP" && ./gfx_look_test_vr)
+          # graphics settings through the released 0.8.5 writer and back (built from the tag)
+          git fetch --no-tags --depth=1 origin tag v0.8.5
+          bash tests/gfx_legacy_roundtrip.sh v0.8.5
+          c++ -std=c++14 -Wall -Isrc tests/ui_region_test.cpp -o "$RUNNER_TEMP/ui_region_test"
+          "$RUNNER_TEMP/ui_region_test"
+          c++ -std=c++14 -Wall -Isrc tests/text_cover_test.cpp -o "$RUNNER_TEMP/text_cover_test"
+          "$RUNNER_TEMP/text_cover_test"
+          c++ -std=c++14 -Wall -Isrc tests/title_picture_test.cpp -o "$RUNNER_TEMP/title_picture_test"
+          "$RUNNER_TEMP/title_picture_test"
+          c++ -std=c++14 -Wall -Isrc tests/options_layout_test.cpp -o "$RUNNER_TEMP/options_layout_test"
+          "$RUNNER_TEMP/options_layout_test"
+          c++ -std=c++14 -Wall -Isrc tests/fade_shape_test.cpp -o "$RUNNER_TEMP/fade_shape_test"
+          "$RUNNER_TEMP/fade_shape_test"
+          c++ -std=c++14 -Wall -Isrc tests/rotor_disc_test.cpp -o "$RUNNER_TEMP/rotor_disc_test"
+          "$RUNNER_TEMP/rotor_disc_test"
+          c++ -std=c++14 -Wall -Isrc tests/save_safety_test.cpp src/save_safety.cpp \
+              -o "$RUNNER_TEMP/save_safety_test"
+          "$RUNNER_TEMP/save_safety_test" "$RUNNER_TEMP"
+          c++ -std=c++14 -Wall -Isrc tests/save_import_test.cpp src/save_import.cpp src/save_safety.cpp \
+              -o "$RUNNER_TEMP/save_import_test"
+          "$RUNNER_TEMP/save_import_test" "$RUNNER_TEMP"
+          c++ -std=c++14 -Wall -Isrc tests/save_import_hardening_test.cpp src/save_import.cpp src/save_safety.cpp \
+              -o "$RUNNER_TEMP/save_import_hardening_test"
+          "$RUNNER_TEMP/save_import_hardening_test" "$RUNNER_TEMP"
+          c++ -std=c++14 -Wall -Isrc tests/net_pos_test.cpp -o "$RUNNER_TEMP/net_pos_test"
+          "$RUNNER_TEMP/net_pos_test"
+          c++ -std=c++14 -Wall -Isrc tests/url_opener_test.cpp -o "$RUNNER_TEMP/url_opener_test"
+          "$RUNNER_TEMP/url_opener_test"
+          c++ -std=c++14 -Wall -Isrc tests/ai_tuning_test.cpp src/aituning.cpp -o "$RUNNER_TEMP/ai_tuning_test"
+          "$RUNNER_TEMP/ai_tuning_test" "$RUNNER_TEMP" docs/ai-tuning.example.txt
+          c++ -std=c++14 -Wall -Isrc tests/confirm_box_test.cpp -o "$RUNNER_TEMP/confirm_box_test"
+          "$RUNNER_TEMP/confirm_box_test" src/*.cpp
+          c++ -std=c++14 -Wall -Isrc tests/key_layout_test.cpp src/key_layout.cpp -o "$RUNNER_TEMP/key_layout_test"
+          "$RUNNER_TEMP/key_layout_test"
+          c++ -std=c++14 -Wall -Isrc tests/keys_ask_test.cpp src/key_layout.cpp src/newcomer_logic.cpp -o "$RUNNER_TEMP/keys_ask_test"
+          "$RUNNER_TEMP/keys_ask_test"
+          c++ -std=c++14 -Wall -Isrc tests/route_queue_test.cpp -o "$RUNNER_TEMP/route_queue_test"
+          "$RUNNER_TEMP/route_queue_test"
+          c++ -std=c++14 -Wall -Isrc tests/analyzer_logic_test.cpp -o "$RUNNER_TEMP/analyzer_logic_test"
+          "$RUNNER_TEMP/analyzer_logic_test"
           c++ -std=c++14 -Wall -DUA_TEST_HOOKS -Isrc tests/usage_stats_test.cpp src/usage_stats.cpp src/usage_stats_platform.cpp \
               src/usage_stats_crash.cpp src/usage_stats_net_apple.mm -framework Foundation -o "$RUNNER_TEMP/usage_stats_test"
           (cd "$RUNNER_TEMP" && ./usage_stats_test)
@@ -55,8 +156,19 @@ jobs:
       - name: Launcher tests (new-version notice, no network)
         run: bash tests/launcher/update_notice_test.sh
 
+      - name: Launcher tests (RESTART NOW engine loop, stub engine)
+        run: bash tests/launcher/relaunch_test.sh macos
+
+      - name: Launcher tests (first-start setup, disk space, notices, the same words on every platform)
+        run: bash tests/launcher/launcher_text_test.sh mac
+
       - name: Launcher tests (downloads carry on where they stopped, local server only)
         run: bash tests/launcher/download_resume_test.sh mac
+
+      - name: Launcher tests (Reforge pack updates, local server only; released validators from the tags)
+        run: |
+          git fetch --no-tags --depth=1 origin tag v0.8.0 tag v0.8.3 tag v0.8.4 tag v0.8.5
+          bash tests/launcher/pack_patch_test.sh mac
 
       - name: Cache third-party libraries
         uses: actions/cache@v6
@@ -105,6 +217,10 @@ jobs:
         run: |
           ls -l build/windows/*.exe build/windows/*.zip
           cat build/windows/*.sha256
+          # version information, manifest, build time and checksum of the starter and the engine (antivirus heuristics)
+          python3 -I tests/packaging/pe_metadata_test.py --epoch "$(git log -1 --format=%ct)" \
+            --version "$(sed -n 's/.*PortVersion *= *"\([^"]*\)".*/\1/p' src/version.h | tail -1)" \
+            "build/windows/stage/UA Reforged/UA Reforged.exe" "build/windows/stage/UA Reforged/engine/UA-Reforged-engine.exe"
 
       - name: Upload
         uses: actions/upload-artifact@v7
@@ -127,8 +243,32 @@ jobs:
         run: |
           c++ -std=c++14 -Wall -Isrc tests/controller_settings_test.cpp src/profile_patch.cpp -o "$RUNNER_TEMP/controller_settings_test"
           (cd "$RUNNER_TEMP" && ./controller_settings_test)
+          c++ -std=c++14 -Wall -Isrc tests/display_layout_test.cpp src/profile_patch.cpp -o "$RUNNER_TEMP/display_layout_test"
+          (cd "$RUNNER_TEMP" && ./display_layout_test)
+          c++ -std=c++14 -Wall -Isrc tests/display_modes_test.cpp -o "$RUNNER_TEMP/display_modes_test"
+          "$RUNNER_TEMP/display_modes_test"
+          c++ -std=c++14 -Wall -Isrc tests/screen_sync_test.cpp -o "$RUNNER_TEMP/screen_sync_test"
+          "$RUNNER_TEMP/screen_sync_test"
+          c++ -std=c++14 -Wall -Isrc tests/frame_limit_test.cpp -o "$RUNNER_TEMP/frame_limit_test"
+          "$RUNNER_TEMP/frame_limit_test"
+          c++ -std=c++14 -Wall -Isrc tests/frame_pacer_test.cpp -o "$RUNNER_TEMP/frame_pacer_test"
+          "$RUNNER_TEMP/frame_pacer_test"
+          c++ -std=c++14 -Wall -Isrc tests/live_settings_test.cpp -o "$RUNNER_TEMP/live_settings_test"
+          "$RUNNER_TEMP/live_settings_test"
+          c++ -std=c++14 -Wall -Isrc tests/background_mode_test.cpp -o "$RUNNER_TEMP/background_mode_test"
+          "$RUNNER_TEMP/background_mode_test"
+          c++ -std=c++14 -Wall -Isrc tests/monitor_choice_test.cpp -o "$RUNNER_TEMP/monitor_choice_test"
+          "$RUNNER_TEMP/monitor_choice_test"
+          c++ -std=c++14 -Wall -Isrc tests/render_scale_test.cpp -o "$RUNNER_TEMP/render_scale_test"
+          "$RUNNER_TEMP/render_scale_test"
           c++ -std=c++14 -Wall -Isrc tests/pad_remap_test.cpp src/pad_remap.cpp src/profile_patch.cpp -o "$RUNNER_TEMP/pad_remap_test"
           (cd "$RUNNER_TEMP" && ./pad_remap_test)
+          c++ -std=c++14 -Wall -Isrc tests/joy_bind_test.cpp src/joy_bind.cpp src/pad_remap.cpp -o "$RUNNER_TEMP/joy_bind_test"
+          "$RUNNER_TEMP/joy_bind_test"
+          c++ -std=c++14 -Wall -Isrc tests/joy_rest_test.cpp src/joy_bind.cpp src/pad_remap.cpp -o "$RUNNER_TEMP/joy_rest_test"
+          "$RUNNER_TEMP/joy_rest_test"
+          c++ -std=c++14 -Wall -Itests/fake_sdl -Isrc tests/ff_release_test.cpp -o "$RUNNER_TEMP/ff_release_test"
+          "$RUNNER_TEMP/ff_release_test"
           c++ -std=c++14 -Wall -Isrc tests/tex_cleanup_test.cpp src/tex_cleanup.cpp -o "$RUNNER_TEMP/tex_cleanup_test"
           (cd "$RUNNER_TEMP" && ./tex_cleanup_test)
           c++ -std=c++17 -Wall tests/gl_texture_init_test.cpp -o "$RUNNER_TEMP/gl_texture_init_test"
@@ -139,8 +279,84 @@ jobs:
           "$RUNNER_TEMP/frame_rate_test" -v
           c++ -std=c++14 -Wall -Isrc tests/ui_font_cover_test.cpp -o "$RUNNER_TEMP/ui_font_cover_test"
           "$RUNNER_TEMP/ui_font_cover_test" locale
+          c++ -std=c++14 -Wall -Itests/locale_stub -Isrc tests/locale_builtin_test.cpp src/locale/builtin.cpp \
+              src/locale/lang_de.cpp src/locale/lang_fr.cpp src/locale/lang_ru.cpp src/locale/lang_ja.cpp \
+              src/locale/default.cpp src/pad_remap.cpp -o "$RUNNER_TEMP/locale_builtin_test"
+          "$RUNNER_TEMP/locale_builtin_test" locale
+          c++ -std=c++14 -Wall -Itests/locale_stub -Isrc tests/locale_loader_test.cpp src/locale/locale.cpp \
+              src/locale/builtin.cpp src/locale/lang_de.cpp src/locale/lang_fr.cpp src/locale/lang_ru.cpp \
+              src/locale/lang_ja.cpp src/locale/default.cpp src/system/fsmgr.cpp src/save_safety.cpp \
+              -o "$RUNNER_TEMP/locale_loader_test"
+          "$RUNNER_TEMP/locale_loader_test"
           c++ -std=c++17 -Wall -Isrc tests/profile_name_test.cpp -o "$RUNNER_TEMP/profile_name_test"
           "$RUNNER_TEMP/profile_name_test"
+          c++ -std=c++14 -Wall -Isrc tests/inorder_test.cpp -o "$RUNNER_TEMP/inorder_test"
+          "$RUNNER_TEMP/inorder_test"
+          c++ -std=c++14 -Wall -Isrc tests/look_logic_test.cpp src/look_logic.cpp src/profile_patch.cpp -o "$RUNNER_TEMP/look_logic_test"
+          (cd "$RUNNER_TEMP" && ./look_logic_test)
+          c++ -std=c++14 -Wall -Isrc tests/newcomer_logic_test.cpp src/newcomer_logic.cpp -o "$RUNNER_TEMP/newcomer_logic_test"
+          "$RUNNER_TEMP/newcomer_logic_test"
+          c++ -std=c++14 -Wall -Isrc tests/pause_menu_test.cpp src/pause_menu.cpp -o "$RUNNER_TEMP/pause_menu_test"
+          "$RUNNER_TEMP/pause_menu_test"
+          c++ -std=c++14 -Wall -Isrc tests/report_logic_test.cpp src/report_logic.cpp -o "$RUNNER_TEMP/report_logic_test"
+          "$RUNNER_TEMP/report_logic_test"
+          c++ -std=c++14 -Wall -Isrc tests/report_list_test.cpp src/report_list.cpp src/report_logic.cpp src/save_safety.cpp \
+              src/system/fsmgr.cpp -pthread -o "$RUNNER_TEMP/report_list_test"
+          "$RUNNER_TEMP/report_list_test" "$RUNNER_TEMP"
+          c++ -std=c++14 -Wall -Isrc tests/report_sender_test.cpp src/usage_stats.cpp src/usage_stats_platform.cpp \
+              src/usage_stats_crash.cpp -lpthread -o "$RUNNER_TEMP/report_sender_test"
+          "$RUNNER_TEMP/report_sender_test"
+          c++ -std=c++14 -Wall -Isrc tests/version_label_test.cpp -o "$RUNNER_TEMP/version_label_test"
+          "$RUNNER_TEMP/version_label_test"
+          c++ -std=c++14 -Wall -DUA_VR_NEWLOOK -Isrc tests/version_label_test.cpp -o "$RUNNER_TEMP/version_label_vr_test"
+          "$RUNNER_TEMP/version_label_vr_test"
+          c++ -std=c++14 -Wall -DGFX_SETTINGS_TEST -Isrc tests/gfx_look_test.cpp src/gfx_look.cpp src/gfxsettings.cpp \
+              src/save_safety.cpp -o "$RUNNER_TEMP/gfx_look_test"
+          (cd "$RUNNER_TEMP" && ./gfx_look_test)
+          # the same settings built as a VR build (no render scale there: the saved level is inert and kept)
+          c++ -std=c++14 -Wall -DGFX_SETTINGS_TEST -DUA_VR_ENABLED=1 -Isrc tests/gfx_look_test.cpp src/gfx_look.cpp \
+              src/gfxsettings.cpp src/save_safety.cpp -o "$RUNNER_TEMP/gfx_look_test_vr"
+          (cd "$RUNNER_TEMP" && ./gfx_look_test_vr)
+          # graphics settings through the released 0.8.5 writer and back (built from the tag)
+          git fetch --no-tags --depth=1 origin tag v0.8.5
+          bash tests/gfx_legacy_roundtrip.sh v0.8.5
+          c++ -std=c++14 -Wall -Isrc tests/ui_region_test.cpp -o "$RUNNER_TEMP/ui_region_test"
+          "$RUNNER_TEMP/ui_region_test"
+          c++ -std=c++14 -Wall -Isrc tests/text_cover_test.cpp -o "$RUNNER_TEMP/text_cover_test"
+          "$RUNNER_TEMP/text_cover_test"
+          c++ -std=c++14 -Wall -Isrc tests/title_picture_test.cpp -o "$RUNNER_TEMP/title_picture_test"
+          "$RUNNER_TEMP/title_picture_test"
+          c++ -std=c++14 -Wall -Isrc tests/options_layout_test.cpp -o "$RUNNER_TEMP/options_layout_test"
+          "$RUNNER_TEMP/options_layout_test"
+          c++ -std=c++14 -Wall -Isrc tests/fade_shape_test.cpp -o "$RUNNER_TEMP/fade_shape_test"
+          "$RUNNER_TEMP/fade_shape_test"
+          c++ -std=c++14 -Wall -Isrc tests/rotor_disc_test.cpp -o "$RUNNER_TEMP/rotor_disc_test"
+          "$RUNNER_TEMP/rotor_disc_test"
+          c++ -std=c++14 -Wall -Isrc tests/save_safety_test.cpp src/save_safety.cpp \
+              -o "$RUNNER_TEMP/save_safety_test"
+          "$RUNNER_TEMP/save_safety_test" "$RUNNER_TEMP"
+          c++ -std=c++14 -Wall -Isrc tests/save_import_test.cpp src/save_import.cpp src/save_safety.cpp \
+              -o "$RUNNER_TEMP/save_import_test"
+          "$RUNNER_TEMP/save_import_test" "$RUNNER_TEMP"
+          c++ -std=c++14 -Wall -Isrc tests/save_import_hardening_test.cpp src/save_import.cpp src/save_safety.cpp \
+              -o "$RUNNER_TEMP/save_import_hardening_test"
+          "$RUNNER_TEMP/save_import_hardening_test" "$RUNNER_TEMP"
+          c++ -std=c++14 -Wall -Isrc tests/net_pos_test.cpp -o "$RUNNER_TEMP/net_pos_test"
+          "$RUNNER_TEMP/net_pos_test"
+          c++ -std=c++14 -Wall -Isrc tests/url_opener_test.cpp -o "$RUNNER_TEMP/url_opener_test"
+          "$RUNNER_TEMP/url_opener_test"
+          c++ -std=c++14 -Wall -Isrc tests/ai_tuning_test.cpp src/aituning.cpp -o "$RUNNER_TEMP/ai_tuning_test"
+          "$RUNNER_TEMP/ai_tuning_test" "$RUNNER_TEMP" docs/ai-tuning.example.txt
+          c++ -std=c++14 -Wall -Isrc tests/confirm_box_test.cpp -o "$RUNNER_TEMP/confirm_box_test"
+          "$RUNNER_TEMP/confirm_box_test" src/*.cpp
+          c++ -std=c++14 -Wall -Isrc tests/key_layout_test.cpp src/key_layout.cpp -o "$RUNNER_TEMP/key_layout_test"
+          "$RUNNER_TEMP/key_layout_test"
+          c++ -std=c++14 -Wall -Isrc tests/keys_ask_test.cpp src/key_layout.cpp src/newcomer_logic.cpp -o "$RUNNER_TEMP/keys_ask_test"
+          "$RUNNER_TEMP/keys_ask_test"
+          c++ -std=c++14 -Wall -Isrc tests/route_queue_test.cpp -o "$RUNNER_TEMP/route_queue_test"
+          "$RUNNER_TEMP/route_queue_test"
+          c++ -std=c++14 -Wall -Isrc tests/analyzer_logic_test.cpp -o "$RUNNER_TEMP/analyzer_logic_test"
+          "$RUNNER_TEMP/analyzer_logic_test"
           c++ -std=c++14 -Wall -DUA_TEST_HOOKS -Isrc tests/usage_stats_test.cpp src/usage_stats.cpp src/usage_stats_platform.cpp \
               src/usage_stats_crash.cpp -o "$RUNNER_TEMP/usage_stats_test"
           (cd "$RUNNER_TEMP" && ./usage_stats_test)
@@ -148,5 +364,82 @@ jobs:
       - name: Launcher tests (new-version notice + one-click update, no network)
         run: bash tests/launcher/update_notice_test_linux.sh
 
+      - name: Launcher tests (RESTART NOW engine loop, stub engine)
+        run: bash tests/launcher/relaunch_test.sh linux
+
+      - name: Launcher tests (first-start setup, disk space, notices, the same words on every platform)
+        run: bash tests/launcher/launcher_text_test.sh linux
+
       - name: Launcher tests (downloads carry on where they stopped, local server only)
         run: bash tests/launcher/download_resume_test.sh linux
+
+      - name: Launcher tests (Reforge pack updates, local server only; released validators from the tags)
+        run: |
+          git fetch --no-tags --depth=1 origin tag v0.8.0 tag v0.8.3 tag v0.8.4 tag v0.8.5
+          bash tests/launcher/pack_patch_test.sh linux
+
+  windows-tests:
+    name: Windows (launcher tests)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Unit tests (window and map reuse, text cover, built-in translations, reports list, card and text layout; the runner's MinGW g++, 32-bit long)
+        shell: bash
+        run: |
+          g++ -std=c++14 -Wall -static -Isrc tests/ui_region_test.cpp -o "$RUNNER_TEMP/ui_region_test.exe"
+          "$RUNNER_TEMP/ui_region_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/text_cover_test.cpp -o "$RUNNER_TEMP/text_cover_test.exe"
+          "$RUNNER_TEMP/text_cover_test.exe"
+          g++ -std=c++14 -Wall -static -Itests/locale_stub -Isrc tests/locale_builtin_test.cpp src/locale/builtin.cpp \
+              src/locale/lang_de.cpp src/locale/lang_fr.cpp src/locale/lang_ru.cpp src/locale/lang_ja.cpp \
+              src/locale/default.cpp src/pad_remap.cpp -o "$RUNNER_TEMP/locale_builtin_test.exe"
+          "$RUNNER_TEMP/locale_builtin_test.exe" locale
+          # the reports list (Send Feedback): parser, cap, waits, the bounded reader, atomic writes with failures.
+          # (report_sender_test is POSIX only: loopback sockets, posix_spawn and a fake curl script.)
+          g++ -std=c++14 -Wall -static -Isrc tests/report_list_test.cpp src/report_list.cpp src/report_logic.cpp \
+              src/save_safety.cpp -pthread -o "$RUNNER_TEMP/report_list_test.exe"
+          "$RUNNER_TEMP/report_list_test.exe" "$RUNNER_TEMP"
+          g++ -std=c++14 -Wall -static -Isrc tests/display_layout_test.cpp src/profile_patch.cpp -o "$RUNNER_TEMP/display_layout_test.exe"
+          (cd "$RUNNER_TEMP" && ./display_layout_test.exe)
+          g++ -std=c++14 -Wall -static -Isrc tests/display_modes_test.cpp -o "$RUNNER_TEMP/display_modes_test.exe"
+          "$RUNNER_TEMP/display_modes_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/screen_sync_test.cpp -o "$RUNNER_TEMP/screen_sync_test.exe"
+          "$RUNNER_TEMP/screen_sync_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/frame_limit_test.cpp -o "$RUNNER_TEMP/frame_limit_test.exe"
+          "$RUNNER_TEMP/frame_limit_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/frame_pacer_test.cpp -o "$RUNNER_TEMP/frame_pacer_test.exe"
+          "$RUNNER_TEMP/frame_pacer_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/live_settings_test.cpp -o "$RUNNER_TEMP/live_settings_test.exe"
+          "$RUNNER_TEMP/live_settings_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/background_mode_test.cpp -o "$RUNNER_TEMP/background_mode_test.exe"
+          "$RUNNER_TEMP/background_mode_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/monitor_choice_test.cpp -o "$RUNNER_TEMP/monitor_choice_test.exe"
+          "$RUNNER_TEMP/monitor_choice_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/render_scale_test.cpp -o "$RUNNER_TEMP/render_scale_test.exe"
+          "$RUNNER_TEMP/render_scale_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/look_logic_test.cpp src/look_logic.cpp src/profile_patch.cpp -o "$RUNNER_TEMP/look_logic_test.exe"
+          (cd "$RUNNER_TEMP" && ./look_logic_test.exe)
+          g++ -std=c++14 -Wall -static -Isrc tests/options_layout_test.cpp -o "$RUNNER_TEMP/options_layout_test.exe"
+          "$RUNNER_TEMP/options_layout_test.exe"
+
+      - name: Launcher tests (RESTART NOW engine loop, stub engine; Windows PowerShell 5.1)
+        shell: bash
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/launcher/relaunch_test.ps1 -Launcher packaging/windows/launcher
+
+      - name: Launcher tests (Reforge pack updates, local server only; Windows PowerShell 5.1)
+        shell: bash
+        run: |
+          python3() { python "$@"; }; export -f python3
+          git fetch --no-tags --depth=1 origin tag v0.8.0 tag v0.8.3 tag v0.8.4 tag v0.8.5
+          mkdir -p "$RUNNER_TEMP/old"
+          for v in v0.8.0 v0.8.3 v0.8.4 v0.8.5; do git show "$v:packaging/windows/launcher/downloads.ps1" > "$RUNNER_TEMP/old/downloads-$v.ps1"; done
+          bash tests/launcher/pack_patch_test.sh --fixtures "$RUNNER_TEMP/pp-fixtures"
+          powershell -NoProfile -ExecutionPolicy Bypass -File tests/launcher/pack_patch_test.ps1 \
+              -Launcher packaging/windows/launcher -Fixtures "$RUNNER_TEMP/pp-fixtures" \
+              -Old "$RUNNER_TEMP/old/downloads-v0.8.0.ps1,$RUNNER_TEMP/old/downloads-v0.8.3.ps1,$RUNNER_TEMP/old/downloads-v0.8.4.ps1,$RUNNER_TEMP/old/downloads-v0.8.5.ps1"
+
+      - name: Launcher tests (first-start setup, disk space, notices, missing game file; Windows PowerShell 5.1)
+        shell: bash
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/launcher/launcher_text_test.ps1 -Launcher packaging/windows/launcher

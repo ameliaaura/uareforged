@@ -212,10 +212,15 @@ public:
     void deleteSample(CTsmpl *smpl);
 
     void master_volume(int vol);
+    // In background (src/background_mode.h): the listener's gain to 0, then back to exactly what it was
+    // (a master volume set meanwhile is what comes back). Returns the gain kept / restored (-1: no sound device).
+    float SetBackgroundMute(bool on);
     
     WALStream *CreateStream();
 
 private:
+    bool _bgMuted = false;
+    float _gainBeforeMute = 1.0f;
     ALCdevice *dev;
     ALCcontext *cont;
     bool _inited;

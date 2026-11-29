@@ -457,6 +457,35 @@ int UiStyle()
     return st;
 }
 
+bool TitlePictureOn()
+{
+    static int on = -1;
+    if ( on < 0 )
+    {
+        on = 0;
+#ifdef __ANDROID__
+        // the Quest's title has seven buttons (no Cinema) and keeps its own layout
+        if ( false )
+#else
+        if ( UiLevel() >= 2 && UiStyle() == 1 )
+#endif
+        {
+            // both twins must be there (else the buttons would sit off the baked slots)
+            const std::string &r = UiRoot();
+            const char *pic = "art_640x480_9782a39a.png";
+            const bool have = hdFileExists(r + "ui-modern/art/" + pic) && hdFileExists(r + "ui-art/" + pic);
+            const char *v = getenv("UA_TITLELOOK");
+            on = (have && !(v && v[0] == '0')) ? 1 : 0;
+            fmt::printf("title picture: %s\n", on ? "composed (1998 painting and wordmark + modern frame)"
+                                                   : (have ? "baked modern picture (UA_TITLELOOK=0)"
+                                                           : "baked modern picture (a twin is missing)"));
+        }
+        else
+            fmt::printf("title picture: %s\n", UiLevel() >= 2 ? "classic style (unchanged)" : "1998 (unchanged)");
+    }
+    return on == 1;
+}
+
 const std::vector<std::string> &UiArtDirs()
 {
     static std::vector<std::string> dirs;
@@ -478,6 +507,42 @@ const std::vector<std::string> &UiArtDirs()
         }
     }
     return dirs;
+}
+
+// What the interface looks like at a UI level / style (UiRestartPending): 0 = the 1998 sheets, else the pack
+// (1 sheets, 2 + art twins, 3 + the 4x pack) times 2, + 1 for the modern style (honoured at UI >= 2).
+static int UiLookKey(int lv, int st)
+{
+    if ( lv <= 0 )
+        return 0;
+    std::string root = "hd-textures/";
+    const char *v = getenv("UA_UI_DIR");
+    struct stat sb;
+    if ( v && *v && stat(v, &sb) == 0 && S_ISDIR(sb.st_mode) )
+    {
+        root = v;
+        if ( root.back() != '/' )
+            root += "/";
+    }
+    if ( !hdFileExists(root + "ui") )
+        return 0;                       // no pack: every level draws the 1998 sheets
+    const int k = (lv >= 3 && hdFileExists(root + "ui4/pack.txt")) ? 3 : (lv >= 2 ? 2 : 1);
+    return k * 2 + ((lv >= 2 && st == 1) ? 1 : 0);
+}
+
+bool UiRestartPending(bool styleOnly)
+{
+    return UiRestartPendingFor(gfxLevel("UI", 3), gfxLevel("UISTYLE", 0), styleOnly);
+}
+
+bool UiRestartPendingFor(int lv, int st, bool styleOnly)
+{
+    lv = lv < 0 ? 0 : (lv > 3 ? 3 : lv);
+    st = (st < 0 || st > 1) ? 0 : st;
+    const int a = UiLookKey(UiLevel(), UiStyle()), b = UiLookKey(lv, st);
+    if ( styleOnly ) // 0 = the 1998 sheets; odd = the modern style
+        return (a == 0) != (b == 0) || (a & 1) != (b & 1);
+    return a != b;
 }
 
 int UiPackScale()

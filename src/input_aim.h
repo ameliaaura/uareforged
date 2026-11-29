@@ -27,6 +27,35 @@ inline float StickToPitch(float stickY, bool invert)
 {
     return invert ? stickY : -stickY;
 }
+
+// The plain inverts (mouse up/down and left/right with the mouse captured, the
+// stick's left/right steering): invert = false leaves the value as it was.
+inline float Axis(float v, bool invert)
+{
+    return invert ? -v : v;
+}
+
+#ifndef __ANDROID__
+// An absolute throttle lever (src/joy_bind.h, 0 = rest .. 1 = full) on an aircraft: the
+// game's speed slider (2) only speeds up or slows down, so this steers the thrust towards
+// the lever's position: full rate when far off, easing in over the last quarter, nothing
+// within 1 %. thrust = the unit's current thrust / its maximum (0..1).
+inline float LeverToSpeedRate(float lever, float thrust)
+{
+    const float d = lever - thrust;
+    if ( d > -0.01f && d < 0.01f )
+        return 0.0f;
+    float r = d * 4.0f;
+    return r > 1.0f ? 1.0f : (r < -1.0f ? -1.0f : r);
+}
+
+// An absolute lever on a tank / car in the throttle layout ("Tank stick layout: AIM"): the
+// lever's position is the forward speed; at rest (under 5 %) the brake holds it.
+inline bool LeverBrakes(float lever)
+{
+    return lever < 0.05f;
+}
+#endif
 }
 
 #endif

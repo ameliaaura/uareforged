@@ -1,6 +1,8 @@
 #ifndef PAD_PAGE_H_INCLUDED
 #define PAD_PAGE_H_INCLUDED
 
+#include <string>
+
 class NC_STACK_ypaworld;
 struct TInputState;
 
@@ -22,6 +24,19 @@ bool IsOpen();
 // (the Input page, the in-mission menu, the mission) sees it.
 void Handle(NC_STACK_ypaworld *yw, TInputState *inpt);
 void Draw(NC_STACK_ypaworld *yw);
+// The controller choices (src/pad_remap.h), shared with the in-mission controller settings: the
+// rows' captions and their next step (applied at once; logged). NextPreset returns true when it
+// left a CUSTOM set (kept aside).
+std::string PresetLabel();
+std::string NoseLabel();
+std::string SideLabel();
+bool NextPreset(const char *how);
+void NextNose(const char *how);
+void NextSide(const char *how);
+#ifndef __ANDROID__
+// an action's caption (src/pad_remap.h): the 1998 key list's (player's language) where it has one
+std::string ActionTitle(NC_STACK_ypaworld *yw, int action);
+#endif
 }
 
 #endif

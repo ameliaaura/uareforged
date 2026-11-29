@@ -21,8 +21,8 @@ The Metropolis Dawn campaigns (Ghorkov, Taerkasten) need the expansion data
 1. Put your Urban Assault folder anywhere on your Mac.
 2. Start *UA Reforged.app*. It asks for the folder on first launch.
 
-With no game folder set, the first start shows one dialog: **Set up everything** (the default)
-or **I already have the game**. *Set up everything* downloads the OpenUA Standalone Package (445 MB)
+With no game folder set, the first start shows one dialog: **Download and play** (the default)
+or **I already have the game**. *Download and play* downloads the OpenUA Standalone Package (445 MB)
 straight from the Metropolis Dawn community's own server onto your Mac, and the Reforge pack with it
 unless you untick it. It is hosted
 by them, not by UA Reforged, and the files belong to Microsoft; UA Reforged never hosts,

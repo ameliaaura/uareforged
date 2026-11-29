@@ -27,6 +27,10 @@ VIAddVersionKey "FileDescription" "${APPNAME} installer"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "LegalCopyright" "Engine: GPL-2.0 (OpenUA / UA_source)"
+VIAddVersionKey "CompanyName" "Amelia Aura"
+VIAddVersionKey "InternalName" "UA-Reforged-Setup"
+VIAddVersionKey "OriginalFilename" "UA-Reforged-${VERSION}-Windows-Setup.exe"
+VIAddVersionKey "Comments" "Installer for UA Reforged, an open-source game engine (GNU GPL version 2). Source: https://github.com/ameliaaura/uareforged"
 
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
@@ -35,7 +39,7 @@ VIAddVersionKey "LegalCopyright" "Engine: GPL-2.0 (OpenUA / UA_source)"
 !define MUI_ICON "${ICON}"
 !define MUI_UNICON "${ICON}"
 !define MUI_ABORTWARNING
-!define MUI_WELCOMEPAGE_TEXT "This installs ${APPNAME} ${VERSION} for your Windows account only (no administrator rights needed).$\r$\n$\r$\n${APPNAME} is the 1998 game Urban Assault on the open-source OpenUA engine, with modern graphics. Unofficial, free, non-commercial fan project.$\r$\n$\r$\nIt contains no game files. On first start one step sets everything up: it fetches the free community OpenUA Standalone Package from the Metropolis Dawn community and the Reforge pack for you, or uses your own Urban Assault folder."
+!define MUI_WELCOMEPAGE_TEXT "This installs ${APPNAME} ${VERSION} for your Windows account only (no administrator rights needed).$\r$\n$\r$\n${APPNAME} is the 1998 game Urban Assault on the open-source OpenUA engine, with modern graphics. Unofficial, free, non-commercial fan project.$\r$\n$\r$\nIt contains no game files. Free. No CD needed: the app gets the game files for you. On first start one step sets everything up (the game from the Metropolis Dawn fan community's server, and the new look), or uses your own Urban Assault folder."
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_TEXT "Start ${APPNAME} now"
 !define MUI_FINISHPAGE_RUN_FUNCTION LaunchGame
@@ -44,7 +48,8 @@ VIAddVersionKey "LegalCopyright" "Engine: GPL-2.0 (OpenUA / UA_source)"
 !define MUI_FINISHPAGE_SHOWREADME_NOTCHECKED
 
 !insertmacro MUI_PAGE_WELCOME
-!insertmacro MUI_PAGE_COMPONENTS
+; no components page: the desktop shortcut is always made on a new install (the uninstaller removes it); an update
+; keeps the desktop as the player left it (SecDesktop)
 ; no folder page and no file list: both would show the player's account folder (it shows when they stream or share
 ; a screenshot). It always installs to the per-user Programs folder; the zip is there for any other place.
 !insertmacro MUI_PAGE_INSTFILES
@@ -94,6 +99,8 @@ Section "${APPNAME} (required)" SecMain
   WriteRegDWORD HKCU "${UNINSTKEY}" "EstimatedSize" ${EST_KB}
 SectionEnd
 
+; the desktop shortcut: made by every install the player runs; a silent update over an existing install makes it only
+; when it is still there (no shortcut comes back after the player removed it)
 Section "Desktop shortcut" SecDesktop
   ${IfNot} ${Silent}
   ${OrIf} $WASINSTALLED == ""
@@ -102,11 +109,6 @@ Section "Desktop shortcut" SecDesktop
     CreateShortCut "$DESKTOP\${APPNAME}.lnk" "$INSTDIR\${STUB}" "" "$INSTDIR\${STUB}" 0
   ${EndIf}
 SectionEnd
-
-!insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecMain} "The UA Reforged engine and its launcher, with Start menu shortcuts. No game files."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "Put a ${APPNAME} shortcut on the desktop."
-!insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 ; Uninstall: the program files and shortcuts. Your saved games, the downloaded game and the Reforge pack in
 ; %LOCALAPPDATA%\UA Reforged stay unless you say so (silent: "Uninstall.exe /S /PURGE" removes them too).

@@ -1,3 +1,4 @@
+#include "../display_layout.h"
 #include "parsers.h"
 #include <strings.h>
 #ifdef UA_VR_ENABLED
@@ -7,6 +8,7 @@ extern int yw_vrProfileCfgVer; // yw_save.cpp (profile version)
 #include "../fmtlib/core.h"
 #include "../fmtlib/printf.h"
 #include "../yw.h"
+#include "../gfxsettings.h"
 #include "../yparobo.h"
 #include "../ypaflyer.h"
 #include "../ypacar.h"
@@ -15,11 +17,25 @@ extern int yw_vrProfileCfgVer; // yw_save.cpp (profile version)
 #include "../system/movie.h"
 #include "../bitmap.h"
 #include "../pad_remap.h"
+#include "../aituning.h"
+#include "../report_box.h"
+#include "../report_key.h"
 
 namespace World
 {
 namespace Parsers
 {
+
+// "enable = <owner>" / "disable = <owner>": an owner 0..31 as a bit; anything else is a damaged file
+static bool OwnerBit(ScriptParser::Parser &parser, const std::string &v, uint32_t *bit)
+{
+    const long n = parser.stol(v, NULL, 0);
+    if ( n < 0 || n > 31 )
+        return false;
+    *bit = 1u << n;
+    return true;
+}
+
 
 
 
@@ -88,9 +104,23 @@ int UserParser::Handle(ScriptParser::Parser &parser, const std::string &p1, cons
     {
         Stok stok(p2, "_ \t");
         std::string val;
-        if ( stok.GetNext(&val) )
         {
-            int plid = parser.stol(val, NULL, 0);
+            // any non-zero statistic or play time on this line: the profile has been played
+            Stok all(p2, "_ \t");
+            std::string v;
+            all.GetNext(&v); // the slot number
+            while ( all.GetNext(&v) )
+                if ( parser.stol(v, NULL, 0) != 0 )
+                    _o._GameShell->_profileProgress = true;
+        }
+        int plid = stok.GetNext(&val) ? parser.stol(val, NULL, 0) : -1;
+        if ( plid < 0 || plid >= (int)_o._playersStats.size() )
+        {
+            // a slot outside the eight owners (a damaged profile): the line is ignored
+            ypa_log_out("profile: playerstatus for slot %d ignored (0..%d)\n", plid, (int)_o._playersStats.size() - 1);
+        }
+        else
+        {
             if ( stok.GetNext(&val) )
             {
                 _o._playersStats[plid].DestroyedUnits = parser.stol(val, NULL, 0);
@@ -164,6 +194,9 @@ int UserParser::Handle(ScriptParser::Parser &parser, const std::string &p1, cons
 
 
 
+// Send Feedback key of the input section being read (src/report_key.h)
+static bool s_reportNamed = false, s_reportNewInput = false;
+
 bool InputParser::IsScope(ScriptParser::Parser &parser, const std::string &word, const std::string &opt)
 {
     if ( !StriCmp(word, "new_input") )
@@ -173,6 +206,10 @@ bool InputParser::IsScope(ScriptParser::Parser &parser, const std::string &word,
             k.PKeyCode = 0;
             k.NKeyCode = 0;
         }
+        // Send Feedback (port addition): decided at this section's end (src/report_key.h); nothing from the profile
+        // loaded before
+        s_reportNamed = false;
+        s_reportNewInput = true;
 
         // Engine hum is off unless the profile being loaded asks for it — so a
         // profile saved before the setting existed cannot inherit "on" from
@@ -182,10 +219,16 @@ bool InputParser::IsScope(ScriptParser::Parser &parser, const std::string &word,
 
         // Same for the vertical aim inverts: off (push up = aim up) unless the
         // profile being loaded says otherwise.
-        _o._preferences &= ~(World::PREF_INVERTAIM_TANK | World::PREF_INVERTAIM_AIR);
+        _o._preferences &= ~(World::PREF_INVERTAIM_TANK | World::PREF_INVERTAIM_AIR |
+                             World::PREF_INVERT_MOUSE_Y | World::PREF_INVERT_MOUSE_X | World::PREF_INVERT_PAD_X);
 
-        // game controller buttons: the defaults unless the profile says otherwise
+        // Shift-click routes as in 1998, unless the profile says otherwise
+        _o._preferences &= ~World::PREF_ROUTE_APPEND;
+
+        // game controller buttons and stick choices: the 1998 ones unless the profile says otherwise
         PadRemap::Active().Reset();
+        PadRemap::ActiveSticks() = PadRemap::Sticks();
+        PadRemap::ActiveKept() = PadRemap::Kept();
 #ifdef UA_VR_ENABLED
         // the keys never leak from the previously loaded profile:
         // PANELS FIXED, no moved layout, QUICK STATION follows the mode, unless the
@@ -203,7 +246,7 @@ bool InputParser::IsScope(ScriptParser::Parser &parser, const std::string &word,
             _o._preferences |= World::PREF_MOVIEHD;
         else
             _o._preferences &= ~World::PREF_MOVIEHD;
-        System::TMovie::SetHDEnabled(hdDefault);
+        System::TMovie::SetHDEnabled(GfxSettings::VideosHd(hdDefault)); // desktop look rules: the look decides
 
         // Same again for "Fullscreen Movies", seeded from gfx.movie_scale.
         bool fillDefault = System::TMovie::FillDefaultFromIni();
@@ -218,6 +261,9 @@ bool InputParser::IsScope(ScriptParser::Parser &parser, const std::string &word,
         // default to fall back on: restoring retouched-out pixels is opt-in.
         _o._preferences &= ~World::PREF_WALLSIG;
         HDTex::SetSignaturesEnabled(false);
+
+        // "Enemy commanders" (Options): 1998 unless the profile being loaded says otherwise
+        AITune::SetChoice(AITune::CHOICE_1998);
 
 #ifdef UA_VR_ENABLED
         // VR comfort vignette: back to the default (Low) unless the profile says otherwise.
@@ -244,23 +290,55 @@ bool InputParser::IsScope(ScriptParser::Parser &parser, const std::string &word,
         return true;
     }
     else if ( !StriCmp(word, "modify_input") )
+    {
+        s_reportNewInput = false;
         return true;
+    }
 
     return false;
+}
+
+// the end of a new_input section: the Send Feedback key by src/report_key.h, into the settings and the live hotkey slot
+static void ReportKeyAtEnd(NC_STACK_ypaworld &o)
+{
+    UserData::TInputConf &rep = o._GameShell->InputConfig[World::INPUT_BIND_REPORT];
+    std::vector<int16_t> other;
+    for (size_t i = 1; i < o._GameShell->InputConfig.size(); i++)
+        if ( i != (size_t)World::INPUT_BIND_REPORT )
+        {
+            other.push_back(o._GameShell->InputConfig[i].PKeyCode);
+            other.push_back(o._GameShell->InputConfig[i].NKeyCode);
+        }
+    const int16_t k = ReportKey::Choose(s_reportNamed, rep.PKeyCode, other, Input::KC_F12);
+    rep.Type = World::INPUT_BIND_TYPE_HOTKEY;
+    rep.KeyID = ReportBox::kHotkeyId;
+    rep.PKeyCode = k;
+    rep.NKeyCode = 0;
+    const std::string &name = Input::Engine.KeyNamesTable.at(k).Name;
+    Input::Engine.SetHotKey(ReportBox::kHotkeyId, k && !name.empty() ? name : std::string("nop"));
+    printf("input: Send Feedback key %s (%s)\n", k && !name.empty() ? name.c_str() : "none",
+           s_reportNamed ? "the profile's own" : (k ? "default" : "default key taken by another action: unbound"));
 }
 
 int InputParser::Handle(ScriptParser::Parser &parser, const std::string &p1, const std::string &p2)
 {
     if ( !StriCmp(p1, "end") )
+    {
+        if ( s_reportNewInput )
+            ReportKeyAtEnd(_o);
+        s_reportNewInput = false;
         return ScriptParser::RESULT_SCOPE_END;
+    }
 
     _o._GameShell->savedDataFlags |= World::SDF_INPUT;
 
-    // padbtn_<action> = <button>: game controller button bindings (src/pad_remap.h);
-    // unknown actions or button names are logged and skipped, never a parse error
+    // padbtn_<action> = <button>: game controller button bindings, padstick_* / padcustom*: the
+    // controller choices (src/pad_remap.h); unknown actions, button names or values are logged and
+    // skipped, never a parse error
     {
         std::string padWarn;
-        if ( PadRemap::ParseLine(PadRemap::Active(), p1, p2, &padWarn) )
+        if ( PadRemap::ParseLine(PadRemap::Active(), p1, p2, &padWarn)
+             || PadRemap::ParseSetupLine(PadRemap::ActiveSticks(), PadRemap::ActiveKept(), p1, p2, &padWarn) )
         {
             if ( !padWarn.empty() )
                 ypa_log_out("WARNING: %s (ignored)\n", padWarn.c_str());
@@ -311,6 +389,22 @@ int InputParser::Handle(ScriptParser::Parser &parser, const std::string &p1, con
         else
             _o._preferences &= ~World::PREF_INVERTAIM_AIR;
     }
+    else if ( !StriCmp(p1, "invert_mouse_y") || !StriCmp(p1, "invert_mouse_x") || !StriCmp(p1, "invert_pad_x") )
+    {
+        const uint32_t bit = !StriCmp(p1, "invert_mouse_y") ? World::PREF_INVERT_MOUSE_Y
+                           : (!StriCmp(p1, "invert_mouse_x") ? World::PREF_INVERT_MOUSE_X : World::PREF_INVERT_PAD_X);
+        if ( StrGetBool(p2) )
+            _o._preferences |= bit;
+        else
+            _o._preferences &= ~bit;
+    }
+    else if ( !StriCmp(p1, "routequeue") )
+    {
+        if ( StrGetBool(p2) )
+            _o._preferences |= World::PREF_ROUTE_APPEND;
+        else
+            _o._preferences &= ~World::PREF_ROUTE_APPEND;
+    }
     else if ( !StriCmp(p1, "forcefeedback") )
     {
         if ( StrGetBool(p2) )
@@ -338,7 +432,7 @@ int InputParser::Handle(ScriptParser::Parser &parser, const std::string &p1, con
         else
             _o._preferences &= ~World::PREF_MOVIEHD;
 
-        System::TMovie::SetHDEnabled( (_o._preferences & World::PREF_MOVIEHD) != 0 );
+        System::TMovie::SetHDEnabled( GfxSettings::VideosHd((_o._preferences & World::PREF_MOVIEHD) != 0) );
     }
     else if ( !StriCmp(p1, "moviefill") )
     {
@@ -354,6 +448,8 @@ int InputParser::Handle(ScriptParser::Parser &parser, const std::string &p1, con
 
         System::TMovie::SetFillEnabled( (_o._preferences & World::PREF_MOVIEFILL) != 0 );
     }
+    else if ( !StriCmp(p1, "enemy_commander") )
+        AITune::SetChoice(AITune::ChoiceFromKey(p2)); // "1998" / "smarter" (src/aituning.h); older versions skip it
     else if ( !StriCmp(p1, "signatures") )
     {
         // Absent from every profile written before this existed; the scope
@@ -536,6 +632,8 @@ int InputParser::Handle(ScriptParser::Parser &parser, const std::string &p1, con
             bool ok = false;
 
             int cfgIdex = parser.stoi( Stok::Fast(p1.substr(13), "] \t=\n") );
+            if ( cfgIdex == ReportBox::kHotkeyId )
+                s_reportNamed = true; // the profile's own Send Feedback key (or "nop"): kept as it is
 
             if ( !Input::Engine.SetHotKey(cfgIdex, buf) )
             {
@@ -809,11 +907,17 @@ int VhclProtoParser::Handle(ScriptParser::Parser &parser, const std::string &p1,
     }
     else if ( !StriCmp(p1, "enable") )
     {
-        _vhcl->disable_enable_bitmask |= 1 << parser.stol(p2, NULL, 0);
+        uint32_t bit = 0;
+        if ( !OwnerBit(parser, p2, &bit) )
+            return ScriptParser::RESULT_BAD_DATA;
+        _vhcl->disable_enable_bitmask |= bit;
     }
     else if ( !StriCmp(p1, "disable") )
     {
-        _vhcl->disable_enable_bitmask &= ~(1 << parser.stol(p2, NULL, 0));
+        uint32_t bit = 0;
+        if ( !OwnerBit(parser, p2, &bit) )
+            return ScriptParser::RESULT_BAD_DATA;
+        _vhcl->disable_enable_bitmask &= ~bit;
     }
     else if ( !StriCmp(p1, "name") )
     {
@@ -993,10 +1097,14 @@ int VhclProtoParser::Handle(ScriptParser::Parser &parser, const std::string &p1,
     else if ( !StriCmp(p1, "weapon") )
     {
         _vhcl->weapon = parser.stol(p2, NULL, 0);
+        if ( _vhcl->weapon < -1 || _vhcl->weapon >= (int)_o._weaponProtos.size() )
+            return ScriptParser::RESULT_BAD_DATA;   // no such weapon (a damaged file)
     }
     else if ( !StriCmp(p1, "mgun") )
     {
         _vhcl->mgun = parser.stol(p2, NULL, 0);
+        if ( _vhcl->mgun < -1 || _vhcl->mgun >= (int)_o._weaponProtos.size() )
+            return ScriptParser::RESULT_BAD_DATA;
     }
     else if ( !StriCmp(p1, "fire_x") )
     {
@@ -1307,6 +1415,8 @@ bool VhclProtoParser::IsScope(ScriptParser::Parser &parser, const std::string &w
     {
         _roboTmp = TRoboProto();
         _vhclID = parser.stol(opt, NULL, 0);
+        if ( _vhclID < 0 || _vhclID >= (int)_o._vhclProtos.size() )
+            return false;   // a damaged file: no such vehicle slot
         _vhcl = &_o._vhclProtos.at(_vhclID);
         
         *_vhcl = TVhclProto();
@@ -1369,6 +1479,8 @@ bool VhclProtoParser::IsScope(ScriptParser::Parser &parser, const std::string &w
     else if ( !StriCmp(word, "modify_vehicle") )
     {
         _vhclID = parser.stol(opt, NULL, 0);
+        if ( _vhclID < 0 || _vhclID >= (int)_o._vhclProtos.size() )
+            return false;
         _vhcl = &_o._vhclProtos.at(_vhclID);
         
         _vhcl->Index = _vhclID;
@@ -1397,6 +1509,8 @@ bool WeaponProtoParser::IsScope(ScriptParser::Parser &parser, const std::string 
     if (!StriCmp(word, "new_weapon"))
     {
         int wpnId = parser.stol(opt, NULL, 0);
+        if ( wpnId < 0 || wpnId >= (int)_o._weaponProtos.size() )
+            return false;   // a damaged file: no such weapon slot
         _wpn = &_o._weaponProtos[wpnId];
 
         *_wpn = TWeapProto();
@@ -1455,6 +1569,8 @@ bool WeaponProtoParser::IsScope(ScriptParser::Parser &parser, const std::string 
     else if (!StriCmp(word, "modify_weapon"))
     {
         int wpnId = parser.stol(opt, NULL, 0);
+        if ( wpnId < 0 || wpnId >= (int)_o._weaponProtos.size() )
+            return false;
         _wpn = &_o._weaponProtos[wpnId];
 
         _o._upgradeWeaponId = wpnId;
@@ -1484,11 +1600,17 @@ int WeaponProtoParser::Handle(ScriptParser::Parser &parser, const std::string &p
     }
     else if ( !StriCmp(p1, "enable") )
     {
-        _wpn->enable_mask |= 1 << parser.stol(p2, NULL, 0);
+        uint32_t bit = 0;
+        if ( !OwnerBit(parser, p2, &bit) )
+            return ScriptParser::RESULT_BAD_DATA;
+        _wpn->enable_mask |= bit;
     }
     else if ( !StriCmp(p1, "disable") )
     {
-        _wpn->enable_mask &= ~(1 << parser.stol(p2, NULL, 0));
+        uint32_t bit = 0;
+        if ( !OwnerBit(parser, p2, &bit) )
+            return ScriptParser::RESULT_BAD_DATA;
+        _wpn->enable_mask &= ~bit;
     }
     else if ( !StriCmp(p1, "name") )
     {
@@ -1737,6 +1859,8 @@ bool BuildProtoParser::IsScope(ScriptParser::Parser &parser, const std::string &
     if (!StriCmp(word, "new_building"))
     {
         int bldId = parser.stol(opt, NULL, 0);
+        if ( bldId < 0 || bldId >= (int)_o._buildProtos.size() )
+            return false;   // a damaged file: no such building slot
 
         _o._buildProtos[bldId] = TBuildingProto();
         _bld = &_o._buildProtos[bldId];
@@ -1750,6 +1874,8 @@ bool BuildProtoParser::IsScope(ScriptParser::Parser &parser, const std::string &
     else if (!StriCmp(word, "modify_building"))
     {
         int bldId = parser.stol(opt, NULL, 0);
+        if ( bldId < 0 || bldId >= (int)_o._buildProtos.size() )
+            return false;
 
         _bld = &_o._buildProtos[bldId];
         _bld->Index = bldId;
@@ -1789,11 +1915,17 @@ int BuildProtoParser::Handle(ScriptParser::Parser &parser, const std::string &p1
     }
     else if ( !StriCmp(p1, "enable") )
     {
-        _bld->EnableMask |= 1 << parser.stol(p2, NULL, 0);
+        uint32_t bit = 0;
+        if ( !OwnerBit(parser, p2, &bit) )
+            return ScriptParser::RESULT_BAD_DATA;
+        _bld->EnableMask |= bit;
     }
     else if ( !StriCmp(p1, "disable") )
     {
-        _bld->EnableMask &= ~(1 << parser.stol(p2, NULL, 0));
+        uint32_t bit = 0;
+        if ( !OwnerBit(parser, p2, &bit) )
+            return ScriptParser::RESULT_BAD_DATA;
+        _bld->EnableMask &= ~bit;
     }
     else if ( !StriCmp(p1, "name") )
     {
@@ -3490,10 +3622,22 @@ int LevelMapsParser::Handle(ScriptParser::Parser &parser, const std::string &p1,
 
 
 
+bool VideoParser::IsScope(ScriptParser::Parser &parser, const std::string &word, const std::string &opt)
+{
+    if ( StriCmp(word, "new_video") )
+        return false;
+    // A profile without the screen-fit lines (older or new profile) means the
+    // defaults, not whatever the previous profile chose.
+    GFX::Engine.SetDisplayLayout(DisplayLayout::ASPECT_AUTO, DisplayLayout::UISIZE_AUTO);
+    GFX::Engine.SetTvMode(false);
+    return true;
+}
+
 int VideoParser::Handle(ScriptParser::Parser &parser, const std::string &p1, const std::string &p2)
 {
     if ( !StriCmp(p1, "end") )
     {
+
         if ( GFX::Engine.getWDD_drawPrim() )
             _o._GameShell->GFXFlags |= World::GFX_FLAG_DRAWPRIMITIVES;
         else
@@ -3514,6 +3658,18 @@ int VideoParser::Handle(ScriptParser::Parser &parser, const std::string &p1, con
         int modeid = parser.stoi(p2);
         _o._gameDefaultRes = Common::Point((modeid >> 12 & 0xFFF), (modeid & 0xFFF));
         _o._GameShell->game_default_res = modeid;
+        // the 1998 field is the only size in an original / imported profile: it is the saved size (the
+        // ";#!gfxmode" lines, written after it, override it) and the game resolution when this display offers it
+        _o._GameShell->_savedMode = _o._gameDefaultRes;
+        const std::vector<GFX::GfxMode> &vm = GFX::GFXEngine::Instance.GetAvailableModes();
+        for (size_t i = 0; i < vm.size(); ++i)
+            if ( vm[i].w == _o._gameDefaultRes.x && vm[i].h == _o._gameDefaultRes.y )
+            {
+                _o._GameShell->_gfxModeIndex = i;
+                _o._gfxMode = vm[i];
+                _o._GameShell->_gfxMode = vm[i];
+                break;
+            }
     }
     else if ( !StriCmp(p1, "farview") )
     {
@@ -3596,8 +3752,29 @@ int VideoParser::Handle(ScriptParser::Parser &parser, const std::string &p1, con
             _o._GameShell->enemyIndicator = false;
         }
     }
-    else if ( !StriCmp(p1, "gfxmode") )
+    else if ( !StriCmp(p1, "aspect") )
     {
+        GFX::Engine.SetDisplayLayout(DisplayLayout::ParseAspect(p2.c_str()), GFX::Engine.PlayerUiSize());
+    }
+    else if ( !StriCmp(p1, "uisize") )
+    {
+        GFX::Engine.SetDisplayLayout(GFX::Engine.PlayerAspect(), DisplayLayout::ParseUiSize(p2.c_str()));
+    }
+    else if ( !StriCmp(p1, "tvmode") )
+    {
+        GFX::Engine.SetTvMode(DisplayLayout::ParseTvMode(p2.c_str()));
+    }
+    else if ( !StriCmp(p1, "resfit") )
+    {
+        _o._GameShell->_resFitAsked = parser.stoi(p2) != 0;
+    }
+    else if ( !StriCmp(p1, "gfxmode") || !StriCmp(p1, "gfxmode2") )
+    {
+
+        // gfxmode = a size 0.8.5 and older accept (from their primary-display list),
+        // gfxmode2 (written after it, skipped by them) = the exact size; the later line
+        // wins when this display offers it, else the gfxmode size stays. The windowed
+        // flag applies either way.
         Stok stok(p2, " _");
         std::string resW, resH, resWin;
         
@@ -3606,7 +3783,16 @@ int VideoParser::Handle(ScriptParser::Parser &parser, const std::string &p1, con
             int w = parser.stoi(resW);
             int h = parser.stoi(resH);
             int win = parser.stoi(resWin);
+            _o._GameShell->_savedMode = Common::Point(w, h); // what the profile says, offered here or not
+
+            if (win)
+                _o._GameShell->GFXFlags |= World::GFX_FLAG_WINDOWED;
+            else
+                _o._GameShell->GFXFlags &= ~World::GFX_FLAG_WINDOWED;
             
+            // a saved size this display does not list (an earlier version offered it, the display changed)
+            // stays in the list as saved, so it is used and written back unchanged; never silently replaced
+            GFX::GFXEngine::Instance.KeepMode(w, h);
             const std::vector<GFX::GfxMode> &pModes = GFX::GFXEngine::Instance.GetAvailableModes();
             for (size_t i = 0; i < pModes.size(); ++i)
             {
@@ -3615,12 +3801,6 @@ int VideoParser::Handle(ScriptParser::Parser &parser, const std::string &p1, con
                 {
                     _o._GameShell->_gfxModeIndex = i;
                     _o._gfxMode = mode;
-
-                    if (win)
-                        _o._GameShell->GFXFlags |= World::GFX_FLAG_WINDOWED;
-                    else
-                        _o._GameShell->GFXFlags &= ~World::GFX_FLAG_WINDOWED;
-
                     _o._GameShell->_gfxMode = mode;
                     break;
                 }
@@ -3698,6 +3878,13 @@ bool LevelStatusParser::IsScope(ScriptParser::Parser &parser, const std::string 
         return false;
 
     _levelId = parser.stoi(opt);
+    if ( _levelId < 0 || _levelId >= (int)_o._globalMapRegions.MapRegions.size() )
+    {
+        // a damaged file: not a level of the campaign map (its lines are skipped, as unknown words are)
+        ypa_log_out("levelstatus %d ignored (0..%d)\n", _levelId, (int)_o._globalMapRegions.MapRegions.size() - 1);
+        _levelId = 0;
+        return false;
+    }
     return true;
 }
 
@@ -3713,6 +3900,8 @@ int LevelStatusParser::Handle(ScriptParser::Parser &parser, const std::string &p
     {
         if ( _o._globalMapRegions.MapRegions[_levelId].Status != TMapRegionInfo::STATUS_NONE )
             _o._globalMapRegions.MapRegions[_levelId].Status = parser.stoi(p2);
+        if ( parser.stoi(p2) == TMapRegionInfo::STATUS_COMPLETED )
+            _o._GameShell->_profileProgress = true; // read from this profile, not left over from the last one
     }
     else
         return ScriptParser::RESULT_UNKNOWN;

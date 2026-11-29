@@ -72,6 +72,14 @@ public:
         return (haptic && effectID >= 0);
     }
 
+#ifndef __ANDROID__
+    // bound to this device (the owner stops and unbinds every such effect before SDL closes it)
+    bool Uses(const SDL_Haptic *dev) const
+    {
+        return dev && haptic == dev;
+    }
+#endif
+
 protected:
 
     static void DefaultPeriodic(SDL_HapticEffect &eff)
@@ -416,6 +424,25 @@ public:
 protected:
     SDL_HapticEffect updater;
 };
+
+#ifndef __ANDROID__
+// A force-feedback device is going away: stop, destroy and unbind every effect bound to it, so
+// nothing uses its handle after SDL_HapticClose (their later calls do nothing). Returns how many.
+inline int ReleaseEffects(FFEffect *const *effects, int count, const SDL_Haptic *dev)
+{
+    int n = 0;
+    for (int i = 0; i < count && dev; i++)
+    {
+        if ( effects[i] && effects[i]->Uses(dev) )
+        {
+            effects[i]->Stop();
+            effects[i]->Unbind();
+            n++;
+        }
+    }
+    return n;
+}
+#endif
 
 }}
 

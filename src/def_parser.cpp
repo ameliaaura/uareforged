@@ -67,12 +67,15 @@ int Parser::ParseRoutine(const std::string &filename, HandlersList &callbacks, i
     std::string p2;
 
     int selectedHandler = -1;
+    _strictNumbers = (flags & FLAG_STRICT_NUMBERS) != 0;
 
     while ( ParseNextLine(&p1, &p2) )
     {
         if ( selectedHandler != -1 )
         {
             int res = callbacks[ selectedHandler ]->Handle(*this, p1, p2);
+            if ( _numberError && res != RESULT_UNKNOWN )
+                res = RESULT_BAD_DATA;      // FLAG_STRICT_NUMBERS: a number of this line could not be read
 
             if ( res == RESULT_SCOPE_END )
             {
@@ -120,6 +123,12 @@ int Parser::ParseRoutine(const std::string &filename, HandlersList &callbacks, i
                     selectedHandler = i;
                     break;
                 }
+            }
+
+            if ( _numberError )
+            {
+                ypa_log_out("PARSE ERROR: script %s line #%d bad number in %s.\n", filename.c_str(), _line, p1.c_str());
+                return RESULT_BAD_DATA;
             }
 
             if ( selectedHandler == -1 && (flags & FLAG_NO_SCOPE_SKIP) )
@@ -210,6 +219,18 @@ bool Parser::ParseStringList(const Engine::StringList &slist, HandlersList &call
     return true;
 }
 
+// a number that could not be read: a message box (game data), or, for a saved game (FLAG_STRICT_NUMBERS), only
+// the log line and the parse fails after this line
+void Parser::NumberError(const std::string &msg)
+{
+    if ( _strictNumbers )
+    {
+        _numberError = true;
+        return;
+    }
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Error parsing file", msg.c_str(), NULL);
+}
+
 long Parser::stol(const std::string& str, std::size_t* __idx, int __base)
 {
     try {
@@ -221,7 +242,7 @@ long Parser::stol(const std::string& str, std::size_t* __idx, int __base)
         
         ypa_log_out(errmsg.c_str());
         
-        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Error parsing file", errmsg.c_str(), NULL);
+        NumberError(errmsg);
                 
         if (str[0] == '-')
             return std::numeric_limits<int32_t>::min();
@@ -233,7 +254,7 @@ long Parser::stol(const std::string& str, std::size_t* __idx, int __base)
         
         ypa_log_out(errmsg.c_str());
         
-        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Error parsing file", errmsg.c_str(), NULL);
+        NumberError(errmsg);
         
         return 0;
     }
@@ -250,7 +271,7 @@ int Parser::stoi(const std::string& str, std::size_t* __idx, int __base)
         
         ypa_log_out(errmsg.c_str());
         
-        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Error parsing file", errmsg.c_str(), NULL);
+        NumberError(errmsg);
                 
         if (str[0] == '-')
             return std::numeric_limits<int32_t>::min();
@@ -262,7 +283,7 @@ int Parser::stoi(const std::string& str, std::size_t* __idx, int __base)
         
         ypa_log_out(errmsg.c_str());
         
-        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Error parsing file", errmsg.c_str(), NULL);
+        NumberError(errmsg);
         
         return 0;
     }
@@ -279,7 +300,7 @@ float Parser::stof(const std::string& str, std::size_t* __idx)
         
         ypa_log_out(errmsg.c_str());
         
-        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Error parsing file", errmsg.c_str(), NULL);
+        NumberError(errmsg);
         
         return 0.0;
     }
@@ -296,7 +317,7 @@ double Parser::stod(const std::string& str, std::size_t* __idx)
         
         ypa_log_out(errmsg.c_str());
         
-        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Error parsing file", errmsg.c_str(), NULL);
+        NumberError(errmsg);
         
         return 0.0;
     }

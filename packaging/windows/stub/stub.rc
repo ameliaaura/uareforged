@@ -1,17 +1,31 @@
+// "UA Reforged.exe" resources. build-windows.sh fills in @VERSION@ / @VERSION_COMMA@ before windres.
+#include <winver.h>
+
 1 ICON "icon.ico"
+1 24 "stub.manifest"
+
 1 VERSIONINFO
-FILEVERSION 0,8,5,0
-PRODUCTVERSION 0,8,5,0
+FILEVERSION @VERSION_COMMA@
+PRODUCTVERSION @VERSION_COMMA@
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEFLAGS 0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE 0
 BEGIN
   BLOCK "StringFileInfo"
   BEGIN
     BLOCK "040904B0"
     BEGIN
+      VALUE "CompanyName", "Amelia Aura"
       VALUE "FileDescription", "UA Reforged"
+      VALUE "FileVersion", "@VERSION@"
+      VALUE "InternalName", "UA Reforged"
+      VALUE "OriginalFilename", "UA Reforged.exe"
       VALUE "ProductName", "UA Reforged"
-      VALUE "ProductVersion", "0.8.5"
-      VALUE "FileVersion", "0.8.5"
+      VALUE "ProductVersion", "@VERSION@"
       VALUE "LegalCopyright", "GPL-2.0 (OpenUA / UA_source)"
+      VALUE "Comments", "Starts the UA Reforged launcher. Open source (GNU GPL version 2): https://github.com/ameliaaura/uareforged"
     END
   END
   BLOCK "VarFileInfo"

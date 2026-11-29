@@ -107,6 +107,10 @@ public:
     virtual float GetRadiusRobo();
     virtual float GetStartHeight();
     
+    // the look switch's snapshot (src/look_snapshot.cpp): the delay / ignore-builds flags as they are
+    int GetFlagsRaw() const { return _mislFlags & ~FLAG_MISL_VIEW; }
+    void SetFlagsRaw(int f) { _mislFlags = (_mislFlags & FLAG_MISL_VIEW) | (f & ~FLAG_MISL_VIEW); }
+
     vec3d CalcForceVector();
     bool TubeCollisionTest();
 

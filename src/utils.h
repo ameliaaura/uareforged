@@ -126,6 +126,9 @@ FSMgr::FileHandle uaOpenFile(const std::string &src_path, const std::string &mod
 FSMgr::DirIter uaOpenDir(const std::string &dir);
 
 bool uaDeleteFile(const std::string &path);
+// Replace (or create) a file in one step (temp file + rename); the old file stays as
+// it was if anything fails. Logs the failure.
+bool uaReplaceFile(const std::string &src_path, const std::string &data);
 bool uaDeleteDir(const std::string &path);
 bool uaCreateDir(const std::string &path);
 bool uaFileExist(const std::string &path);

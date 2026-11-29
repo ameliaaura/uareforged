@@ -3,6 +3,7 @@
 
 #include <map>
 #include <queue>
+#include <string>
 #include "idev.h"
 #include "utils.h"
 #include "system/inpt.h"
@@ -49,7 +50,12 @@ public:
     static void OnMouseUp(Common::Point pos, int btn, int clkNum);
     static void OnMouseMove(Common::Point pos, Common::Point rel);
     
+#ifdef __ANDROID__
     static SDL_Haptic * GetJoyHaptic() { return _joyHaptic; };
+#else
+    // the game controller's force feedback; with no game controller, the first stick's
+    static SDL_Haptic * GetJoyHaptic();
+#endif
 
     // Pad rumble (DualSense & friends). Magnitudes 0..65535, ms duration.
     // Returns false if no game controller is open or it cannot rumble, which
@@ -65,10 +71,43 @@ public:
     static uint32_t TakePadPresses();   // down edges since the last call (bit = PadRemap button)
     static uint32_t PadHeld();          // buttons held now
     static void SetPadPage(bool open);  // page open: no button does its action
+    static void SuppressHeldPad();      // buttons held now do nothing until released (bindings or a menu changed)
+    // TV mode's pad pointer (menus without a mouse): the game says each frame whether a menu that
+    // wants it is up (the shell, the in-mission menu); the stick / D-pad then moves the pointer,
+    // A clicks, B is Esc. Only in TV mode.
+    static void SetPadPointer(bool want);
+    // the look switch key (src/look_switch.h): presses of F10 since the last call, first keydown
+    // only (key repeat ignored); 0 none, 1 F10, 2 Shift+F10 (Shift as it was on that keydown)
+    static int TakeLookKeyPress();
+    // F1's first keydown (never its repeats) in the last 300 ms, taken once: Help on the title / Options screens
+    static bool TakeHelpKeyPress();
+    static bool TakeKeymapChanged(); // SDL said the keyboard layout changed (since the last call)
+    // this frame's KbdLastHit came from an auto-repeat keydown (a held key): the Help action ignores it
+    static bool LastHitWasRepeat();
     static int TakePadHotkey();         // next hotkey id pressed on the pad, -1 = none
     static uint32_t PadInputButtons();  // input buttons held through the pad (bit = index)
     static int PadStyle();              // PadRemap::Style of the open controller
     static bool PadConnected();
+    static std::string PadName();       // the open controller's name as the game font can draw it, "" = none
+    static void SetPadVehicle(int vehicle); // PadRemap::Vehicle the player controls now (the sticks follow it)
+
+#ifndef __ANDROID__
+    // Joystick-class devices (src/joy_devices.h, the STICK AND THROTTLE page). Desktop outside a VR
+    // session only; Android and an active VR session keep the 1998 single-device path unchanged.
+    static bool SticksOn();                // the new path is in use (false on Android / in VR)
+    // The throttle as an absolute lever, 0 (rest) .. 1 (full), or -1 when no lever is in charge this
+    // poll. Rule: the input moved last wins between an absolute lever and the relative throttle inputs
+    // (game controller R1/L1, stick forward/back buttons, a centred throttle axis). A lever in charge
+    // that goes away (unplugged, cleared, reset) stays in charge at 0 (no thrust) until another
+    // throttle input is used.
+    static float JoyThrottleLever();
+    static float JoyThrottleLeverMid();    // the same lever about its physical middle, -1..1 (hover craft)
+    static void SetStickPage(bool open);   // page open: no stick control does its action
+    static void ReopenPad();               // the sdlJoy.txt stick is no longer used alone: pick a game controller
+    static void StickMissionStarted();     // a mission starts: levers wait until moved
+    // "Enable Joystick" for the sticks: the query returns true when the player turned it off
+    static void SetJoystickOffQuery(bool (*q)());
+#endif
 
     static void QueryKeyboard(TInputState *arg);
     static void QueryPointer(TClickBoxInf *arg);
@@ -92,6 +131,11 @@ protected:
     static void JoyOpenDevice(int deviceIndex);
     static void JoyCloseDevice();
     static void CheckGameController(uint32_t *btnState);
+#ifndef __ANDROID__
+    static void JoyPickAndOpenSticks();
+    static void CheckSticks(uint32_t *btnState);
+    static void ReleaseSticks();
+#endif
     static void CheckVRControllers(uint32_t *btnState);
     static void VRPointerButton(bool &state, bool down, int sdlBtn);
     static void ReleaseVRPointer();

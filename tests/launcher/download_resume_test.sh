@@ -183,7 +183,7 @@ setup() { # setup <case> <kind game|pack> <env...>: game_get / pack_get as the l
         $SRC
         ask() { echo \"ASK [\$1] buttons [\${*:3}] default [\$2]\"; printf '%s' \"\${ASK_ANSWER:-}\"; }
         if [ \"\$2\" = game ]; then game_get; echo \"RESULT game_get rc=\$?\"
-        else links_load; pack_get; echo \"RESULT pack_get rc=\$?\"; fi
+        else pack_locks_open; links_load; pack_get; echo \"RESULT pack_get rc=\$?\"; fi
     " _ "$T/sup-$c" "$kind" >> "$T/$c.log" 2>&1
 }
 # the game zip must unpack: serve a real zip of a fake game folder

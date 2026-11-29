@@ -304,6 +304,9 @@ void INPEngine::QueryInput(TInputState *state)
             _keyboard.KeyboardQuery(state);
         
         state->HotKeyID = CheckHotKey(state->KbdLastHit);
+        // Help (action 43: title, Options, in a mission): a held key's auto-repeats never ask again
+        if ( state->HotKeyID == 43 && NC_STACK_winp::LastHitWasRepeat() )
+            state->HotKeyID = -1;
 
         // a hotkey pressed on the game controller (its bound action, src/pad_remap.h)
         if ( state->HotKeyID < 0 )
@@ -711,6 +714,19 @@ bool INPEngine::PadThrottleButtons()
 {
     return NC_STACK_winp::PadThrottleButtons();
 }
+
+#ifndef __ANDROID__
+void INPEngine::ReleaseHaptic(SDL_Haptic *dev)
+{
+    if ( !dev )
+        return;
+    FF::FFEffect *all[] = { &_ffTankEngine, &_ffJetEngine, &_ffCopterEngine, &_ffRotDamper, &_ffMGun,
+                            &_ffMissFire, &_ffGrenadeFire, &_ffBombFire, &_ffCollide, &_ffShake };
+    const int n = FF::ReleaseEffects(all, (int)(sizeof(all) / sizeof(all[0])), dev);
+    if ( n )
+        ypa_log_out("force feedback: %d effect(s) released before the device closed\n", n);
+}
+#endif
 
 bool INPEngine::EngineRumble()
 {

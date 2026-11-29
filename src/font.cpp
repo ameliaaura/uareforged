@@ -1,6 +1,7 @@
 #include <string.h>
 #include "includes.h"
 #include "font.h"
+#include "font_txt.h"
 
 
 
@@ -187,13 +188,20 @@ void FontUA::op17(CmdStream *pos, int16_t arg)
     FontUA::store_s16(pos, arg);
 }
 
+// The text's byte count is stored in 16 bits and the reader skips exactly that many bytes, so a longer text (a damaged
+// language file, a long text after filling in its parts) is cut (src/font_txt.h): the count and the bytes written
+// always agree and the command stream stays in step, whatever the caller built.
 void FontUA::add_txt(CmdStream *pos, int16_t block_width, uint16_t flag, const std::string &string)
 {
+    const size_t n = TxtBytes(string);
     FontUA::store_u16(pos, 18);
     FontUA::store_s16(pos, block_width);
     FontUA::store_u16(pos, flag);
-    FontUA::store_u16(pos, string.size());
-    FontUA::store_string(pos, string);
+    FontUA::store_u16(pos, (uint16_t)n);
+    if ( n == string.size() )
+        FontUA::store_string(pos, string);
+    else
+        FontUA::store_string(pos, string.substr(0, n));
 }
 
 void FontUA::copy_position(CmdStream *pos)

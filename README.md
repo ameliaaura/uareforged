@@ -3,9 +3,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ameliaaura/uareforged/releases"><img alt="Desktop 0.8.5" src="https://img.shields.io/badge/desktop-0.8.5-2f81f7"></a>
+  <a href="https://github.com/ameliaaura/uareforged/releases"><img alt="Desktop 0.8.7" src="https://img.shields.io/badge/desktop-0.8.7-2f81f7"></a>
   <a href="https://github.com/ameliaaura/uareforged/releases"><img alt="Quest 0.9.2" src="https://img.shields.io/badge/Quest-0.9.2-8957e5"></a>
-  <img alt="Platforms: macOS, Windows, Meta Quest 3" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Quest%203-555">
+  <img alt="Platforms: macOS, Windows, Linux, Meta Quest 3" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20Quest%203-555">
   <a href="LICENSE"><img alt="Engine licence: GPL-2.0" src="https://img.shields.io/badge/engine-GPL--2.0-3fb950"></a>
   <a href="https://github.com/ameliaaura/uareforged/actions/workflows/build.yml"><img alt="Build" src="https://github.com/ameliaaura/uareforged/actions/workflows/build.yml/badge.svg"></a>
 </p>
@@ -46,7 +46,7 @@ Choose its folder instead. We never host or ship Microsoft's game files.
 |---|---|---|---|
 | **1** | [Download](https://uareforged.pages.dev/downloads/#install-h) the zip, drag *UA Reforged* to Applications | [Download](https://uareforged.pages.dev/downloads/#install-win-h) and run the installer | Turn on [Developer Mode](https://uareforged.pages.dev/downloads/#quest-devmode-h) and plug the headset into your Mac or PC |
 | **2** | First open: *System Settings > Privacy & Security >* **Open Anyway** (needs an admin password) | SmartScreen: **More info > Run anyway** | Start UA Reforged on the computer and click **[Install on my Quest](https://uareforged.pages.dev/downloads/#quest-computer-h)** |
-| **3** | Click **Set up everything** (the game + the Reforge pack in one step), then **Play** | Click **Set up everything** (the game + the Reforge pack in one step), then **Play** | In the headset: *Unknown Sources > UA Reforged VR*, then **Get the game** and the pack |
+| **3** | Click **Download and play** (the game + the Reforge pack in one step; then the game starts) | Click **Download and play** (the game + the Reforge pack in one step; then the game starts) | In the headset: *Unknown Sources > UA Reforged VR*, then **Get the game** and the pack |
 | ▶ | [Step by step](docs/INSTALL.md#macos) | [Step by step](docs/INSTALL.md#windows) | [Step by step](docs/INSTALL.md#meta-quest-3) |
 
 **Linux (new in 0.8.5, x86_64):** an AppImage (or a tar.gz folder) with the same one-step setup, for Ubuntu 22.04+,
@@ -58,8 +58,15 @@ Full steps, troubleshooting and uninstalling: **[docs/INSTALL.md](docs/INSTALL.m
 
 - **Reforged renderer**: sun shadows, glow, unit trails, battle marks, remastered skies with 3D clouds, per-level
   light and haze, lit windows at night and a detailed floor. Drawn by the engine, no pack needed.
-- **Graphics presets**: Original, Low, Medium, High and Ultra in *Options > Graphics*. **Original is the 1998
-  game, unchanged.** A short benchmark on first launch picks one for you.
+- **Look and quality** on the *Options* page: **Look: 1998** is the 1998 game, unchanged; **Look: Reforged** is the
+  new look, at **Quality** Low, Medium, High or Ultra (*Advanced* lists every feature). On first launch you pick the
+  look, and a short benchmark picks the quality.
+- **1998 ⇄ Reforged at a keypress**: **F10** in a mission (or *Esc menu > Switch to 1998 Look* / *Switch to Reforged
+  Look*) shows the same moment in the other look; **Shift+F10** (*Esc menu > Save Side-by-Side Screenshot*) saves
+  both side by side. Single player, with the Reforge pack.
+- **Help**: the *Help* button (or F1 on the title screen) opens the How to play page in your browser.
+- **Cinema** on the title screen: the intro, the training briefings, the faction videos and, once reached, the
+  endings, in the restored HD versions when the Reforge pack is installed.
 - **The Reforge pack**: rebuilt units and host stations, buildings, skies, HD
   textures, restored videos, sharp menus and the floor. Same sizes and fire points, so gameplay is untouched.
   One click on first launch; every part is checked against its SHA-256.
@@ -68,7 +75,7 @@ Full steps, troubleshooting and uninstalling: **[docs/INSTALL.md](docs/INSTALL.m
   90 Hz.
 - **Install on my Quest**: plug your headset into your Mac or PC and the desktop app installs or updates the VR
   app, and can copy your game files across.
-- **One-step first launch**: *Set up everything* fetches the game and the Reforge pack in one progress window,
+- **One-step first launch**: *Download and play* fetches the game and the Reforge pack in one progress window,
   with resumable downloads, size and checksum checks, and plain-language help when a link breaks. Your game folder
   is only read, never changed, and no dialog shows a file path.
 - **Sharp UI text**, DualSense and other game controllers, and the Metropolis Dawn campaigns (Ghorkov,
@@ -87,7 +94,7 @@ Full steps, troubleshooting and uninstalling: **[docs/INSTALL.md](docs/INSTALL.m
 | **Windows** | Windows 10 1803+ or 11, 64-bit, OpenGL 4.1 GPU | Installs per user, no admin rights |
 | **Meta Quest** | Quest 3 | Quest 3S should work (untested). Sideloaded with Developer Mode |
 | **Disk** | the game: 445 MB download, 675 MB on disk; the Reforge pack: 1.6 GB download, 2.4 GB on disk | The Quest downloads its own pack (712 MB). All sizes: [SIZES.md](docs/SIZES.md) |
-| **Game files** | fetched by *Set up everything*, or your own *Urban Assault* | See [GAME-DATA.md](docs/GAME-DATA.md) |
+| **Game files** | fetched by *Download and play*, or your own *Urban Assault* | See [GAME-DATA.md](docs/GAME-DATA.md) |
 
 ## FAQ
 
@@ -155,8 +162,15 @@ The apps send nothing about you. **Anonymous usage stats are optional and off un
 asks once ("Help make UA Reforged better?", nothing pre-selected; closing it means no), and *Options* has
 **Send anonymous usage stats** on the desktop (*Options*, the button under the settings text) and in VR
 (*Pause > Settings > CONTROLS, PRIVACY*). Turning it off stops sending at once and deletes the app's random
-install number, its unsent queue, any crash file and the session file. **Report a bug** (desktop *Options*, next to
-the switch; VR *Pause* menu) opens the site's feedback form in your browser.
+install number, its unsent queue, any crash file and the session file. **Report a bug** in VR (*Pause* menu) opens
+the site's feedback form in your browser. On the desktop, **F12** (or *Send Feedback* in the Paused menu, or *Report
+a bug* in *Options*) opens a small box in the game: pick Bug / Confusing / Idea, write a line, optionally give a name
+to credit (shown on the board only if we keep it; remembered for that profile until you clear it), see exactly what will
+be sent, and press Send. It works with stats on or off and sends no report unless you press Send. *Your reports* in the
+box lists what you sent from that profile (per report the date, the kind, the first words, the status and the reference,
+in a file only you can read) and asks the board what became of each report only when you open it or press Refresh
+(*Forget this list* deletes it). Every field it sends and keeps:
+[docs/report-box.md](docs/report-box.md).
 
 When they are on, the app sends small messages to `https://uareforged.pages.dev/api/ping`:
 
@@ -167,7 +181,7 @@ When they are on, the app sends small messages to `https://uareforged.pages.dev/
 | Mission start | the level number and how long it took to load |
 | Mission end | how it ended (won, lost, quit, restarted), how long it lasted, which kind of controls were used (keyboard + mouse, controller, both, VR controllers); in VR also the seconds at the war table and inside units and how many times you jumped into a unit. A performance summary: level, render resolution, average fps, 1 % low fps, 95th-percentile frame time, seconds played, frames over 100 ms, the headset's display rate in VR |
 | App close | minutes the app was open, missions started, how it closed (normally, by the system, a crash; sent at the next start if it didn't close normally), the kind of controls, how many times you changed the graphics preset or switched New Look ⇄ Original |
-| Report a bug | only if you choose it: a short random reference (also put in the site's feedback form, which opens in your browser), the error codes and last crash locations of this session, the last performance summary. Your note is typed on the website, never in the game. With stats off, *Report a bug* only opens the form |
+| Report a bug (VR) | only if you choose it: a short random reference (also put in the site's feedback form, which opens in your browser), the error codes and last crash locations of this session, the last performance summary. Your note is typed on the website, never in the game. With stats off, *Report a bug* only opens the form. The desktop's in-game report box never goes through the stats |
 | Next start after a crash | crash type (signal / exception code), app build, the program module's base name and code offsets (up to 32, e.g. `UA_source+0x1a2f40`), level, preset, minutes played |
 | A problem | one code from a fixed list (e.g. `pack_download_failed`, `shader_load_failed`), sometimes one number |
 

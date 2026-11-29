@@ -1,3 +1,5 @@
+#include "display_layout.h"
+#include "display_modes.h"
 #ifdef UA_VR_ENABLED
 #include "vr/vr.h"
 #endif
@@ -25,6 +27,22 @@
 #include "yparobo.h"
 #include "profile_patch.h"
 #include "pad_remap.h"
+#include "aituning.h"
+
+// The desktop size of the PRIMARY display (display 0) in window units: 0.8.5 and older
+// build their mode list from display 0 only, whatever display the game is on, so the
+// legacy gfxmode line is chosen from that list. 0x0 when unknown.
+static DisplayLayout::Size yw_DesktopUnits()
+{
+#ifdef __ANDROID__
+    return DisplayLayout::Size();
+#else
+    SDL_DisplayMode d;
+    if ( SDL_GetDesktopDisplayMode(0, &d) == 0 )
+        return DisplayLayout::Size(d.w, d.h);
+    return DisplayLayout::Size();
+#endif
+}
 
 
 #ifdef UA_VR_ENABLED
@@ -271,9 +289,14 @@ bool yw_VRPatchProfileFile(const std::string &path, NC_STACK_ypaworld *ywRes)
             return l.substr(a, e == std::string::npos ? std::string::npos : e - a);
         };
         const bool win = ywRes->_GameShell && ywRes->_GameShell->IsWindowedFlag();
-        const std::string vm = fmt::sprintf("videomode = %d", (ywRes->_gameDefaultRes.x << 12) | ywRes->_gameDefaultRes.y);
-        const std::string gm = fmt::sprintf(";#!gfxmode = %d_%d_%d", ywRes->_gfxMode.w, ywRes->_gfxMode.h, win ? 1 : 0);
-        bool haveVm = false, haveGm = false;
+        const std::string vm = fmt::sprintf("videomode = %d", DisplayLayout::LegacyVideomode(
+            DisplayLayout::Size(ywRes->_gameDefaultRes.x, ywRes->_gameDefaultRes.y), yw_DesktopUnits()));
+        char legacy[96], exact[96];
+        DisplayLayout::ModeLines(DisplayLayout::Size(ywRes->_gfxMode.w, ywRes->_gfxMode.h), win, yw_DesktopUnits(),
+                                 legacy, exact, sizeof(legacy));
+        const std::string gm = legacy;
+        const std::string gm2 = exact;
+        bool haveVm = false, haveGm = false, haveGm2 = false;
         for (std::string &l : lines)
         {
             const std::string w = firstWord(l);
@@ -287,11 +310,18 @@ bool yw_VRPatchProfileFile(const std::string &path, NC_STACK_ypaworld *ywRes)
                 rewrite(l, gm);
                 haveGm = true;
             }
+            else if ( !StriCmp(w, ";#!gfxmode2") )
+            {
+                rewrite(l, gm2);
+                haveGm2 = true;
+            }
         }
         if ( !haveVm )
             resAdd.push_back("    " + vm + "\n");
         if ( !haveGm )
             resAdd.push_back("    " + gm + "\n");
+        if ( !haveGm2 )
+            resAdd.push_back("    " + gm2 + "\n");
     }
     // a profile without any VR line yet (written by a flat build): insert them
     // at the end of the input section (before its "end").
@@ -406,10 +436,16 @@ std::vector<std::string> yw_InputProfileLines(NC_STACK_ypaworld *yw)
     l.push_back(std::string("altjoystick = ") + (alt ? "yes" : "no"));
     l.push_back(std::string("invertaim_tank = ") + ((p & World::PREF_INVERTAIM_TANK) ? "yes" : "no"));
     l.push_back(std::string("invertaim_air = ") + ((p & World::PREF_INVERTAIM_AIR) ? "yes" : "no"));
+    l.push_back(std::string("invert_pad_x = ") + ((p & World::PREF_INVERT_PAD_X) ? "yes" : "no"));
+    l.push_back(std::string("invert_mouse_y = ") + ((p & World::PREF_INVERT_MOUSE_Y) ? "yes" : "no"));
+    l.push_back(std::string("invert_mouse_x = ") + ((p & World::PREF_INVERT_MOUSE_X) ? "yes" : "no"));
     l.push_back(std::string("forcefeedback = ") + ((p & World::PREF_FFDISABLE) ? "no" : "yes"));
     l.push_back(std::string("enginerumble = ") + ((p & World::PREF_ENGINERUMBLE) ? "yes" : "no"));
     // game controller buttons: one line per binding that differs from the default
     for (const std::string &b : PadRemap::ProfileLines(PadRemap::Active()))
+        l.push_back(b);
+    // the stick choices, and a CUSTOM button set kept aside
+    for (const std::string &b : PadRemap::SetupProfileLines(PadRemap::ActiveSticks(), PadRemap::ActiveKept()))
         l.push_back(b);
     return l;
 }
@@ -439,8 +475,10 @@ bool yw_PatchInputProfileFile(const std::string &path, NC_STACK_ypaworld *yw)
             return false;
     }
     const std::string before = text;
-    // padbtn_ lines back at their default are removed (absent = default)
-    if ( !ProfilePatch::PatchInputSection(text, yw_InputProfileLines(yw), PadRemap::kKeyPrefix) )
+    // padbtn_ lines back at their default are removed (absent = default), padcustom lines when no
+    // CUSTOM set is kept aside
+    if ( !ProfilePatch::PatchInputSection(text, yw_InputProfileLines(yw),
+                                          std::vector<std::string>{PadRemap::kKeyPrefix, PadRemap::kCustomPrefix}) )
         return false;
     if ( text == before )
         return true;
@@ -463,7 +501,14 @@ std::string yw_ShellResCaption(const GFX::GfxMode &m)
         return (m.w == d.w && m.h == d.h) ? d.name + " (VR)" : m.name + " (VR: " + d.name + ")";
     }
 #endif
-    return m.name;
+    return yw_ModeRowText(m);
+}
+
+// A resolution as the list and the Options row write it: "3456 x 2234 (native)" for the
+// screen's real pixel size.
+std::string yw_ModeRowText(const GFX::GfxMode &m)
+{
+    return m.native ? m.name + " " + Locale::Text::Advanced(Locale::ADV_RES_NATIVE) : m.name;
 }
 
 int yw_write_callSign(NC_STACK_ypaworld *yw, const char *filename, const char *callsign)
@@ -476,16 +521,7 @@ int yw_write_callSign(NC_STACK_ypaworld *yw, const char *filename, const char *c
     if ( usr->UserName.empty() )
         return 0;
 
-    FSMgr::FileHandle *fil = uaOpenFileAlloc( fmt::sprintf("save:%s/%s", usr->UserName, filename), "w");
-
-    if ( !fil )
-        return 0;
-
-    fil->printf("%s", callsign);
-
-    delete fil;
-
-    return 1;
+    return uaReplaceFile( fmt::sprintf("save:%s/%s", usr->UserName, filename), callsign ) ? 1 : 0;
 }
 
 int yw_write_user(FSMgr::FileHandle *fil, UserData *usr)
@@ -549,6 +585,12 @@ int yw_write_input(FSMgr::FileHandle *fil, UserData *usr)
 
     fil->printf("    invertaim_tank = %s\n", (usr->p_YW->_preferences & World::PREF_INVERTAIM_TANK) ? "yes" : "no");
     fil->printf("    invertaim_air = %s\n", (usr->p_YW->_preferences & World::PREF_INVERTAIM_AIR) ? "yes" : "no");
+    fil->printf("    invert_pad_x = %s\n", (usr->p_YW->_preferences & World::PREF_INVERT_PAD_X) ? "yes" : "no");
+    fil->printf("    invert_mouse_y = %s\n", (usr->p_YW->_preferences & World::PREF_INVERT_MOUSE_Y) ? "yes" : "no");
+    fil->printf("    invert_mouse_x = %s\n", (usr->p_YW->_preferences & World::PREF_INVERT_MOUSE_X) ? "yes" : "no");
+
+    // ";#!": the 1998 game reads it as a comment, 0.8.5 skips it as an unknown key
+    fil->printf("    ;#!routequeue = %s\n", (usr->p_YW->_preferences & World::PREF_ROUTE_APPEND) ? "yes" : "no");
 
     if ( usr->p_YW->_preferences & World::PREF_FFDISABLE )
         fil->printf("    forcefeedback = no\n");
@@ -578,13 +620,18 @@ int yw_write_input(FSMgr::FileHandle *fil, UserData *usr)
     else
         fil->printf("    signatures = no\n");
 
+    // Options "Enemy commanders" (src/aituning.h); versions before 0.8.6 skip the line
+    fil->printf("    enemy_commander = %s\n", AITune::ChoiceKey(AITune::Choice()));
+
 #ifdef UA_VR_ENABLED
     for (const std::string &l : yw_VRProfileLines())
         fil->printf("    %s\n", l.c_str());
 #endif
 
-    // game controller buttons that differ from the default (src/pad_remap.h)
+    // game controller buttons that differ from the default, the stick choices (src/pad_remap.h)
     for (const std::string &l : PadRemap::ProfileLines(PadRemap::Active()))
+        fil->printf("    %s\n", l.c_str());
+    for (const std::string &l : PadRemap::SetupProfileLines(PadRemap::ActiveSticks(), PadRemap::ActiveKept()))
         fil->printf("    %s\n", l.c_str());
 
     for (size_t i = 1; i < usr->InputConfig.size(); i++)
@@ -678,8 +725,31 @@ int yw_write_sound(FSMgr::FileHandle *fil, UserData *usr)
 
 int yw_write_video(FSMgr::FileHandle *fil, UserData *usr)
 {
+    {
+        // the native choice (display_modes.h NativeClearOnSave): one that did not apply at this start (another
+        // screen) or is not this profile's resolution (another profile, a fallback) is cleared here; one that is
+        // dormant only because the MONITOR row opened the game on another display is kept
+        Common::Point ns;
+        int nd = -1;
+        if ( System::NativeChoice(&ns, &nd) &&
+             DisplayModes::NativeClearOnSave(true, System::NativeSetThisSession(), System::NativeApplied(),
+                                             DisplayModes::Size(ns.x, ns.y),
+                                             DisplayModes::Size(usr->p_YW->_gfxMode.w, usr->p_YW->_gfxMode.h),
+                                             System::NativeDormant()) )
+        {
+            if ( !System::NativeApplied() )
+                printf("display: the native choice %dx%d (display %d) is not this profile's (another screen at start, or "
+                       "chosen for another profile): cleared\n", ns.x, ns.y, nd);
+            else
+                printf("display: the native choice %dx%d (display %d) is not this profile's %dx%d: cleared\n", ns.x, ns.y, nd,
+                       usr->p_YW->_gfxMode.w, usr->p_YW->_gfxMode.h);
+            System::SetNativeChoice(Common::Point(), -1);
+        }
+    }
     fil->printf("new_video\n");
-    fil->printf("    videomode = %d\n", ((usr->p_YW->_gameDefaultRes.x << 12) | usr->p_YW->_gameDefaultRes.y) );
+    // 12 bits per side: a size wider than 4095 (5K) is written as the legacy size older builds would use
+    fil->printf("    videomode = %d\n", DisplayLayout::LegacyVideomode(DisplayLayout::Size(usr->p_YW->_gameDefaultRes.x,
+                                                                                usr->p_YW->_gameDefaultRes.y), yw_DesktopUnits()));
 
     if ( usr->GFXFlags & World::GFX_FLAG_FARVIEW )
         fil->printf("    farview = yes\n");
@@ -713,10 +783,25 @@ int yw_write_video(FSMgr::FileHandle *fil, UserData *usr)
 
     fil->printf("    fxnumber = %d\n", usr->fxnumber);
     
-    if (usr->IsWindowedFlag())
-        fil->printf("    ;#!gfxmode = %d_%d_1\n", usr->p_YW->_gfxMode.w, usr->p_YW->_gfxMode.h);
-    else
-        fil->printf("    ;#!gfxmode = %d_%d_0\n", usr->p_YW->_gfxMode.w, usr->p_YW->_gfxMode.h);
+    // ";#!gfxmode" = a size 0.8.5 and older know (they drop an unknown one AND its
+    // windowed flag), ";#!gfxmode2" = the exact size (older builds skip the key).
+    {
+        char legacy[96], exact[96];
+        DisplayLayout::ModeLines(DisplayLayout::Size(usr->p_YW->_gfxMode.w, usr->p_YW->_gfxMode.h), usr->IsWindowedFlag(),
+                                 yw_DesktopUnits(), legacy, exact, sizeof(legacy));
+        fil->printf("    %s\n", legacy);
+        fil->printf("    %s\n", exact);
+    }
+
+    // Screen fit (src/display_layout.h); absent = Aspect AUTO (Stretch on the Quest / phone) / Interface size AUTO.
+    fil->printf("    ;#!aspect = %s\n", DisplayLayout::AspectKey(GFX::Engine.PlayerAspect()));
+    fil->printf("    ;#!uisize = %s\n", DisplayLayout::UiSizeKey(GFX::Engine.PlayerUiSize()));
+    // TV mode (src/display_layout.h): written only when on; absent = off (older builds skip the key)
+    if ( GFX::Engine.PlayerTvMode() )
+        fil->printf("    ;#!tvmode = %s\n", DisplayLayout::TvModeKey(true));
+    // the start-up resolution question was answered (or a size chosen): never asked again
+    if ( usr->_resFitAsked )
+        fil->printf("    ;#!resfit = 1\n");
     
     fil->printf("end\n\n");
 

@@ -178,6 +178,9 @@ public:
     
     void Init();
     void PlayMovie(const std::string &fname, int volume = 127);
+    // video frames the last PlayMovie showed (0: not played, could not be opened, or a hidden window)
+    int LastFramesShown() const { return _lastFrames; }
+    int _lastFrames = 0;
 
     // "Modernised Videos". The shell checkbox / the loaded profile calls this;
     // until it does, the nucleus.ini default (gfx.movie_hd) is used. UA_FMV=0

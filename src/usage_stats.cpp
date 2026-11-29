@@ -1431,6 +1431,52 @@ std::string ReportBug(const char *preset, int level)
     return ref;
 }
 
+// The in-game report box's "Open the web form": the form without any reference, and nothing sent through the
+// stats (the box's report and the usage stats never share a reference).
+bool OpenBugForm()
+{
+    UrlOpenFn open;
+    {
+        std::lock_guard<std::mutex> g(R().m);
+        open = R().openUrl;
+    }
+    return open && open(BugReportUrl(std::string()));
+}
+
+bool BoardPageAllowed(const std::string &url)
+{
+    std::string rest;
+    static const char kBoard[] = "https://uareforged.pages.dev/feedback/";
+    if ( url.compare(0, strlen(kBoard), kBoard) == 0 )
+        rest = url.substr(strlen(kBoard));
+    else
+    {
+        // a board on this machine (test runs): http://127.0.0.1:<port>/feedback/<n>/ or localhost
+        const size_t f = url.find("/feedback/");
+        if ( f == std::string::npos || !UrlAllowed(url.substr(0, f) + "/api/ping") || url.compare(0, 7, "http://") != 0 )
+            return false;
+        rest = url.substr(f + 10);
+    }
+    if ( rest.size() < 2 || rest.size() > 8 || rest.back() != '/' )
+        return false;
+    for (size_t i = 0; i + 1 < rest.size(); i++)
+        if ( rest[i] < '0' || rest[i] > '9' )
+            return false;
+    return rest[0] != '0';
+}
+
+bool OpenBoardPage(const std::string &url)
+{
+    if ( !BoardPageAllowed(url) )
+        return false;
+    UrlOpenFn open;
+    {
+        std::lock_guard<std::mutex> g(R().m);
+        open = R().openUrl;
+    }
+    return open && open(url);
+}
+
 void SetCrashContext(const char *preset, int level)
 {
     CrashHandlerContext(preset, level);

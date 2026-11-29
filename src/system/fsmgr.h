@@ -89,6 +89,10 @@ public:
     static bool replacePath(const std::string &path, const std::string &diskPath);
 
     static bool createDir(const std::string &path);
+    // A folder that was put on disk outside this tree (an imported profile, moved into the save folder in
+    // one step): scan it and add it under the folder at `parentPath`. False when the parent is not a folder
+    // here, the name is taken here or the folder cannot be read.
+    static bool attachDiskDir(const std::string &parentPath, const std::string &name);
     static bool deleteDir(const std::string &path);
     static DirIter readDir(const std::string &path);
     static FileHandle *openFileAlloc(const std::string &path, const std::string &mode);
@@ -96,6 +100,12 @@ public:
     static FileHandle openFile(const std::string &path, const std::string &mode);
     static FileHandle openFile(iNode *nod, const std::string &mode);
     static bool deleteFile(const std::string &path);
+    // Replace (or create) the file at `path` with `data` in one step: a sibling temp
+    // file is written, synced and renamed over the old one. On any failure the old
+    // file stays exactly as it was (SaveSafety::WriteSave).
+    // stage (optional): SaveSafety::WriteStage of the attempt (-1 = path not found)
+    static bool replaceFile(const std::string &path, const std::string &data, int *stage = NULL, int *err = NULL,
+                            bool privateFile = false); // privateFile: owner-only (SaveSafety::WriteSaveEx)
     
     bool Detach(iNode *node);
     
@@ -214,6 +224,10 @@ public:
 
     virtual bool OK() const override;
 
+    // Writers that must know the file is complete (the look switch's snapshot): flush and close,
+    // false if any write, printf, the flush or the close failed. The handle is closed either way.
+    bool CloseChecked();
+
     static void closeFile(FileHandle *fl) {
         if (fl) delete fl;
     };
@@ -228,6 +242,34 @@ protected:
     __FPtr hndl = {nullptr, nullptr};
     bool _writeMode = false;
     
+};
+
+// A write-only "file" that collects everything written to it in memory. Saves are
+// built in one of these and only reach the disk through iDir::replaceFile once they
+// are complete, so a failed save never cuts the old file short.
+class MemFileHandle : public FileHandle
+{
+public:
+    MemFileHandle() { _writeMode = true; }
+
+    virtual size_t read(void *, size_t) override { return 0; }
+    virtual size_t write(const void *buf, size_t num) override;
+    virtual size_t tell() const override { return _data.size(); }
+    virtual int seek(long int, int) override { return -1; }
+    virtual void close() override {}
+    virtual char *gets(char *, int) override { return NULL; }
+    virtual int puts(const std::string &str) override;
+    virtual int printf(const std::string &format, ...) override;
+    virtual int vprintf(const std::string &format, va_list args) override;
+    virtual bool ReadLine(std::string *) override { return false; }
+    virtual bool eof() const override { return true; }
+    virtual bool OK() const override { return true; }
+
+    const std::string &Data() const { return _data; }
+    bool Failed() const { return _WriteERR; }   // a formatting error: do not commit
+
+private:
+    std::string _data;
 };
 
 void dumpDir();

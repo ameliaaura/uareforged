@@ -137,7 +137,7 @@ int main(int argc, char **argv)
 
     // The 2D layers start as a copy of their cleared CPU surface.
     const std::string gfx = ReadFile(src / "system/gfx.cpp");
-    const std::string scr = FunctionBody(gfx, "void GFXEngine::RecreateScreenSurface()");
+    const std::string scr = FunctionBody(gfx, "bool GFXEngine::RecreateScreenSurface()");
     const std::string txt = FunctionBody(gfx, "void GFXEngine::RecreateTextSurface()");
     CHECK(!scr.empty());
     CHECK(!txt.empty());

@@ -4,9 +4,16 @@
 #include "includes.h"
 #include "system/movie.h"
 #include "yw.h"
+#include "game_clock.h"
+#include "save_safety.h"
 #include "gfxsettings.h"
 #include "yw_internal.h"
 #include "pad_page.h"
+#ifndef __ANDROID__
+#include "stick_page.h"
+#endif
+#include "cinema_page.h"
+#include "look_switch.h"
 #include "lstvw.h"
 #include "font.h"
 #include "button.h"
@@ -16,6 +23,7 @@
 #include "loaders.h"
 #include "system/inivals.h"
 #include "vr/vr.h"
+#include "import_page.h"
 
 extern GuiList stru_5C91D0;
 
@@ -1298,6 +1306,7 @@ void NC_STACK_ypaworld::FreeBriefing()
 
 void NC_STACK_ypaworld::FreeDebrief()
 {
+    LookSwitch::DebriefEnded();
     _briefScreen.Clear();
     _briefScreen.Stage = TBriefengScreen::STAGE_NONE;
 
@@ -1801,6 +1810,9 @@ bool NC_STACK_ypaworld::InitDebrief()
 
     _briefScreen.Stage = TBriefengScreen::STAGE_LOADED;
 
+    // after-win tip: the debriefing of a single-player mission follows a win (yw.cpp, _prepareDebrief)
+    LookSwitch::DebriefStarted(this, !_isNetGame && !_gameWasNetGame);
+
     return true;
     
 ON_ERR:
@@ -1811,7 +1823,8 @@ ON_ERR:
 
 void yw_calcPlayerScore(NC_STACK_ypaworld *yw)
 {
-    if ( !yw->_gameWasNetGame )
+    // a practice replay of a won mission adds no score or play time (save_safety.h)
+    if ( !yw->_gameWasNetGame && SaveSafety::EndRules(yw->_practiceReplay, false, false, false).countScore )
     {
         int last_time = 0;
 
@@ -1969,7 +1982,10 @@ void NC_STACK_ypaworld::ypaworld_func158__sub4__sub1()
         if ( _levelInfo.State == TLevelInfo::STATE_COMPLETED )
         {
             if ( _levelInfo.MovieWinStr[0] )
+            {
+                LookSwitch::NoteMoviePlayed(_levelInfo.MovieWinStr); // Cinema: this ending is reached
                 sub_4491A0(_levelInfo.MovieWinStr);
+            }
         }
 
         if ( _levelInfo.State == TLevelInfo::STATE_ABORTED )
@@ -1977,7 +1993,10 @@ void NC_STACK_ypaworld::ypaworld_func158__sub4__sub1()
             if ( _levelInfo.MovieLoseStr[0] )
             {
                 if ( _playerHSDestroyed )
+                {
+                    LookSwitch::NoteMoviePlayed(_levelInfo.MovieLoseStr); // Cinema: this ending is reached
                     sub_4491A0(_levelInfo.MovieLoseStr);
+                }
             }
         }
 
@@ -2059,9 +2078,9 @@ void ypaworld_func158__video_list_draw(NC_STACK_ypaworld *yw, UserData *usr)
         if ( index >= usr->video_listvw.firstShownEntries && index < usr->video_listvw.firstShownEntries + usr->video_listvw.shownEntries)
         {
             if ( usr->video_listvw.selectedEntry == index )
-                sub_4C4284(yw, &usr->video_listvw, &usr->video_listvw.itemBlock, nod.name);
+                sub_4C4284(yw, &usr->video_listvw, &usr->video_listvw.itemBlock, yw_ModeRowText(nod));
             else
-                sub_4C41DC(yw, &usr->video_listvw, &usr->video_listvw.itemBlock, nod.name);
+                sub_4C41DC(yw, &usr->video_listvw, &usr->video_listvw.itemBlock, yw_ModeRowText(nod));
         }
         index++;
     }
@@ -2541,6 +2560,9 @@ void ypaworld_func158__locale_list_draw(NC_STACK_ypaworld *yw, UserData *usr)
 
 void ypaworld_func158__saveload_list_draw(NC_STACK_ypaworld *yw, UserData *usr)
 {
+    if ( ImportPage::DrawList(yw, usr) )   // the import page lists the profiles found
+        return;
+
     usr->disk_listvw.itemBlock.clear();
 
     usr->disk_listvw.SetRect(yw, -2, -2);
@@ -2584,7 +2606,8 @@ void ypaworld_func158__saveload_list_draw(NC_STACK_ypaworld *yw, UserData *usr)
 
             v31[1].fontID = v8;
             v31[1].spaceChar = v9;
-            v31[1].txt = fmt::sprintf("%02d:%02d:%02d", (it->totalElapsedTime / 1000) / 3600, (it->totalElapsedTime / 1000) % 3600 / 60, (it->totalElapsedTime / 1000) % 3600 % 60 );
+            const uint32_t playSecs = GameClock::DisplaySeconds((uint32_t)it->totalElapsedTime, 1000); // game_clock.h
+            v31[1].txt = fmt::sprintf("%02d:%02d:%02d", playSecs / 3600, playSecs % 3600 / 60, playSecs % 3600 % 60 );
             v31[1].width = v37 - (v37 * 0.75);
             v31[1].prefixChar = 0;
             v31[1].flags = 38;
@@ -2696,6 +2719,8 @@ void sb_0x4dee74__sub0(UserData *usr, int x1, int y1, int w, int h)
     GFX::Engine.ProcessDrawSeq(buf);
 }
 
+bool yw_KeysAskPanel(UserData *u, int *x, int *y, int *w, int *h); // yw_func2.cpp: the keys question's taller panel
+
 void ypaworld_func158__confirm_draw(UserData *usr)
 {
     NC_STACK_ypaworld *yw = usr->p_YW;
@@ -2706,6 +2731,7 @@ void ypaworld_func158__confirm_draw(UserData *usr)
         int v6 = yw->_screenSize.x * 0.53125;
         int v7 = yw->_screenSize.y * 0.3854166666666667;
         int v8 = yw->_screenSize.x * 0.234375;
+        yw_KeysAskPanel(usr, &v8, &v7, &v6, &v4); // the keys question only: its rows above, wider
 
         sb_0x4dee74__sub0(usr, v8, v7, v6, v4);
 
@@ -2718,17 +2744,38 @@ void ypaworld_func158__sub3(NC_STACK_ypaworld *yw, UserData *usr)
     switch ( usr->EnvMode )
     {
     case ENVMODE_TITLE:
-        usr->titel_button->Draw();
+        // the CINEMA page takes all input while open and replaces the menu, like the other pages:
+        // drawing the menu under it would leave slices of its buttons around the page's boxes
+        if ( !CinemaPage::IsOpen() )
+            usr->titel_button->Draw();
+        CinemaPage::Draw(yw);
         break;
 
     case ENVMODE_INPUT:
-        usr->button_input_button->Draw();
-        yw_draw_input_list(yw, usr);
+    {
+        // CONTROLLER BUTTONS and STICK AND THROTTLE take all input while open and replace the Input page
+        // (src/shell_panel.h): drawing it under them would show its rows and buttons around their panel
+        bool overPage = PadPage::IsOpen();
+#ifndef __ANDROID__
+        overPage = overPage || StickPage::IsOpen();
+#endif
+        if ( !overPage )
+        {
+            usr->button_input_button->Draw();
+            yw_draw_input_list(yw, usr);
+        }
         PadPage::Draw(yw);
+#ifndef __ANDROID__
+        StickPage::Draw(yw);
+#endif
         break;
+    }
 
     case ENVMODE_SETTINGS:
-        usr->video_button->Draw();
+        if ( usr->confGfxAdvanced && usr->gfxadv_button )
+            usr->gfxadv_button->Draw();   // the ADVANCED page instead of the Options page
+        else
+            usr->video_button->Draw();
 
         if ( usr->video_listvw.IsOpen() )
             ypaworld_func158__video_list_draw(yw, usr);
@@ -2819,11 +2866,19 @@ void sb_0x44ac24(NC_STACK_ypaworld *yw)
         yw->_beeBox = NULL;
     }
 
+    // cleared after Delete: a second DeleteLevel (e.g. after a LoadGame that failed and deleted the level
+    // itself) must not free them again
     if ( yw->_colsubSkeleton )
+    {
         yw->_colsubSkeleton->Delete();
+        yw->_colsubSkeleton = NULL;
+    }
 
     if ( yw->_colcompSkeleton )
+    {
         yw->_colcompSkeleton->Delete();
+        yw->_colcompSkeleton = NULL;
+    }
 
     if ( yw->_tracyBitmap )
     {
@@ -2873,6 +2928,7 @@ void UserData::clear()
 
     inputChangedParts = 0;
     video_button = NULL;
+    gfxadv_button = NULL;
     //GuiList video_listvw;
     game_default_res = 0;
     //nlist video_mode_list;
