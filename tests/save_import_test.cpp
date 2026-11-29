@@ -442,13 +442,14 @@ static void TestImport(const std::string &root)
     SaveSafety::SetTestFault(SaveSafety::TF_NONE);
     Check(!r.ok && r.stage == SaveSafety::WS_WRITE && ListDir(dest).size() == before, "failed write: nothing changes");
 
-    // leftover work folders are cleaned, and never listed as names
-    Mkdir(dest + "/.ua-import-99-9");
-    Check(!Has(FolderNames(dest), ".ua-import-99-9"), "work folder not a name");
+    // leftover work folders are cleaned, and never listed as names (a process id no system can have, so the
+    // folder's owner is never "still running": a low id such as 99 can be a live system process on a CI runner)
+    Mkdir(dest + "/.ua-import-999999999-9");
+    Check(!Has(FolderNames(dest), ".ua-import-999999999-9"), "work folder not a name");
     CleanWorkFolders(dest);
-    ReadAll(dest + "/.ua-import-99-9", &ex);
+    ReadAll(dest + "/.ua-import-999999999-9", &ex);
     struct stat st;
-    Check(stat((dest + "/.ua-import-99-9").c_str(), &st) != 0, "leftover work folder removed");
+    Check(stat((dest + "/.ua-import-999999999-9").c_str(), &st) != 0, "leftover work folder removed");
 
 #if !defined(_WIN32)
     // a read-only source imports fine and stays as it was
