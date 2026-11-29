@@ -6,7 +6,7 @@ Desktop apps (macOS, Windows) and the Quest app have their own version numbers.
 
 ## [Unreleased]
 
-## [0.8.7] - Desktop - unreleased
+## [0.8.7] - Desktop - 2026-11-29
 
 0.8.7 is the first desktop release since 0.8.5. 0.8.6 was never released on its own: everything listed under 0.8.6
 below is in 0.8.7 too, so updating from 0.8.5 brings both. The Quest app stays 0.9.2.
@@ -29,8 +29,9 @@ below is in 0.8.7 too, so updating from 0.8.5 brings both. The Quest app stays 0
 - **Desktop: MONITOR (Display and compatibility, only with two or more screens).** The screen the game opens on,
   shown by its name (on macOS the names the system gives the screens). Applies at the next start.
 - **Desktop: Render scale (Options > Advanced graphics, last row).** 100 % (the default in every quality) / 85 % /
-  75 % / 67 % / 50 %: draws the 3D world at fewer pixels and scales it up. Lower is faster and softer; the HUD, map,
-  windows, text and cursor stay sharp. Applies from the next frame. Below 100 % the world is drawn without
+  75 % / 67 % / 50 %: draws the 3D world at fewer pixels and scales it up. Lower is softer; the HUD, map, windows,
+  text and cursor stay sharp. It helps most at high resolutions and on slower graphics hardware; on a fast graphics
+  card at 1080p it can be slightly slower. Applies from the next frame. Below 100 % the world is drawn without
   anti-aliasing (the interface keeps it).
 - **Desktop: the screen's own size in the resolution list.** The entry equal to your screen's real pixel size is
   marked **(native)**. On a scaled desktop (a high-resolution Mac screen set to a scaled size, a 4K screen
