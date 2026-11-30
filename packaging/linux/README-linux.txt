@@ -1,9 +1,9 @@
 HOW TO START THE APPIMAGE (once, the first time)
 A downloaded AppImage is not allowed to run yet, so double-clicking it does
 nothing (or opens it as an archive). To start it:
-1. Right-click UA-Reforged-0.8.7-Linux-x86_64.AppImage > Properties >
+1. Right-click UA-Reforged-0.8.8-Linux-x86_64.AppImage > Properties >
    Permissions > tick "Allow executing file as program" (or in a terminal:
-   chmod +x UA-Reforged-0.8.7-Linux-x86_64.AppImage).
+   chmod +x UA-Reforged-0.8.8-Linux-x86_64.AppImage).
 2. Double-click it.
 The tar.gz needs no such step: unpack it and run ./ua-reforged.
 
@@ -41,15 +41,15 @@ WHAT YOU NEED
 INSTALLING
 ----------
 AppImage (one file):
-1. Make it executable: right-click UA-Reforged-0.8.7-Linux-x86_64.AppImage >
+1. Make it executable: right-click UA-Reforged-0.8.8-Linux-x86_64.AppImage >
    Properties > Permissions > "Allow executing file as program", or in a
-   terminal:  chmod +x UA-Reforged-0.8.7-Linux-x86_64.AppImage
-2. Double-click it (or run ./UA-Reforged-0.8.7-Linux-x86_64.AppImage).
+   terminal:  chmod +x UA-Reforged-0.8.8-Linux-x86_64.AppImage
+2. Double-click it (or run ./UA-Reforged-0.8.8-Linux-x86_64.AppImage).
    It needs FUSE, which every current desktop has. If it says FUSE is
    missing, use the tar.gz instead, or run it with --appimage-extract-and-run.
 
 tar.gz (a folder, no FUSE needed):
-1. Unpack it anywhere:  tar xzf UA-Reforged-0.8.7-Linux-x86_64.tar.gz
+1. Unpack it anywhere:  tar xzf UA-Reforged-0.8.8-Linux-x86_64.tar.gz
 2. Run ./ua-reforged inside the folder.
 
 The first start shows one dialog, "Get Urban Assault and play". It says how
@@ -67,7 +67,7 @@ first dialog opens the help page that shows how.
 Already have the game? Choose "I already have the game" and pick its folder
 (the one that contains DATA and LEVELS). The folder picker needs zenity or
 kdialog (most desktops have one); without them, start once from a terminal with
-    ./UA-Reforged-0.8.7-Linux-x86_64.AppImage --game-dir /path/to/your/game
+    ./UA-Reforged-0.8.8-Linux-x86_64.AppImage --game-dir /path/to/your/game
 UA Reforged only reads your game folder; your saves and settings are kept in
 UA Reforged's own folder (~/.local/share/UA Reforged).
 

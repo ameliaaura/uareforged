@@ -6,6 +6,20 @@ Desktop apps (macOS, Windows) and the Quest app have their own version numbers.
 
 ## [Unreleased]
 
+## [0.8.8] - Desktop - 2026-11-29
+
+0.8.8 fixes one fault in 0.8.7. Nothing else changes; the Quest app stays 0.9.2.
+
+### Fixed
+- **macOS: missions at the screen's native resolution were never shown** (reported by a player). On a screen set to
+  a scaled size (for example a 4K monitor that looks like 2560 x 1440, or a laptop screen set to *More Space* in the
+  display settings), choosing the **(native)** entry of the resolution list and starting a mission left the briefing,
+  or the last menu picture, on screen; only the mouse pointer moved while the mission ran unseen. The same could
+  happen there with *High-DPI* on and the game resolution equal to the screen's own size, and, on any
+  high-resolution screen, after choosing the native entry, in a mission played at another size before the next
+  restart. The game now shows every frame in all these cases. Windows and Linux are not known to be affected; they
+  get the same fix.
+
 ## [0.8.7] - Desktop - 2026-11-29
 
 0.8.7 is the first desktop release since 0.8.5. 0.8.6 was never released on its own: everything listed under 0.8.6
@@ -468,7 +482,8 @@ The first public release of the desktop apps.
   SmartScreen needs *Run anyway*.
 - Intel Macs and Linux are not supported in this release.
 
-[Unreleased]: https://github.com/ameliaaura/uareforged/compare/v0.8.7...HEAD
+[Unreleased]: https://github.com/ameliaaura/uareforged/compare/v0.8.8...HEAD
+[0.8.8]: https://github.com/ameliaaura/uareforged/releases/tag/v0.8.8
 [0.8.7]: https://github.com/ameliaaura/uareforged/releases/tag/v0.8.7
 [0.8.5]: https://github.com/ameliaaura/uareforged/releases/tag/v0.8.5
 [0.8.4]: https://github.com/ameliaaura/uareforged/releases/tag/v0.8.4
