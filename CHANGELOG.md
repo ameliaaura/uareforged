@@ -6,7 +6,7 @@ Desktop apps (macOS, Windows) and the Quest app have their own version numbers.
 
 ## [Unreleased]
 
-## [0.8.8] - Desktop - 2026-11-29
+## [0.8.8] - Desktop - 2026-11-30
 
 0.8.8 fixes one fault in 0.8.7. Nothing else changes; the Quest app stays 0.9.2.
 
