@@ -1073,8 +1073,13 @@ private:
     int _rtSamples = 0;
     Common::Point _rtSize;
     void FreeRenderTarget();
-    void PresentRenderTarget();
-    static void PresentRenderTargetCb();
+    void PresentRenderTarget(bool afterSwap);
+    static void PresentRenderTargetCb(bool afterSwap);
+    GLint _rtPresentVp[4] = {0, 0, 0, 0};   // the frame's viewport and scissor, put back after the swap
+    bool _rtPresentScissor = false;
+#ifdef UA_TEST_HOOKS
+    static void TestWindowProbeCb(bool presented, bool afterSwap);   // UA_WIN_PROBE (gfx.cpp)
+#endif
     void DrawTextureQuad(uint32_t tex);
     uint32_t _wsFbo = 0, _wsColor = 0, _wsDepth = 0, _wsResolveFbo = 0, _wsResolveTex = 0, _wsPrevFbo = 0;
     int _wsSamples = 0, _wsWantSamples = 0;

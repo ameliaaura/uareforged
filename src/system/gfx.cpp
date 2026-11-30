@@ -4579,6 +4579,10 @@ void GFXEngine::Init()
 
     printf("gfx: mipmaps=%d anisotropy=%.0f msaa=%d\n",
            (int)_mipMaps, _maxAniso, System::IniConf::GfxMSAA.Get<int32_t>());
+#ifdef UA_TEST_HOOKS
+    if ( getenv("UA_WIN_PROBE") )
+        System::SetTestPresentProbe(&TestWindowProbeCb);
+#endif
     
     if (_vbo)
     {
@@ -9939,18 +9943,28 @@ void GFXEngine::UpdateRenderTarget(const GfxMode &mode)
 #endif
 }
 
-void GFXEngine::PresentRenderTargetCb()
+void GFXEngine::PresentRenderTargetCb(bool afterSwap)
 {
-    Instance.PresentRenderTarget();
+    Instance.PresentRenderTarget(afterSwap);
 }
 
-void GFXEngine::PresentRenderTarget()
+// Before the swap (afterSwap false): the frame resolved and drawn over the window's framebuffer, which is left
+// bound for the swap (System::Flip). After the swap: the target, its viewport and scissor bound again for the next
+// frame. A macOS swap with the target still bound left the window showing the last frame drawn without it.
+void GFXEngine::PresentRenderTarget(bool afterSwap)
 {
     if ( !_rtFbo )
         return;
-    GLint vp[4];
-    glGetIntegerv(GL_VIEWPORT, vp);
-    const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+    if ( afterSwap )
+    {
+        Glext::GLBindFramebuffer(GL_FRAMEBUFFER, _rtFbo);
+        glViewport(_rtPresentVp[0], _rtPresentVp[1], _rtPresentVp[2], _rtPresentVp[3]);
+        if ( _rtPresentScissor )
+            glEnable(GL_SCISSOR_TEST);
+        return;
+    }
+    glGetIntegerv(GL_VIEWPORT, _rtPresentVp);
+    _rtPresentScissor = glIsEnabled(GL_SCISSOR_TEST) != GL_FALSE;
     glDisable(GL_SCISSOR_TEST);
     if ( _rtSamples )
     {
@@ -9995,13 +10009,282 @@ void GFXEngine::PresentRenderTarget()
             const double n = pw * ph;
             printf("display: present check at frame %d: window %dx%d centre mean %.1f %.1f %.1f, offscreen %dx%d centre mean %.1f %.1f %.1f\n",
                    frames, d.x, d.y, ma[0] / n, ma[1] / n, ma[2] / n, _rtSize.x, _rtSize.y, mb[0] / n, mb[1] / n, mb[2] / n);
+            Glext::GLBindFramebuffer(GL_FRAMEBUFFER, 0);   // read and draw: the window's framebuffer for the swap
         }
     }
-    Glext::GLBindFramebuffer(GL_FRAMEBUFFER, _rtFbo);
-    glViewport(vp[0], vp[1], vp[2], vp[3]);
-    if ( scissor )
-        glEnable(GL_SCISSOR_TEST);
 }
+
+#ifdef UA_TEST_HOOKS
+// test aid: UA_WIN_PROBE=1 checks the picture that reaches the WINDOW. After the present step and before the swap it
+// reads 9 rows of the window's own back buffer (framebuffer 0) at a grid of 864 places, hashes them and, when the
+// frame came from the offscreen target, compares the same places of the offscreen frame. Right after the swap it
+// reads the same places of the window's FRONT buffer: equal to the back buffer read before the swap = the swap
+// showed the frame. Whether the front buffer can be read at all is decided from the frames drawn straight into the
+// window in the same run (menus, loading): readable when at least 30 of them were read without a GL error and 90 %
+// of those showed their frame. Frames from the offscreen target never count towards that.
+// Once a second (and on the first frames of each mission) it logs the hash, the present path with both sizes, the GL
+// error left by the frame, the framebuffers bound at the swap and the swap counts. UA_WIN_PROBE_CHECK=<n> (default
+// 90) prints one verdict per mission after n mission frames: PASS, FAIL, or NOT JUDGED when the front buffer is not
+// readable (a gate treats that as a failure). UA_WIN_PROBE_DUMP=<n> writes the window's picture of mission frame n
+// (every 4th pixel) as winfb_<mission>_<n>.ppm into UA_SHOT_DIR. Inert unless set.
+
+// The grid of a d-sized window read from framebuffer fb (buffer buf, src x src pixels: scaled places). Puts back the
+// read framebuffer binding, that framebuffer's read buffer and the pack alignment; false on any GL error.
+static bool TestReadGrid(GLuint fb, GLenum buf, const Common::Point &src, const Common::Point &d, std::vector<uint8_t> &out,
+                         int rows, int cols)
+{
+    out.assign((size_t)rows * cols * 3, 0);
+    if ( src.x <= 0 || src.y <= 0 || d.x <= 0 || d.y <= 0 )
+        return false;
+    GLint prevRead = 0, prevAlign = 4;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevRead);
+    glGetIntegerv(GL_PACK_ALIGNMENT, &prevAlign);
+    while ( glGetError() != GL_NO_ERROR ) {}
+    Glext::GLBindFramebuffer(GL_READ_FRAMEBUFFER, fb);
+#ifndef UA_GLES
+    GLint prevBuf = GL_BACK;
+    glGetIntegerv(GL_READ_BUFFER, &prevBuf);
+    glReadBuffer(buf);
+#else
+    (void)buf;
+#endif
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    bool ok = glGetError() == GL_NO_ERROR;
+    std::vector<uint8_t> line((size_t)src.x * 4);
+    for (int r = 0; ok && r < rows; r++)
+    {
+        const int y = d.y * (r + 1) / (rows + 1);
+        const int sy = std::min(src.y - 1, (int)((int64_t)y * src.y / d.y));
+        glReadPixels(0, sy, src.x, 1, GL_RGBA, GL_UNSIGNED_BYTE, line.data());
+        for (int c = 0; c < cols; c++)
+        {
+            const int x = (int)(((int64_t)d.x * (2 * c + 1)) / (2 * cols));
+            const int sx = std::min(src.x - 1, (int)((int64_t)x * src.x / d.x));
+            for (int k = 0; k < 3; k++)
+                out[(r * cols + c) * 3 + k] = line[(size_t)sx * 4 + k];
+        }
+    }
+    ok = ok && glGetError() == GL_NO_ERROR;
+    glPixelStorei(GL_PACK_ALIGNMENT, prevAlign);
+#ifndef UA_GLES
+    glReadBuffer((GLenum)prevBuf);
+#endif
+    Glext::GLBindFramebuffer(GL_READ_FRAMEBUFFER, prevRead);
+    while ( glGetError() != GL_NO_ERROR ) {}
+    return ok;
+}
+
+void GFXEngine::TestWindowProbeCb(bool presented, bool afterSwap)
+{
+    GFXEngine &E = Instance;
+    const int rows = 9, cols = 96;
+    struct S
+    {
+        bool init = false;
+        int check = 90, dump = -1;
+        uint32_t lastSec = 0, prevHash = 0, menuHash = 0;
+        bool menuSeen = false, wasMission = false, verdictDone = false;
+        int secFrames = 0, secChanged = 0;
+        // this run: frames drawn straight into the window, front buffer read after their swap / showing the frame
+        int directRead = 0, directShown = 0;
+        // this mission
+        int missions = 0, mFrames = 0, mPresented = 0, mChanged = 0, mMenuEq = 0, mMatch = 0, mCompared = 0;
+        int mOffChecked = 0, mOffShown = 0, mDirectChecked = 0, mDirectShown = 0;
+        double lastDiff = -1;
+        std::vector<uint8_t> back;   // the back buffer of the frame being swapped
+        bool backOk = false, lastShown = false, lastRead = false;
+    };
+    static S s;
+    if ( !s.init )
+    {
+        s.init = true;
+        if ( const char *e = getenv("UA_WIN_PROBE_CHECK") )
+            s.check = std::max(1, atoi(e));
+        if ( const char *e = getenv("UA_WIN_PROBE_DUMP") )
+            s.dump = atoi(e);
+    }
+    const Common::Point d = System::DrawableSize();
+    if ( afterSwap )
+    {
+        // the front buffer now: what the swap showed
+        std::vector<uint8_t> front;
+        s.lastRead = s.backOk && TestReadGrid(0, GL_FRONT, d, d, front, rows, cols);
+        s.lastShown = false;
+        if ( s.lastRead )
+        {
+            double sum = 0;
+            for (size_t i = 0; i < front.size(); i++)
+                sum += std::abs((int)front[i] - (int)s.back[i]);
+            s.lastShown = sum / front.size() <= 2.0;
+        }
+        if ( !s.lastRead )
+            return;
+        if ( !presented )
+        {
+            s.directRead++;
+            s.directShown += s.lastShown;
+        }
+        if ( E._layoutMission )
+        {
+            if ( presented )
+            {
+                s.mOffChecked++;
+                s.mOffShown += s.lastShown;
+            }
+            else
+            {
+                s.mDirectChecked++;
+                s.mDirectShown += s.lastShown;
+            }
+        }
+        return;
+    }
+
+    const GLenum err = glGetError();   // left by the frame and its present
+    while ( glGetError() != GL_NO_ERROR ) {}
+    GLint drawFb = 0, readFb = 0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFb);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFb);
+    s.backOk = false;
+    if ( d.x <= 0 || d.y <= 0 )
+        return;
+    const bool mission = E._layoutMission;
+    if ( mission && !s.wasMission )
+    {
+        s.missions++;
+        s.mFrames = s.mPresented = s.mChanged = s.mMenuEq = s.mMatch = s.mCompared = 0;
+        s.mOffChecked = s.mOffShown = s.mDirectChecked = s.mDirectShown = 0;
+        s.verdictDone = false;
+    }
+    s.wasMission = mission;
+
+    std::vector<uint8_t> off;
+    s.backOk = TestReadGrid(0, GL_BACK, d, d, s.back, rows, cols);
+    const std::vector<uint8_t> &win = s.back;
+    const bool canCompare = presented && E._rtFbo && E._rtResolveFbo && E._rtSize.x > 0 &&
+                            TestReadGrid(E._rtResolveFbo, GL_COLOR_ATTACHMENT0, E._rtSize, d, off, rows, cols);
+    uint32_t h = 2166136261u;
+    double mean[3] = {0, 0, 0};
+    for (size_t i = 0; i < win.size(); i++)
+    {
+        h = (h ^ win[i]) * 16777619u;
+        mean[i % 3] += win[i];
+    }
+    const double n = rows * cols;
+    double diff = -1;
+    if ( canCompare && s.backOk )
+    {
+        double sum = 0;
+        for (size_t i = 0; i < win.size(); i++)
+            sum += std::abs((int)win[i] - (int)off[i]);
+        diff = sum / win.size();
+    }
+    if ( s.dump >= 0 && mission && s.mFrames + 1 == s.dump )
+    {
+        // the whole window picture, every 4th pixel
+        const int sw = d.x / 4, sh = d.y / 4;
+        std::vector<uint8_t> full((size_t)d.x * d.y * 4);
+        GLint prevAlign = 4;
+        glGetIntegerv(GL_PACK_ALIGNMENT, &prevAlign);
+        Glext::GLBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+#ifndef UA_GLES
+        GLint prevBuf = GL_BACK;
+        glGetIntegerv(GL_READ_BUFFER, &prevBuf);
+        glReadBuffer(GL_BACK);
+#endif
+        glPixelStorei(GL_PACK_ALIGNMENT, 4);
+        glReadPixels(0, 0, d.x, d.y, GL_RGBA, GL_UNSIGNED_BYTE, full.data());
+#ifndef UA_GLES
+        glReadBuffer((GLenum)prevBuf);
+#endif
+        glPixelStorei(GL_PACK_ALIGNMENT, prevAlign);
+        Glext::GLBindFramebuffer(GL_READ_FRAMEBUFFER, readFb);
+        const bool ok = glGetError() == GL_NO_ERROR;
+        while ( glGetError() != GL_NO_ERROR ) {}
+        const char *dir = getenv("UA_SHOT_DIR");
+        const std::string path = fmt::sprintf("%s/winfb_%d_%d.ppm", dir ? dir : ".", s.missions, s.dump);
+        FILE *f = ok ? fopen(path.c_str(), "wb") : NULL;
+        if ( f )
+        {
+            fprintf(f, "P6\n%d %d\n255\n", sw, sh);
+            for (int y = sh - 1; y >= 0; y--)
+                for (int x = 0; x < sw; x++)
+                    fwrite(&full[((size_t)(y * 4) * d.x + x * 4) * 4], 1, 3, f);
+            fclose(f);
+            printf("winprobe: window picture of mission %d frame %d written (%dx%d of %dx%d): %s\n", s.missions, s.dump, sw,
+                   sh, d.x, d.y, path.c_str());
+        }
+        else
+            printf("winprobe: window picture of mission %d frame %d not written (%s)\n", s.missions, s.dump,
+                   ok ? "file" : "read failed");
+    }
+
+    const bool changed = h != s.prevHash;
+    const bool menuEq = s.menuSeen && h == s.menuHash;
+    s.prevHash = h;
+    if ( !mission && s.backOk )
+    {
+        s.menuHash = h;
+        s.menuSeen = true;
+    }
+    s.secFrames++;
+    s.secChanged += changed;
+    if ( mission )
+    {
+        s.mFrames++;
+        s.mPresented += presented;
+        s.mChanged += changed;
+        s.mMenuEq += menuEq;
+        if ( diff >= 0 )
+        {
+            s.mCompared++;
+            s.mMatch += diff <= 12.0;
+        }
+        s.lastDiff = diff;
+    }
+    const std::string path = presented ? fmt::sprintf("offscreen %dx%d (MSAA %d) -> window %dx%d", E._rtSize.x, E._rtSize.y,
+                                                     E._rtSamples, d.x, d.y)
+                                       : fmt::sprintf("direct into the window %dx%d", d.x, d.y);
+    const uint32_t now = SDL_GetTicks();
+    if ( (mission && s.mFrames <= 3) || now - s.lastSec >= 1000 )
+    {
+        // the swap counts are those of the frames before this one (this frame's swap comes after the line)
+        printf("winprobe: %s frame%s %d: window hash %08x%s changed %s (%d of %d this second), equals last menu %s%s, mean %.0f %.0f %.0f, "
+               "%s, offscreen diff %s, GL error 0x%x, at swap draw fb %d read fb %d, front after swap = back before: last %s, "
+               "direct frames %d of %d shown, this mission's offscreen swaps %d of %d shown\n",
+               mission ? "mission" : "menu", mission ? "" : "s", mission ? s.mFrames : s.secFrames, h, s.backOk ? "" : " (read failed)",
+               changed ? "yes" : "no", s.secChanged, s.secFrames, menuEq ? "YES" : "no",
+               mission ? fmt::sprintf(" (%d of %d mission frames)", s.mMenuEq, s.mFrames).c_str() : "", mean[0] / n, mean[1] / n,
+               mean[2] / n, path.c_str(), diff >= 0 ? fmt::sprintf("%.1f", diff).c_str() : "-", err, drawFb, readFb,
+               s.lastRead ? (s.lastShown ? "yes" : "no") : "not read", s.directShown, s.directRead, s.mOffShown, s.mOffChecked);
+        if ( now - s.lastSec >= 1000 )
+        {
+            s.lastSec = now;
+            s.secFrames = s.secChanged = 0;
+        }
+    }
+    if ( mission && !s.verdictDone && s.mFrames >= s.check )
+    {
+        s.verdictDone = true;
+        // readable: proven by frames drawn straight into the window in this run, never by offscreen ones
+        const bool readable = s.directRead >= 30 && s.directShown * 10 >= s.directRead * 9;
+        const bool okMenu = s.mMenuEq <= 2;
+        // offscreen frames: each compared with the offscreen frame and each swap read; direct frames: their swaps
+        const bool okOff = s.mPresented == 0 || (s.mCompared == s.mPresented && s.mMatch * 10 >= s.mCompared * 9);
+        const int checked = s.mPresented ? s.mOffChecked : s.mDirectChecked;
+        const int shown = s.mPresented ? s.mOffShown : s.mDirectShown;
+        const int want = s.mPresented ? s.mPresented : s.mFrames - s.mPresented;
+        const bool okSwap = checked > 0 && checked >= want - 1 && shown * 10 >= checked * 9;
+        const char *verdict = !readable ? "NOT JUDGED" : ((okMenu && okOff && okSwap) ? "PASS" : "FAIL");
+        printf("winprobe: CHECK mission %d window picture %s: %d frames, %d from the offscreen target, changed in %d, equal to "
+               "the last menu picture in %d, matching the offscreen frame in %d of %d compared (last diff %.1f), swap shown in %d of "
+               "%d checked %s frames, front buffer readable %s (%d of %d direct frames of this run shown)\n", s.missions, verdict,
+               s.mFrames, s.mPresented, s.mChanged, s.mMenuEq, s.mMatch, s.mCompared, s.lastDiff, shown, checked,
+               s.mPresented ? "offscreen" : "direct", readable ? "yes" : "NO", s.directShown, s.directRead);
+    }
+    fflush(stdout);
+}
+#endif
 
 void GFXEngine::BindFrameForRead()
 {

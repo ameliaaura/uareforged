@@ -102,6 +102,10 @@ namespace System
     bool NativeDormant();             // the native choice did not apply only because MONITOR chose another display
 #ifdef UA_TEST_HOOKS
     uint64_t TestTakeSwapTicks();     // test builds: performance-counter ticks spent swapping since the last call
+    // test builds: called in Flip after the present step and before the swap (the window's own back buffer
+    // holds what the swap will show), and again right after the swap (its front buffer: what it showed);
+    // presented = an offscreen frame was presented
+    void SetTestPresentProbe(void (*probe)(bool presented, bool afterSwap));
 #endif
     int BackgroundSetting();
     void SetBackgroundSetting(int mode, const char *who = "Options");
@@ -123,9 +127,11 @@ namespace System
     bool PixelsNextStart();           // the next start asks for the pixels (same display)
     bool DisplayRestartDue();         // the HIGH-DPI row / native choice changed what the next start gets
     bool DisplayScaled(int display);  // Windows: that display is above 100 % (false elsewhere)
-    // Desktop: draw the frame at res (an offscreen target) and show it with presenter before
-    // each swap; 0 x 0 = draw into the drawable. GetResolution() then reports res.
-    void SetRenderSize(const Common::Point &res, void (*presenter)());
+    // Desktop: draw the frame at res (an offscreen target) and show it with presenter: presenter(false)
+    // before each swap draws the frame into the window's framebuffer and leaves that framebuffer bound
+    // for the swap, presenter(true) after it binds the target again. 0 x 0 = draw into the drawable.
+    // GetResolution() then reports res.
+    void SetRenderSize(const Common::Point &res, void (*presenter)(bool afterSwap));
     Common::Point DrawableSize();     // the window's drawable in pixels, whatever the frame size
     void KeepWindowInUsableArea();    // a window moved (least) so its frame is inside its display's usable area
     void NativeProfileChanged();      // another profile loads: a native choice made for the last one is no longer "this session's"

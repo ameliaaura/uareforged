@@ -1416,9 +1416,9 @@ static bool (*presentHook)() = NULL;
 // Desktop: the frame drawn at another size than the drawable (an offscreen target shown
 // scaled before the swap; see GFXEngine::UpdateRenderTarget). 0 x 0 = the drawable.
 static Common::Point renderRes(0, 0);
-static void (*framePresenter)() = NULL;
+static void (*framePresenter)(bool afterSwap) = NULL;
 
-void SetRenderSize(const Common::Point &res, void (*presenter)())
+void SetRenderSize(const Common::Point &res, void (*presenter)(bool afterSwap))
 {
     renderRes = res;
     framePresenter = (res.x > 0 && res.y > 0) ? presenter : NULL;
@@ -1593,6 +1593,11 @@ uint64_t TestTakeSwapTicks()
     sTestSwapTicks = 0;
     return t;
 }
+static void (*sTestPresentProbe)(bool, bool) = NULL;
+void SetTestPresentProbe(void (*probe)(bool presented, bool afterSwap))
+{
+    sTestPresentProbe = probe;
+}
 #endif
 
 void Flip()
@@ -1600,15 +1605,25 @@ void Flip()
     if (presentHook && presentHook())
         return;
 #ifndef __ANDROID__ // no window on Quest; the VR backend always presents
-    if ( framePresenter )
-        framePresenter();   // the offscreen frame onto the drawable
+    // the offscreen frame onto the drawable. The window's own framebuffer stays bound through the swap: a
+    // macOS swap with another framebuffer bound does not show the window's new picture (the screen kept the
+    // last frame drawn without the target, e.g. the briefing). The target is bound again after the swap.
+    void (*presenter)(bool) = framePresenter;
+    if ( presenter )
+        presenter(false);
 #ifdef UA_TEST_HOOKS
+    if ( sTestPresentProbe )
+        sTestPresentProbe(presenter != NULL, false);
     const uint64_t swap0 = SDL_GetPerformanceCounter();
     SDL_GL_SwapWindow(window);
     sTestSwapTicks += SDL_GetPerformanceCounter() - swap0;
+    if ( sTestPresentProbe )
+        sTestPresentProbe(presenter != NULL, true);
 #else
     SDL_GL_SwapWindow(window);
 #endif
+    if ( presenter )
+        presenter(true);
 #endif
 }
 
