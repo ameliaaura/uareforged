@@ -2315,6 +2315,8 @@ void NC_STACK_ypaworld::DeleteLevel()
     while ( !_deadCacheList.empty() )
         _deadCacheList.front()->Delete();
 
+    ForgetSquadList(); // the squad list held the units just freed
+
     ProtosFreeSounds();
 
     sb_0x44ac24(this);

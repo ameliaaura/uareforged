@@ -4,6 +4,7 @@
 #include "utils.h"
 
 #include "lstvw.h"
+#include "gui_place.h"
 #include "font.h"
 
 
@@ -146,17 +147,9 @@ void GuiList::SetRect(NC_STACK_ypaworld *yw, int xpos, int ypos)
         ypos = y;
     }
 
-    if ( xpos < 0 )
-        xpos = 0;
-
-    if ( ypos < yw->_upScreenBorder )
-        ypos = yw->_upScreenBorder;
-
-    if ( ww + xpos >= yw->_screenSize.x )
-        xpos = yw->_screenSize.x - ww;
-
-    if ( hh + ypos >= yw->_screenSize.y - yw->_downScreenBorder )
-        ypos = yw->_screenSize.y - yw->_downScreenBorder - hh;
+    // inside the room between the bars; a window larger than that room covers them instead of leaving the screen
+    // (its drawing would start above or left of the screen's first pixel). Dragging uses the same rule.
+    GuiPlace::Clamp(yw->_screenSize.x, yw->_screenSize.y, yw->_upScreenBorder, yw->_downScreenBorder, ww, hh, xpos, ypos);
 
     x = xpos;
     y = ypos;

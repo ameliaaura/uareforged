@@ -319,6 +319,55 @@ inline std::vector<uint8_t> MakeSideFill(const uint8_t *px, int w, int h, int pi
         }
     return out;
 }
+
+// The picture the fill is made from: the first full-screen picture of the latest menu frame. A frame that keeps
+// the picture's tiles from the last one does not draw it again, so it stays in use for kHoldMs after it was last
+// drawn. It is not owned here: the screen that loaded it frees it, and a briefing or debriefing that ends frees
+// its map in the middle of a frame. Forget() runs before a picture is freed; from then on Picture() is null and
+// only the fill already built from it may be shown, until the hold ends.
+template <class T>
+struct Source
+{
+    static const uint32_t kHoldMs = 1000;
+
+    void BeginFrame() { frameSet = false; }
+
+    void Note(T *p, uint32_t nowMs)
+    {
+        if ( frameSet || !p )
+            return;
+        frameSet = true;
+        pic = p;
+        gone = false;
+        seenMs = nowMs;
+    }
+
+    // true when p was the picture in use (the caller then knows its fill came from a freed picture)
+    bool Forget(const T *p)
+    {
+        if ( !p || p != pic )
+            return false;
+        pic = nullptr;
+        gone = true;
+        return true;
+    }
+
+    // a picture noted this frame, or within the hold (also when it was freed since)
+    bool Active(uint32_t nowMs) const
+    {
+        if ( !pic && !gone )
+            return false;
+        return frameSet || nowMs - seenMs <= kHoldMs;
+    }
+
+    T *Picture() const { return pic; }
+
+private:
+    T *pic = nullptr;
+    bool frameSet = false;
+    bool gone = false;
+    uint32_t seenMs = 0;
+};
 }
 
 #endif

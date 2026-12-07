@@ -115,6 +115,12 @@ struct MissionEnd
     bool countScore = true;
 };
 MissionEnd EndRules(bool practice, bool won, bool aborted, bool restoreFlag);
+
+// A cell of a saved game's building map. Its number must name a building of the table, with one exception: an
+// unowned cell on the map's border, which never gets a building and can never be captured. The 1998 data of
+// levels 44 and 54 has 255 there, and their saves carry it: those saves are good. An unowned cell inside the map
+// can be captured later, so a bad number there would end up in the next save next to an owner: it stays refused.
+bool BuildingCellOk(int building, int owner, bool onBorder, int buildingCount);
 }
 
 #endif

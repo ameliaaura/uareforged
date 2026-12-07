@@ -1173,7 +1173,7 @@ pp_hashes() { tr '\n' '\0' | xargs -0 /usr/bin/openssl dgst -sha256 -r 2>/dev/nu
 pp_inodes() { tr '\n' '\0' | xargs -0 stat -f '%i%t%N' 2>/dev/null; }   # paths in -> "inode<TAB>path"
 # pp_zip_list <zip>: "kind<TAB>size<TAB>name" per entry (kind - file, d folder, l link, x anything odd)
 pp_zip_list() {
-    /usr/bin/zipinfo -l "$1" | awk '$1 ~ /^[-?dlbcps][-rwxsStT]{9}$/ && NF >= 10 { k = substr($1, 1, 1); if (k == "?") k = "-"; if (k != "-" && k != "d" && k != "l") k = "x"; if (NF > 10) k = "x"; printf "%s\t%s\t%s\n", k, $4, $10 }'
+    /usr/bin/zipinfo -l "$1" | awk 'length($1) == 10 && $1 ~ /^[-?dlbcps][-rwxsStT]*$/ && NF >= 10 { k = substr($1, 1, 1); if (k == "?") k = "-"; if (k != "-" && k != "d" && k != "l") k = "x"; if (NF > 10) k = "x"; printf "%s\t%s\t%s\n", k, $4, $10 }'
     [ "${PIPESTATUS[0]}" = 0 ]
 }
 pp_zip_cat() { /usr/bin/unzip -p "$1" "$2"; }   # one entry to stdout (names are plain: no wildcards)
@@ -1400,11 +1400,12 @@ pp_apply_one() {
         { st = $(c["stored"]); k = (st == "file") ? "file" : (substr(st, 1, 5) == "link:" ? "link" : "bad"); t = (k == "link") ? substr(st, 6) : "-"
           printf "%s\t%s\t%s\t%s\t%s\n", $(c["path"]), $(c["bytes"]), $(c["sha256"]), k, t }' "$PACK_TMP/MANIFEST.tsv" > "$PACK_TMP/rows" || { pp_abort "the new MANIFEST.tsv is not readable"; return; }
     printf '%s' "$tops" > "$PACK_TMP/tops"
+    # (plain POSIX awk: no {n} repeats in its patterns, the mawk that Ubuntu and Debian ship does not know them)
     if ! awk -F'\t' -v topsf="$PACK_TMP/tops" '
         function okname(p,   n, i, a, b) { if (length(p) > 240 || p !~ /^[A-Za-z0-9_-][A-Za-z0-9._-]*(\/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$/) return 0
             n = split(p, a, "/"); for (i = 1; i <= n; i++) { b = tolower(a[i]); if (a[i] ~ /\.$/) return 0; sub(/\..*/, "", b); if (b ~ /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/) return 0 } return 1 }
         BEGIN { while ((getline l < topsf) > 0) if (l != "") { split(l, f, "\t"); seen[tolower(f[1])] = 1 } }
-        { if (!okname($1) || $1 !~ /\// || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9a-f]{64}$/ || $4 == "bad") exit 1
+        { if (!okname($1) || $1 !~ /\// || $2 !~ /^[0-9]+$/ || length($3) != 64 || $3 ~ /[^0-9a-f]/ || $4 == "bad") exit 1
           if (tolower($1) in seen) exit 1; seen[tolower($1)] = 1; kind[$1] = $4; tgt[$1] = $5 }
         END { for (p in kind) if (kind[p] == "link" && kind[tgt[p]] != "file") exit 1 }' "$PACK_TMP/rows"; then
         pp_abort "the new MANIFEST.tsv names a file twice or a file no system can hold"; return
@@ -1412,7 +1413,7 @@ pp_apply_one() {
     # 6. space and hard links: with hard links only the changed files take space, else the whole pack
     rm -rf "$PACK_NEXT"; mkdir "$PACK_NEXT" || { pp_abort "the pack's folder cannot be changed"; return; }
     local hl=0 need; ln "$PACK/MANIFEST.tsv" "$PACK_NEXT/.probe" 2>/dev/null && hl=1; rm -f "$PACK_NEXT/.probe"
-    if [ $hl = 1 ]; then need=$((putb + 8388608)); else need=$(( $(awk -F'\t' '$4 == "file" { s += $2 } END { printf "%d", s }' "$PACK_TMP/rows") + putb + 8388608 )); fi
+    if [ $hl = 1 ]; then need=$((putb + 8388608)); else need=$(( $(awk -F'\t' '$4 == "file" { s += $2 } END { printf "%.0f", s }' "$PACK_TMP/rows") + putb + 8388608 )); fi
     [ "$(pp_free "$SUPPORT")" -lt "$need" ] && { pp_abort "there is not enough free disk space for the new pack ($(human "$need") needed)"; return; }
     # 7. build: the live pack cloned (hard links), files the new pack does not have removed, the changed files written
     # as new files (never into a link of a live file)

@@ -33,6 +33,7 @@
 #include "../screen_sync.h"
 #include "../frame_limit.h"
 #include "fade_shape.h"
+#include "fill_clip.h"
 #include "../game_clock.h"
 #include "gfx_glow.h"
 #include "atmos.h"
@@ -2935,7 +2936,7 @@ void GFXEngine::BeginFrame()
         _statClearMs += (SDL_GetPerformanceCounter() - tClear0) * 1000.0 / SDL_GetPerformanceFrequency();
 
     ClearTextLayer();
-    _bdFrameSet = false;   // the menus' side fill: this frame's picture is noted as it is drawn
+    _bdSrc.BeginFrame();   // the menus' side fill: this frame's picture is noted as it is drawn
     
     Common::Point scrSz = System::GetResolution();
     glViewport(0, 0, scrSz.x, scrSz.y);
@@ -3008,11 +3009,20 @@ int GFXEngine::BackdropMode()
 
 void GFXEngine::NoteBackdrop(ResBitmap *bm)
 {
-    if ( _bdFrameSet || _layoutMission || _vrMode || !bm )
+    if ( _layoutMission || _vrMode )
         return;
-    _bdFrameSet = true;
-    _bdSrc = bm;
-    _bdSeenMs = SDL_GetTicks();
+    _bdSrc.Note(bm, SDL_GetTicks());
+}
+
+// A picture is being freed (a briefing or debriefing ends in the middle of a frame): never read it again. The
+// fill already built from it stays on screen until the hold ends, as when the picture was still loaded.
+void GFXEngine::ForgetBackdrop(ResBitmap *bm)
+{
+    const bool built = bm && _bdKeyBm == bm;
+    if ( _bdSrc.Forget(bm) )
+        _bdTexOfGone = built;
+    if ( built )
+        _bdKeyBm = NULL;   // a new picture at the same address builds its own fill
 }
 
 void GFXEngine::DrawBackdrop()
@@ -3020,13 +3030,13 @@ void GFXEngine::DrawBackdrop()
 #ifdef __ANDROID__
     return;   // the Quest / phone: STRETCH, no bars
 #else
-    if ( _layoutMission || _vrMode || !_bdSrc || AspectMode() == DisplayLayout::ASPECT_STRETCH )
+    if ( _layoutMission || _vrMode || AspectMode() == DisplayLayout::ASPECT_STRETCH )
         return;
     const int mode = BackdropMode();
     if ( mode == Backdrop::MODE_OFF )
         return;
     // a frame that kept the picture's tiles from the last one did not redraw it: the same picture for a second
-    if ( !_bdFrameSet && SDL_GetTicks() - _bdSeenMs > 1000 )
+    if ( !_bdSrc.Active(SDL_GetTicks()) )
         return;
     int bx, by, bw, bh;
     FrameBox(&bx, &by, &bw, &bh);
@@ -3034,9 +3044,13 @@ void GFXEngine::DrawBackdrop()
     if ( bw <= 0 || bh <= 0 || (bx <= 0 && by <= 0 && bw >= scrSz.x && bh >= scrSz.y) )
         return;   // the box covers the screen: no bars
 
-    ResBitmap *bm = _bdSrc;
-    SDL_Surface *pic = bm->uiArt ? bm->uiArt : bm->swTex;
-    if ( !pic )
+    ResBitmap *bm = _bdSrc.Picture();
+    SDL_Surface *pic = bm ? (bm->uiArt ? bm->uiArt : bm->swTex) : NULL;
+    if ( bm && !pic )
+        return;
+    // the picture was freed during its hold: only the fill already built from it, never the picture itself
+    if ( !bm && (!_bdTex || !_bdTexOfGone || _bdKeyMode != mode || _bdKeyW != scrSz.x || _bdKeyH != scrSz.y ||
+                 _bdKeyBox != bx * 65536 + bw) )
         return;
     // the look (src/backdrop.h SideFill): kSideFillVariant, or UA_SIDEFILL_VARIANT=a..d (comparison runs);
     // UA_SIDEFILL=0..100 = a fixed brightness in %, UA_SIDEFILL_BLUR=8..512 = the blur size. Read once, logged once.
@@ -3054,8 +3068,8 @@ void GFXEngine::DrawBackdrop()
         printf("sidefill: variant %c, brightness %s%d %%, blur %d, gradient %d %%, vignette %d %%\n", lookName,
                look.bright > 0 ? "" : "matched to the picture's edge, ", look.bright, look.blurW, look.shadePct, look.vignette);
     }
-    if ( !_bdTex || _bdKeyBm != bm || _bdKeyArt != bm->uiArt || _bdKeyMode != mode ||
-         _bdKeyW != scrSz.x || _bdKeyH != scrSz.y || _bdKeyBox != bx * 65536 + bw )
+    if ( bm && (!_bdTex || _bdKeyBm != bm || _bdKeyArt != bm->uiArt || _bdKeyMode != mode ||
+                _bdKeyW != scrSz.x || _bdKeyH != scrSz.y || _bdKeyBox != bx * 65536 + bw) )
     {
         // built once per picture (and screen size): RGBA copy, box-average down, smooth, shade, one texture
         const uint64_t t0 = SDL_GetPerformanceCounter();
@@ -3094,6 +3108,9 @@ void GFXEngine::DrawBackdrop()
         _bdKeyBox = bx * 65536 + bw;
         _bdTexW = tw;
         _bdTexH = th;
+        _bdPicW = pic->w;
+        _bdPicH = pic->h;
+        _bdTexOfGone = false;
         printf("backdrop: %s fill built from a %dx%d picture (%dx%d texture, brightness %d %%, %.1f ms)\n",
                mode == Backdrop::MODE_MIRROR ? "mirror" : "blur", pic->w, pic->h, tw, th, bright,
                (SDL_GetPerformanceCounter() - t0) * 1000.0 / SDL_GetPerformanceFrequency());
@@ -3134,7 +3151,7 @@ void GFXEngine::DrawBackdrop()
             quad(bx + bw, by, scrSz.x, by + bh, Backdrop::MirrorRight(scrSz.x - bx - bw, bw));
     }
     else
-        quad(0, 0, scrSz.x, scrSz.y, Backdrop::Cover(pic->w, pic->h, scrSz.x, scrSz.y));
+        quad(0, 0, scrSz.x, scrSz.y, Backdrop::Cover(pic ? pic->w : _bdPicW, pic ? pic->h : _bdPicH, scrSz.x, scrSz.y));
     _states = save;
     SetRenderStates(0);
     if ( !_bdLogged )
@@ -5798,13 +5815,104 @@ void GFXEngine::DrawFillIntACpy(SDL_Surface* src, const Common::Rect& sRect, SDL
     SDL_UnlockSurface(src);
 }
 
+// DrawFill of a rect that crosses its surface's edge (FillClip::CLIPPED): only the pixels on the
+// surface, each from the source pixel the whole fill would have used there, by the same rule the fast
+// worker of that surface pair uses (colour key, alpha test, plain copy; the same pixel sizes).
+struct Pix24 { uint8_t v[3]; };
+
+static void DrawFillClipped(SDL_Surface *src, const FillClip::Rect &s, SDL_Surface *dst, const FillClip::Rect &d,
+                            const FillClip::Rect &vis)
+{
+    const int bpp = src->format->BytesPerPixel;
+#if SDL_VERSION_ATLEAST(2, 0, 9)
+    const bool keyed = SDL_HasColorKey(src);
+#else
+    uint32_t tmp;
+    const bool keyed = SDL_GetColorKey(src, &tmp) == 0;
+#endif
+    const uint32_t amask = src->format->Amask;
+    if ( (keyed || amask) && bpp != 2 && bpp != 4 )
+        return;   // the fast workers draw nothing for these either
+    if ( SDL_LockSurface(src) != 0 )
+        return;
+    if ( SDL_LockSurface(dst) != 0 )
+    {
+        SDL_UnlockSurface(src);
+        return;
+    }
+    const uint8_t *sp = (const uint8_t *)src->pixels;
+    uint8_t *dp = (uint8_t *)dst->pixels;
+    if ( !sp || !dp )
+    {
+        SDL_UnlockSurface(dst);
+        SDL_UnlockSurface(src);
+        return;
+    }
+    uint32_t key = 0;
+    if ( keyed )
+        SDL_GetColorKey(src, &key);
+    auto run = [&](auto zero) {
+        typedef decltype(zero) T;
+        if ( keyed && key == (uint32_t)(T)key )
+        {
+            const T k = (T)key;
+            FillClip::FillPixels<T>(sp, src->pitch, s, dp, dst->pitch, d, vis, [k](const T &a, T &b) { if ( a != k ) b = a; });
+        }
+        else if ( !keyed && amask )
+        {
+            const T m = (T)amask;
+            FillClip::FillPixels<T>(sp, src->pitch, s, dp, dst->pitch, d, vis, [m](const T &a, T &b) { if ( a & m ) b = a; });
+        }
+        else   // no key, no alpha; or a key that cannot equal any pixel value (DrawFillIntCKey: a plain copy)
+            FillClip::FillPixels<T>(sp, src->pitch, s, dp, dst->pitch, d, vis, [](const T &a, T &b) { b = a; });
+    };
+    if ( bpp == 4 )
+        run(uint32_t(0));
+    else if ( bpp == 2 )
+        run(uint16_t(0));
+    else if ( bpp == 1 )
+        FillClip::FillPixels<uint8_t>(sp, src->pitch, s, dp, dst->pitch, d, vis, [](const uint8_t &a, uint8_t &b) { b = a; });
+    else if ( bpp == 3 )
+        FillClip::FillPixels<Pix24>(sp, src->pitch, s, dp, dst->pitch, d, vis, [](const Pix24 &a, Pix24 &b) { b = a; });
+    SDL_UnlockSurface(dst);
+    SDL_UnlockSurface(src);
+}
+
 void GFXEngine::DrawFill(SDL_Surface *src, const Common::Rect &sRect, SDL_Surface *dst, const Common::Rect &dRect)
 {
-    if (sRect.IsEmpty() || dRect.IsEmpty())
+    if (!src || !dst || sRect.IsEmpty() || dRect.IsEmpty())
         return;
-    
+
+    // Both paths below repeat the source rect from the rects' corners: the source must lie on its surface and the
+    // rects inside FillClip's checked domain. A destination rect partly off the surface is drawn clipped; a source
+    // rect off its surface, or a destination wholly off it, draws nothing.
+    FillClip::Rect vis;
+    const FillClip::Rect s(sRect.left, sRect.top, sRect.right, sRect.bottom);
+    const FillClip::Rect d(dRect.left, dRect.top, dRect.right, dRect.bottom);
+    const FillClip::Kind k = FillClip::Classify(s, src->w, src->h, d, dst->w, dst->h, &vis);
+    if ( k != FillClip::INSIDE )
+    {
+        static int told = 0;
+        if ( told < 3 )
+        {
+            told++;
+            fmt::printf("gfx: a fill (%d,%d)-(%d,%d) from (%d,%d)-(%d,%d) crosses its surface's edge (%dx%d, source %dx%d): %s\n",
+                        d.l, d.t, d.r, d.b, s.l, s.t, s.r, s.b, dst->w, dst->h, src->w, src->h,
+                        k == FillClip::CLIPPED ? "clipped" : "not drawn");
+        }
+        if ( k == FillClip::NONE )
+            return;
+    }
+
     if (src->format->format == dst->format->format)
-    {     
+    {
+        // the fast workers step whole rows from the corners: only for rects inside their surfaces
+        if ( k == FillClip::CLIPPED )
+        {
+            DrawFillClipped(src, s, dst, d, vis);
+            return;
+        }
+
 #if SDL_VERSION_ATLEAST(2, 0, 9)
         if (SDL_HasColorKey(src))
 #else
@@ -5852,20 +5960,17 @@ void GFXEngine::DrawFill(SDL_Surface *src, const Common::Rect &sRect, SDL_Surfac
     }
     else
     {
-        SDL_Rect lsrc = sRect;
-        SDL_Rect ldst;
-        for(ldst.y = dRect.top; ldst.y < dRect.bottom; ldst.y += lsrc.h)
+        // a copy per repeat of the source rect (SDL clips each one), only the repeats that touch the visible part:
+        // the first at or before its top left corner, in the whole fill's pattern phase
+        if ( k == FillClip::INSIDE )
+            vis = d;
+        const int sw = s.W(), sh = s.H();
+        for (int y = FillClip::FirstRepeat(d.t, vis.t, sh); y < vis.b; y += sh)
         {
-            if (dRect.bottom - ldst.y < lsrc.h)
-                lsrc.h = dRect.bottom - ldst.y;
-
-            lsrc.w = sRect.Width();
-
-            for(ldst.x = dRect.left; ldst.x < dRect.right; ldst.x += lsrc.w)
+            for (int x = FillClip::FirstRepeat(d.l, vis.l, sw); x < vis.r; x += sw)
             {
-                if (dRect.right - ldst.x < lsrc.w)
-                    lsrc.w = dRect.right - ldst.x;
-
+                SDL_Rect lsrc = {s.l, s.t, std::min(sw, d.r - x), std::min(sh, d.b - y)};
+                SDL_Rect ldst = {x, y, 0, 0};   // (SDL writes the clipped rect back into it)
                 SDL_BlitSurface(src, &lsrc, dst, &ldst);
             }
         }
@@ -9120,9 +9225,17 @@ void GFXEngine::QueueFill(SDL_Surface *src, const Common::Rect &sRect, const Com
         _fillDefer = (v && v[0]) ? (atoi(v) != 0) : 1;
     }
     SDL_Surface *dst = ScreenSurface;
+    if (!src || !dst)
+        return;
+    // a fill that draws nothing (empty, outside the checked domain, its source off its surface, or wholly off the
+    // screen: DrawFill's rule) covers no text either; the text cover gets only rects inside the checked domain
+    const FillClip::Kind k = FillClip::Classify(FillClip::Rect(sRect.left, sRect.top, sRect.right, sRect.bottom), src->w, src->h,
+                                                FillClip::Rect(dRect.left, dRect.top, dRect.right, dRect.bottom), dst->w, dst->h);
+    if (k == FillClip::NONE)
+        return;
     TextLayerCover(src, sRect, dRect);   // before or after the fill: it reads the source only
     uint32_t key = 0;
-    if (!_vrMode || !_fillDefer || !src || !dst || sRect.IsEmpty() || dRect.IsEmpty() ||
+    if (!_vrMode || !_fillDefer || k != FillClip::INSIDE ||
         src->format->format != dst->format->format || src->format->BytesPerPixel != 4 ||
         SDL_GetColorKey(src, &key) != 0 || SDL_MUSTLOCK(src) || SDL_MUSTLOCK(dst))
     {

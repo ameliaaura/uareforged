@@ -5,6 +5,7 @@
 #include "../yparobo.h"
 #include "../log.h"
 #include "history.h"
+#include "../save_safety.h"
 
 
 extern uint32_t dword_5A7A80;
@@ -666,10 +667,15 @@ bool SaveBuildingMapParser::IsScope(ScriptParser::Parser &parser, const std::str
 
     if ( !MapFits(_o._lvlBuildingsMap, _o._mapSize) )
         return false;
+    // every number must name a building, except on the unowned border, where none is ever placed (255 there in
+    // the 1998 data of levels 44 and 54: refusing it refused every save of those levels)
     for (int y = 0; y < _o._mapSize.y; y++)
         for (int x = 0; x < _o._mapSize.x; x++)
-            if ( _o._lvlBuildingsMap(x, y) >= _o._buildProtos.size() )
+        {
+            const bool border = x == 0 || y == 0 || x == _o._mapSize.x - 1 || y == _o._mapSize.y - 1;
+            if ( !SaveSafety::BuildingCellOk(_o._lvlBuildingsMap(x, y), _o._cells(x, y).owner, border, (int)_o._buildProtos.size()) )
                 return false;   // no such building
+        }
     
     if ( _o._lvlBuildingsMap.IsNotNull() )
     {

@@ -6,6 +6,33 @@ Desktop apps (macOS, Windows) and the Quest app have their own version numbers.
 
 ## [Unreleased]
 
+## [0.8.9] - Desktop - 2026-12-07
+
+0.8.9 fixes five faults in 0.8.7 and 0.8.8. Nothing else changes; the Quest app stays 0.9.2 and the Reforge pack
+stays 0.8.1.
+
+### Fixed
+- **Saved games of "Assi's Way" (level 44) and "Sulog's Fine Thread" (level 54) load again** (reported by players).
+  Since 0.8.7 every save of these two missions was refused with "A saved mission file is damaged": loading it,
+  restarting the mission from the in-mission menu or switching the look with F10 took you back to the campaign map.
+  The files were never damaged. Saves you made with 0.8.7 or 0.8.8 load in 0.8.9 as they are; keep them.
+- **The game could crash a moment after Esc opened the in-mission menu at 640 x 480.** It happened when the
+  interface has fewer than about 484 rows: the game at 640 x 480 (the 1998 resolution), or a large interface size on
+  a smaller screen. The menu now always fits between the energy bar and the toolbar and stays on screen, also when you drag
+  it by its title. At those sizes the controller page shows only the hint lines that fit.
+- **A crash in the Squadron Manager when a squad was destroyed or merged while you were dragging it** (seen
+  in a crash report). Windows stopped the game; on macOS and Linux the list was read past its end.
+- **Linux: the Reforge pack update to 0.8.1 was refused on Ubuntu 22.04, Debian 12 and systems based on them**
+  with "the new MANIFEST.tsv names a file twice or a file no system can hold", again at every start. Your pack and
+  game were never touched. The launcher now checks the pack's file list in a way every awk understands, and the
+  free-space check before a pack update adds up the pack's size correctly there too. If you installed `gawk` as
+  the workaround, you can keep it or remove it.
+- **Menus with side bars read memory that had already been freed.** With *Aspect* on AUTO on a screen wider than
+  16:9 (for example 2560 x 1080 or 3440 x 1440), or with *Keep 4:3* or *Fill* chosen, the side bars of the menus
+  were filled from the briefing's map after it had been freed, at every mission start, cancelled briefing and
+  debriefing. Nothing went wrong in our tests, but it could have shown a wrong picture at the sides or crashed.
+  The bars are now drawn only from a picture that is still there.
+
 ## [0.8.8] - Desktop - 2026-11-30
 
 0.8.8 fixes one fault in 0.8.7. Nothing else changes; the Quest app stays 0.9.2.
@@ -482,7 +509,8 @@ The first public release of the desktop apps.
   SmartScreen needs *Run anyway*.
 - Intel Macs and Linux are not supported in this release.
 
-[Unreleased]: https://github.com/ameliaaura/uareforged/compare/v0.8.8...HEAD
+[Unreleased]: https://github.com/ameliaaura/uareforged/compare/v0.8.9...HEAD
+[0.8.9]: https://github.com/ameliaaura/uareforged/releases/tag/v0.8.9
 [0.8.8]: https://github.com/ameliaaura/uareforged/releases/tag/v0.8.8
 [0.8.7]: https://github.com/ameliaaura/uareforged/releases/tag/v0.8.7
 [0.8.5]: https://github.com/ameliaaura/uareforged/releases/tag/v0.8.5

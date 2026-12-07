@@ -1,6 +1,7 @@
 #include <new>
 #include <functional>
 #include "route_queue.h"
+#include "squad_index.h"
 #ifdef UA_VR_ENABLED
 #include "gfxsettings.h"
 #include "vr/vr.h"
@@ -34,6 +35,7 @@
 #include "look_switch.h"
 #include "newcomer.h"
 #include "pause_menu.h"
+#include "gui_place.h"
 #include "live_settings.h"
 #include "gfxsettings.h"
 #include "system/inivals.h"
@@ -372,6 +374,7 @@ static void VRPauseHeaderLine(NC_STACK_ypaworld *yw, CmdStream *cur, const std::
 // In single player the open menu holds the mission (yw_MenuHoldsMission).
 void ypaworld_func64__sub7__sub2__sub8(NC_STACK_ypaworld *yw); // open the exit menu
 void ypaworld_func64__sub7__sub2__sub9(NC_STACK_ypaworld *yw); // close it
+void ypaworld_func64__sub7__sub6__sub3(NC_STACK_ypaworld *yw, int a2, int a4); // its rows' drawing
 static int s_dskPage = 0;       // 0 main, 1 controller settings, 2 won mission: replay / stay, 3 settings (live_settings.h)
 static int s_dskRows = 0;       // rows the window is laid out for (0 = not yet)
 static std::vector<int> s_dskOrder; // the laid-out rows' ids, top to bottom (src/pause_menu.h)
@@ -419,8 +422,17 @@ static bool DesktopMenu()
 #endif
 }
 
+// The hint rows the controller page has room for: up to DSK_COUNT - DSK_HINT, fewer when the interface is too short
+// for the whole page between its top and bottom bars (480 rows: the page would cover both bars, src/gui_place.h).
+static int DskHintRoom(NC_STACK_ypaworld *yw)
+{
+    const int fit = GuiPlace::RowsThatFit(yw->_screenSize.y, yw->_upScreenBorder, yw->_downScreenBorder,
+                                          yw->_fontH + exit_menu.upperVborder + exit_menu.lowerVborder, exit_menu.entryHeight);
+    return std::max(0, std::min((int)(DSK_COUNT - DSK_HINT), fit - (int)DSK_HINT));
+}
+
 // The controller page's hint rows: the Tank stick layout hint, and the aircraft nose one while the nose
-// is on the right stick, wrapped to the rows' width (at most DSK_COUNT - DSK_HINT rows in all).
+// is on the right stick, wrapped to the rows' width (at most DskHintRoom rows in all).
 static std::vector<std::string> DskHintLines(NC_STACK_ypaworld *yw)
 {
     static std::string key;
@@ -430,7 +442,8 @@ static std::vector<std::string> DskHintLines(NC_STACK_ypaworld *yw)
     if ( PadRemap::ActiveSticks().nose == PadRemap::NOSE_RIGHT )
         texts.push_back(Locale::Text::Advanced(Locale::ADV_PAD_NOSEHINT));
     const int room = dword_5C8B88 - 2 * yw->_fontBorderW;
-    std::string k = std::to_string(room);
+    const int maxRows = DskHintRoom(yw);
+    std::string k = std::to_string(room) + "/" + std::to_string(maxRows);
     for (const std::string &t : texts)
         k += "|" + t;
     if ( k == key )
@@ -442,7 +455,25 @@ static std::vector<std::string> DskHintLines(NC_STACK_ypaworld *yw)
         const int w = GFX::Engine.TextWidth(t);
         return (w >= 0 || !font) ? w : font->GetWidth(t);
     };
-    const int maxRows = DSK_COUNT - DSK_HINT;
+    if ( maxRows < DSK_COUNT - DSK_HINT )
+    {
+        // a short page: only hints that fit whole (no cut-off text), the later one first (it is about the choice
+        // that made the page longer: the aircraft nose on the right stick), shown in their order
+        std::vector<std::vector<std::string>> kept(texts.size());
+        int used = 0;
+        for (size_t i = texts.size(); i-- > 0;)
+        {
+            std::vector<std::string> all = TextWrap::WrapLines(texts[i], measure, room, DSK_COUNT - DSK_HINT);
+            if ( used + (int)all.size() <= maxRows )
+            {
+                used += (int)all.size();
+                kept[i].swap(all);
+            }
+        }
+        for (const std::vector<std::string> &h : kept)
+            lines.insert(lines.end(), h.begin(), h.end());
+        return lines;
+    }
     for (size_t i = 0; i < texts.size(); i++)
     {
         const int left = maxRows - (int)lines.size() - (int)(texts.size() - 1 - i); // keep a row for each later hint
@@ -501,6 +532,70 @@ static void DskLayout(NC_STACK_ypaworld *yw)
     s_dskRows = rows;
     s_dskOrder = ids;
     s_dskOrderPage = s_dskPage;
+    // the drawing follows the new layout at once (the title, and the rows while the menu is open): the menu can be
+    // drawn before its next input step formats it (Esc on the Settings page goes back after that step), and the old
+    // drawing can lie partly off the screen
+    exit_menu.Formate(yw);
+    if ( exit_menu.IsOpen() )
+        ypaworld_func64__sub7__sub6__sub3(yw, 0, (int)(s_dskOff << 8));
+}
+
+// The rows that are off (bit 0x100 << (id - 8)), as the menu's input step works them out each frame.
+static int DskOffBits(NC_STACK_ypaworld *yw)
+{
+    int a4 = 0;
+
+    if ( !yw->_hasSGMSave )
+        a4 = 1024;
+
+    if ( !yw->_hasRSTSave )
+        a4 |= 0x800;
+
+    if ( yw->_userUnit->_status == BACT_STATUS_DEAD )
+        a4 |= 0x200;
+
+    // a practice replay cannot be saved: its progress is never kept (save_safety.h)
+    if ( yw->_practiceReplay )
+        a4 |= 0x200;
+
+    if ( yw->_isNetGame )
+        a4 |= 0xE00;
+
+    // look switch rows (main page 14, 15): off where the look can't switch (multiplayer, no Reforge pack)
+    if ( DesktopMenu() && !s_dskPage && (!LookSwitch::Available(yw) || yw->_userUnit->_status == BACT_STATUS_DEAD) )
+        a4 |= (0x100 << 6) | (0x100 << 7);
+#ifndef __ANDROID__
+    // KEEP THIS LOOK (main page 17): only while the look on screen is not the player's own
+    if ( DesktopMenu() && !s_dskPage && !LookSwitch::KeepAvailable(yw) )
+        a4 |= 0x100 << 9;
+#endif
+    return a4;
+}
+
+// Is there a game to load / a restart point for this level (Load and Restart rows), read when the mission pauses.
+static void DskReadSaves(NC_STACK_ypaworld *yw)
+{
+    if ( yw->_GameShell )
+    {
+        yw->_hasSGMSave = UserData::IsHasSGM(yw->_GameShell->UserName, 0);
+
+        if ( UserData::IsHasRestartForLevel(yw->_GameShell->UserName, yw->_levelInfo.LevelID) )
+            yw->_hasRSTSave = true;
+        else
+            yw->_hasRSTSave = false;
+    }
+}
+
+// The menu has just opened (Esc, the menu button, a notice, a dev aid): its page laid out and drawn now for the rows'
+// current state, as its input step does every frame; the frame it opens on is drawn before that step runs.
+static void DskOpened(NC_STACK_ypaworld *yw)
+{
+    DskReadSaves(yw);
+    if ( !s_dskPage )
+        s_dskOff = (uint32_t)(DskOffBits(yw) >> 8);
+    DskLayout(yw);
+    exit_menu.Formate(yw);
+    ypaworld_func64__sub7__sub6__sub3(yw, 0, (int)(s_dskOff << 8));
 }
 
 static void DskSetPage(NC_STACK_ypaworld *yw, int page)
@@ -1313,6 +1408,9 @@ void NC_STACK_ypaworld::sb_0x4c87fc(const std::string &a2, GuiBase *lstvw)
     dword_5BAF98 = a2;
     dword_5BAFAC = lstvw;
     dword_5BAF9C = 3;
+    // drawn for this question at once, as its input step does every frame (the frame it opens on comes first)
+    lstvw2.Formate(this);
+    ypaworld_func64__sub7__sub4__sub0(0);
 }
 
 void NC_STACK_ypaworld::OpenRestartBox()
@@ -1822,10 +1920,9 @@ void sb_0x4f8f64__sub1(NC_STACK_ypaworld *yw)
         }
         else
         {
-            if ( yw->_activeCmdrRemapIndex != -1 )
+            NC_STACK_ypabact *tmp = yw->ActiveCmdr();
+            if ( tmp )
             {
-                NC_STACK_ypabact *tmp = yw->_cmdrsRemap[yw->_activeCmdrRemapIndex];
-
                 if ( tmp->_status != BACT_STATUS_DEAD )
                     sub_4F72E8(yw, tmp);
             }
@@ -2592,7 +2689,7 @@ void sb_0x4f8f64__sub3(NC_STACK_ypaworld *yw, CmdStream *cur)
     {
         if ( yw->_activeCmdrRemapIndex != -1 )
         {
-            NC_STACK_ypabact *v47 = yw->_cmdrsRemap[yw->_activeCmdrRemapIndex];
+            NC_STACK_ypabact *v47 = yw->ActiveCmdr();
 
             if ( v47 )
             {
@@ -3686,7 +3783,8 @@ static bool yw_RefitSaved(NC_STACK_ypaworld *yw, int32_t *x, int32_t *y, int32_t
     const DisplayLayout::Box area(0, yw->_upScreenBorder, yw->_screenSize.x,
                                   yw->_screenSize.y - yw->_downScreenBorder - yw->_upScreenBorder);
     DisplayLayout::Box b(*x, *y, *w, *h);
-    const bool fits = b.y >= area.y && b.x + b.w <= area.x + area.w && b.y + b.h <= area.y + area.h; // the 1998 test
+    const bool fits = b.x >= 0 && b.w > 0 && b.h > 0 && // (a malformed rectangle is never "fitting")
+                      b.y >= area.y && b.x + b.w <= area.x + area.w && b.y + b.h <= area.y + area.h; // the 1998 test
     if ( fits )
         return true;
 #ifdef __ANDROID__
@@ -6130,7 +6228,7 @@ int ypaworld_func64__sub7__sub2__sub3(NC_STACK_ypaworld *yw, TInputState *inpt)
     case 40:
     case 41:
     case 42:
-        if ( yw->_activeCmdrRemapIndex != -1 )
+        if ( yw->ActiveCmdr() )
         {
             int v16;
 
@@ -6157,7 +6255,7 @@ int ypaworld_func64__sub7__sub2__sub3(NC_STACK_ypaworld *yw, TInputState *inpt)
                 break;
             }
 
-            yw->_cmdrsRemap[ yw->_activeCmdrRemapIndex ]->setBACT_aggression(v16);
+            yw->ActiveCmdr()->setBACT_aggression(v16);
 
             if ( yw->_GameShell )
                 SFXEngine::SFXe.startSound(&yw->_GameShell->samples1_info, 3);
@@ -6184,10 +6282,23 @@ int ypaworld_func64__sub7__sub2__sub3(NC_STACK_ypaworld *yw, TInputState *inpt)
     return 1;
 }
 
+NC_STACK_ypabact * NC_STACK_ypaworld::ActiveCmdr() const
+{
+    return SquadIndex::At(_cmdrsRemap, _activeCmdrRemapIndex);
+}
+
+void NC_STACK_ypaworld::ForgetSquadList()
+{
+    _cmdrsRemap.clear();
+    squadron_manager.field_2A8 &= 0xFFFFFFFC; // no drag survives into the next level
+    squadron_manager.field_2B4 = -1;
+    squadron_manager.field_2BC = NULL;
+}
+
 NC_STACK_ypabact * NC_STACK_ypaworld::GetDefaultCmdr() const
 {
-    if ( _activeCmdrRemapIndex != -1 )
-        return _cmdrsRemap.at( _activeCmdrRemapIndex );
+    if ( NC_STACK_ypabact *active = ActiveCmdr() )
+        return active;
 
     if ( !_cmdrsRemap.empty() )
         return _cmdrsRemap.front(); 
@@ -6372,6 +6483,8 @@ void ypaworld_func64__sub7__sub2__sub8(NC_STACK_ypaworld *yw)
     {
         yw->GuiWinOpen( &exit_menu );
         exit_menu.Attach(yw->_guiActive);
+        if ( DesktopMenu() )
+            DskOpened(yw);
     }
 }
 
@@ -7453,7 +7566,7 @@ void ypaworld_func64__sub7__sub3__sub0__sub0(NC_STACK_ypaworld *yw, NC_STACK_ypa
     }
 
     int v22;
-    if ( yw->_activeCmdrRemapIndex == -1 || bact != yw->_cmdrsRemap[ yw->_activeCmdrRemapIndex ] || bzda.field_1D0 & 0x20 )
+    if ( !yw->ActiveCmdr() || bact != yw->ActiveCmdr() || bzda.field_1D0 & 0x20 )
         v22 = 0;
     else
         v22 = 9;
@@ -7510,14 +7623,14 @@ void ypaworld_func64__sub7__sub3__sub0__sub3(NC_STACK_ypaworld *yw, CmdStream *c
 {
     int v23 = squadron_manager.entryWidth - yw->_fontBorderW;
 
-    if ( yw->_activeCmdrRemapIndex == -1 || bzda.field_1D0 & 0x20 )
+    if ( !yw->ActiveCmdr() || bzda.field_1D0 & 0x20 )
     {
         FontUA::select_tileset(cur, 0);
         FontUA::store_u8(cur, '{');
     }
     else
     {
-        int v5 = yw->_cmdrsRemap[ yw->_activeCmdrRemapIndex ]->_aggr;
+        int v5 = yw->ActiveCmdr()->_aggr;
         FontUA::select_tileset(cur, 0);
         FontUA::store_u8(cur, '{');
         FontUA::store_u8(cur, ' ');
@@ -7658,7 +7771,8 @@ void sub_4C707C(NC_STACK_ypaworld *yw)
 
 bool NC_STACK_ypaworld::ypaworld_func64__sub7__sub3__sub2()
 {
-    NC_STACK_ypabact *bct = _cmdrsRemap[squadron_manager.field_2B4];
+    // the squad list is rebuilt every frame and can be shorter than when the drag began
+    NC_STACK_ypabact *bct = SquadIndex::At(_cmdrsRemap, squadron_manager.field_2B4);
     if ( !bct )
         return false;
 
@@ -7947,7 +8061,7 @@ void NC_STACK_ypaworld::SquadManager_InputHandle(TInputState *inpt)
                 }
                 SetShowingTooltip(Locale::TIP_ONLINEHELP);
             }
-            if ( winpt->selected_btnID == 6 && this->_activeCmdrRemapIndex != -1 && !(bzda.field_1D0 & 0x20) )
+            if ( winpt->selected_btnID == 6 && ActiveCmdr() && !(bzda.field_1D0 & 0x20) )
             {
                 int v9 = (winpt->move.BtnPos.x - squadron_manager.field_2DC) / _guiTiles[24]->map[49].w;
 
@@ -7955,7 +8069,7 @@ void NC_STACK_ypaworld::SquadManager_InputHandle(TInputState *inpt)
                 {
                     if ( winpt->flag & TClickBoxInf::FLAG_BTN_DOWN )
                     {
-                        _cmdrsRemap[_activeCmdrRemapIndex]->setBACT_aggression(25 * v9);
+                        ActiveCmdr()->setBACT_aggression(25 * v9);
 
                         if ( _GameShell )
                             SFXEngine::SFXe.startSound(&_GameShell->samples1_info, 3);
@@ -9138,15 +9252,7 @@ void NC_STACK_ypaworld::ypaworld_func64__sub7__sub6(TInputState *inpt)
         {
             _levelInfo.State = TLevelInfo::STATE_PAUSED;
 
-            if ( _GameShell )
-            {
-                _hasSGMSave = UserData::IsHasSGM(_GameShell->UserName, 0);
-
-                if ( UserData::IsHasRestartForLevel(_GameShell->UserName, _levelInfo.LevelID) )
-                    _hasRSTSave = true;
-                else
-                    _hasRSTSave = false;
-            }
+            DskReadSaves(this);
         }
     }
 
@@ -9228,32 +9334,7 @@ void NC_STACK_ypaworld::ypaworld_func64__sub7__sub6(TInputState *inpt)
         TClickBoxInf *winpt = &inpt->ClickInf;
 
         int a2 = 0;
-        int a4 = 0;
-
-        if ( !_hasSGMSave )
-            a4 = 1024;
-
-        if ( !_hasRSTSave )
-            a4 |= 0x800;
-
-        if ( _userUnit->_status == BACT_STATUS_DEAD )
-            a4 |= 0x200;
-
-        // a practice replay cannot be saved: its progress is never kept (save_safety.h)
-        if ( _practiceReplay )
-            a4 |= 0x200;
-
-        if ( _isNetGame )
-            a4 |= 0xE00;
-
-        // look switch rows (main page 14, 15): off where the look can't switch (multiplayer, no Reforge pack)
-        if ( DesktopMenu() && !s_dskPage && (!LookSwitch::Available(this) || _userUnit->_status == BACT_STATUS_DEAD) )
-            a4 |= (0x100 << 6) | (0x100 << 7);
-#ifndef __ANDROID__
-        // KEEP THIS LOOK (main page 17): only while the look on screen is not the player's own
-        if ( DesktopMenu() && !s_dskPage && !LookSwitch::KeepAvailable(this) )
-            a4 |= 0x100 << 9;
-#endif
+        int a4 = DskOffBits(this);
         // the main page leaves the rows that are off out (src/pause_menu.h): lay it out again when that changes
         if ( DesktopMenu() && !s_dskPage && (uint32_t)(a4 >> 8) != s_dskOff )
         {
@@ -9757,25 +9838,9 @@ void NC_STACK_ypaworld::ypaworld_func64__sub7(TInputState *inpt)
                     int v13 = winpt->move.ScreenPos.x - _guiDragPos.x;
                     int v15 = winpt->move.ScreenPos.y - _guiDragPos.y;
 
-                    if ( v13 >= 0 )
-                    {
-                        if ( _guiDragElement->w + v13 > _screenSize.x )
-                            v13 = _screenSize.x - _guiDragElement->w;
-                    }
-                    else
-                    {
-                        v13 = 0;
-                    }
-
-                    if ( v15 >= _upScreenBorder )
-                    {
-                        if ( _guiDragElement->h + v15 > _screenSize.y - _downScreenBorder )
-                            v15 = _screenSize.y - _downScreenBorder - _guiDragElement->h;
-                    }
-                    else
-                    {
-                        v15 = _upScreenBorder;
-                    }
+                    // the bounds GuiList::SetRect keeps (src/gui_place.h): never above or left of the screen
+                    GuiPlace::Clamp(_screenSize.x, _screenSize.y, _upScreenBorder, _downScreenBorder,
+                                    _guiDragElement->w, _guiDragElement->h, v13, v15);
 
                     _guiDragElement->y = v15;
                     _guiDragElement->x = v13;
@@ -9932,6 +9997,9 @@ void NC_STACK_ypaworld::sub_4C40AC()
     
     _cmdrIdToSelect = -1;
 
+    // a kept index (no squad id to look up) can point past the end of the rebuilt, shorter list
+    _activeCmdrRemapIndex = SquadIndex::Normalize(_activeCmdrRemapIndex, _cmdrsRemap.size());
+
     if ( _activeCmdrRemapIndex == -1 )
     {
         _activeCmdrKidsCount = 0;
@@ -9939,7 +10007,7 @@ void NC_STACK_ypaworld::sub_4C40AC()
     else
     {
         _activeCmdrKidsCount = 0;
-        for ( NC_STACK_ypabact* &bact : _cmdrsRemap[ _activeCmdrRemapIndex ]->_kidList )
+        for ( NC_STACK_ypabact* &bact : ActiveCmdr()->_kidList )
         {
             if (bact->_status != BACT_STATUS_DEAD && bact->_status != BACT_STATUS_BEAM && bact->_bact_type != BACT_TYPES_GUN)
                 _activeCmdrKidsCount++;
@@ -13476,10 +13544,10 @@ void NC_STACK_ypaworld::ypaworld_func64__sub21__sub5(int arg)
         break;
 
     case World::DOACTION_2:
-        if (_activeCmdrRemapIndex >= 0)
+        if (ActiveCmdr())
         {
             _updateMessage.user_action = World::DOACTION_2;
-            _updateMessage.selectBact = _cmdrsRemap[_activeCmdrRemapIndex];
+            _updateMessage.selectBact = ActiveCmdr();
 
             if ( _guiActFlags & 0x10 )
             {
@@ -13502,10 +13570,10 @@ void NC_STACK_ypaworld::ypaworld_func64__sub21__sub5(int arg)
     case World::DOACTION_WP_CYCLE:
     case World::DOACTION_WP_AFTER:
     case World::DOACTION_WP_APPEND:
-        if (_activeCmdrRemapIndex >= 0)
+        if (ActiveCmdr())
         {
             _updateMessage.user_action = arg;
-            _updateMessage.selectBact = _cmdrsRemap[_activeCmdrRemapIndex];
+            _updateMessage.selectBact = ActiveCmdr();
 
             if ( _guiActFlags & 0x30 )
             {
@@ -13528,10 +13596,10 @@ void NC_STACK_ypaworld::ypaworld_func64__sub21__sub5(int arg)
         break;
 
     case World::DOACTION_ADD_UNIT2:
-        if (_activeCmdrRemapIndex >= 0)
+        if (ActiveCmdr())
         {
             _updateMessage.user_action = World::DOACTION_ADD_UNIT2;
-            _updateMessage.selectBact = _cmdrsRemap[_activeCmdrRemapIndex];
+            _updateMessage.selectBact = ActiveCmdr();
 
             _updateMessage.protoID = bzda.field_2DC[bzda.field_8EC];
             _updateMessage.target_point = _mouseVector * _mouseSelDistance + _viewerPosition;
