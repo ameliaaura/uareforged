@@ -20,6 +20,7 @@
 #include "../matrix.h"
 #include "../IFFile.h"
 #include "../nucleas.h"
+#include "../backdrop.h"
 #include "common/common.h"
 #include "common/cachestor.h"
 #include "common/line.h"
@@ -636,14 +637,15 @@ public:
     // the menus' side fill (src/backdrop.h): the shell's full-screen background picture of this frame, drawn
     // blurred / mirrored behind a boxed menu frame instead of black bars
     void NoteBackdrop(ResBitmap *bm);
+    void ForgetBackdrop(ResBitmap *bm);   // before a picture is freed (bitmap.cpp)
     void DrawBackdrop();
     int BackdropMode();
-    ResBitmap *_bdSrc = NULL;          // the first full-screen picture of the latest shell frame
-    bool _bdFrameSet = false;          // this frame already has one
-    uint32_t _bdSeenMs = 0;            // when it was last drawn (a frame that reuses its tiles does not redraw it)
+    Backdrop::Source<ResBitmap> _bdSrc;   // the first full-screen picture of the latest shell frame (not owned)
     uint32_t _bdTex = 0;               // the built fill texture
     const void *_bdKeyBm = NULL, *_bdKeyArt = NULL;
     int _bdKeyMode = -1, _bdTexW = 0, _bdTexH = 0;
+    int _bdPicW = 0, _bdPicH = 0;      // the size of the picture the fill was built from
+    bool _bdTexOfGone = false;         // the fill was built from a picture freed since
     int _bdKeyW = 0, _bdKeyH = 0, _bdKeyBox = 0;   // the screen size and box the fill was shaded for
     bool _bdLogged = false;
 

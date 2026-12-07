@@ -821,6 +821,8 @@ size_t NC_STACK_bitmap::rsrc_func65(rsrc *res)
         if ( intern->facadeAtlas )
             AtmosFacadeAtlasFreed(intern); // night window masks (atmos_gl.cpp) drop it first
 
+        GFX::Engine.ForgetBackdrop(intern); // the menus' side fill may still hold it (a briefing that ends)
+
         if ( intern->hwTex )
             GFX::Engine.FreeTexture(intern);
 

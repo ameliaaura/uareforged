@@ -337,6 +337,15 @@ bool OfferReplayChoice(bool wonStateLoaded, ReplayMode mode)
     return wonStateLoaded && mode == REPLAY_ASK;
 }
 
+bool BuildingCellOk(int building, int owner, bool onBorder, int buildingCount)
+{
+    if ( building < 0 )
+        return false;
+    if ( building < buildingCount )
+        return true;
+    return onBorder && owner == 0;
+}
+
 bool IsPracticeReplay(bool levelCompleted, bool builtFreshByChoice)
 {
     return levelCompleted && builtFreshByChoice;

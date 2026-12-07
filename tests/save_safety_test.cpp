@@ -373,6 +373,46 @@ static void TestOldSaveMarker(const std::string &work)
     RemoveTree(dir);
 }
 
+// A saved game's building map (SaveBuildingMapParser): a building number must exist only where the loader places
+// it, on a cell with an owner. Levels 44 and 54 have 255 on their unowned border in the 1998 data, and every save
+// of them carries it: with the old rule (any number of 128 or more refused) none of their saves could be loaded.
+static void TestBuildingCells()
+{
+    using namespace SaveSafety;
+    const int kCount = 128;   // the game's building table
+    Check(BuildingCellOk(255, 0, true, kCount), "building map: 255 on an unowned border cell is accepted");
+    Check(!BuildingCellOk(255, 0, false, kCount) && !BuildingCellOk(128, 0, false, kCount),
+          "building map: no such building on an unowned cell inside the map is refused (it could be captured and saved)");
+    Check(!BuildingCellOk(255, 2, true, kCount), "building map: no such building on an owned border cell is refused");
+    Check(BuildingCellOk(0, 0, false, kCount) && BuildingCellOk(0, 5, false, kCount) && BuildingCellOk(0, 0, true, kCount),
+          "building map: no building is accepted");
+    Check(BuildingCellOk(127, 3, false, kCount) && BuildingCellOk(1, 7, false, kCount) && BuildingCellOk(5, 0, false, kCount),
+          "building map: an existing building is accepted");
+    Check(!BuildingCellOk(128, 3, false, kCount) && !BuildingCellOk(255, 1, false, kCount), "building map: no such building on an owned cell is refused");
+    Check(!BuildingCellOk(-1, 0, true, kCount) && !BuildingCellOk(-1, 2, false, kCount), "building map: a negative number is refused");
+
+    // level 54 as the 1998 data has it (48 x 3: 255 on the border, the corridor in the middle row) with the owner map
+    // of a saved game of it: every cell is accepted
+    const char *blg[3] = {
+        "ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff",
+        "ff 00 00 00 00 01 00 00 00 41 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 01 19 ff",
+        "ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff" };
+    const char *own[3] = {
+        "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+        "00 01 01 01 07 07 02 02 02 02 02 02 02 02 02 02 02 02 02 02 02 02 02 02 02 02 02 02 02 02 02 02 02 02 02 02 02 02 02 02 02 02 02 02 02 02 02 00",
+        "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00" };
+    int cells = 0, ok = 0, border255 = 0;
+    for (int y = 0; y < 3; y++)
+        for (int x = 0; x < 48; x++)
+        {
+            const int b = (int)strtol(blg[y] + x * 3, NULL, 16), o = (int)strtol(own[y] + x * 3, NULL, 16);
+            cells++;
+            ok += BuildingCellOk(b, o, x == 0 || y == 0 || x == 47 || y == 2, kCount);
+            border255 += b == 255;
+        }
+    Check(cells == 144 && border255 == 98 && ok == cells, "building map: every cell of a level 54 save is accepted");
+}
+
 int main(int argc, char **argv)
 {
     const std::string work = argc > 1 ? argv[1] : ".";
@@ -382,6 +422,7 @@ int main(int argc, char **argv)
     TestNotice();
     TestReplay();
     TestPracticeReplay();
+    TestBuildingCells();
     TestOldSaveMarker(work);
     printf("save_safety: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;

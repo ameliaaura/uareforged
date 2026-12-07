@@ -2,6 +2,7 @@
 #   macOS:   packaging/macos/build-mac.sh        (Apple Silicon app + zip)
 #   Windows: packaging/windows/build-windows.sh  (cross-built on macOS with mingw-w64: installer + zip)
 #   Linux:   unit tests and the launcher tests only (the AppImage is built on Ubuntu 22.04, docs/BUILD-Linux.md)
+#            the launcher tests run with gawk, with mawk (the awk Ubuntu 22.04 and Debian 12 ship) and with busybox awk
 #   Windows: the PowerShell launcher tests on a Windows runner (Windows PowerShell 5.1)
 # The third-party libraries are cached between runs; a cold run builds them from source and takes longer.
 # No game data is used or needed: these jobs only check that everything compiles and packages.
@@ -114,12 +115,20 @@ jobs:
           bash tests/gfx_legacy_roundtrip.sh v0.8.5
           c++ -std=c++14 -Wall -Isrc tests/ui_region_test.cpp -o "$RUNNER_TEMP/ui_region_test"
           "$RUNNER_TEMP/ui_region_test"
+          c++ -std=c++14 -Wall -Isrc tests/fill_clip_test.cpp -o "$RUNNER_TEMP/fill_clip_test"
+          "$RUNNER_TEMP/fill_clip_test"
+          c++ -std=c++14 -Wall -Isrc tests/gui_place_test.cpp -o "$RUNNER_TEMP/gui_place_test"
+          "$RUNNER_TEMP/gui_place_test"
           c++ -std=c++14 -Wall -Isrc tests/text_cover_test.cpp -o "$RUNNER_TEMP/text_cover_test"
           "$RUNNER_TEMP/text_cover_test"
           c++ -std=c++14 -Wall -Isrc tests/title_picture_test.cpp -o "$RUNNER_TEMP/title_picture_test"
           "$RUNNER_TEMP/title_picture_test"
           c++ -std=c++14 -Wall -Isrc tests/options_layout_test.cpp -o "$RUNNER_TEMP/options_layout_test"
           "$RUNNER_TEMP/options_layout_test"
+          c++ -std=c++14 -Wall -Isrc tests/backdrop_source_test.cpp -o "$RUNNER_TEMP/backdrop_source_test"
+          "$RUNNER_TEMP/backdrop_source_test"
+          c++ -std=c++14 -Wall -Isrc tests/squad_index_test.cpp -o "$RUNNER_TEMP/squad_index_test"
+          "$RUNNER_TEMP/squad_index_test"
           c++ -std=c++14 -Wall -Isrc tests/fade_shape_test.cpp -o "$RUNNER_TEMP/fade_shape_test"
           "$RUNNER_TEMP/fade_shape_test"
           c++ -std=c++14 -Wall -Isrc tests/rotor_disc_test.cpp -o "$RUNNER_TEMP/rotor_disc_test"
@@ -239,6 +248,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: The system awk is gawk in this job (the job below runs the launcher tests with mawk and busybox awk)
+        run: |
+          v="$(awk --version 2>/dev/null || true)"
+          case "$v" in
+            "GNU Awk"*) ;;
+            *) [ -x /usr/bin/gawk ] || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends gawk; }
+               sudo update-alternatives --set awk /usr/bin/gawk; v="$(awk --version)" ;;
+          esac
+          echo "${v%%$'\n'*}"; case "$v" in "GNU Awk"*) ;; *) exit 1 ;; esac
+
       - name: Unit tests (no game data)
         run: |
           c++ -std=c++14 -Wall -Isrc tests/controller_settings_test.cpp src/profile_patch.cpp -o "$RUNNER_TEMP/controller_settings_test"
@@ -322,12 +341,20 @@ jobs:
           bash tests/gfx_legacy_roundtrip.sh v0.8.5
           c++ -std=c++14 -Wall -Isrc tests/ui_region_test.cpp -o "$RUNNER_TEMP/ui_region_test"
           "$RUNNER_TEMP/ui_region_test"
+          c++ -std=c++14 -Wall -Isrc tests/fill_clip_test.cpp -o "$RUNNER_TEMP/fill_clip_test"
+          "$RUNNER_TEMP/fill_clip_test"
+          c++ -std=c++14 -Wall -Isrc tests/gui_place_test.cpp -o "$RUNNER_TEMP/gui_place_test"
+          "$RUNNER_TEMP/gui_place_test"
           c++ -std=c++14 -Wall -Isrc tests/text_cover_test.cpp -o "$RUNNER_TEMP/text_cover_test"
           "$RUNNER_TEMP/text_cover_test"
           c++ -std=c++14 -Wall -Isrc tests/title_picture_test.cpp -o "$RUNNER_TEMP/title_picture_test"
           "$RUNNER_TEMP/title_picture_test"
           c++ -std=c++14 -Wall -Isrc tests/options_layout_test.cpp -o "$RUNNER_TEMP/options_layout_test"
           "$RUNNER_TEMP/options_layout_test"
+          c++ -std=c++14 -Wall -Isrc tests/backdrop_source_test.cpp -o "$RUNNER_TEMP/backdrop_source_test"
+          "$RUNNER_TEMP/backdrop_source_test"
+          c++ -std=c++14 -Wall -Isrc tests/squad_index_test.cpp -o "$RUNNER_TEMP/squad_index_test"
+          "$RUNNER_TEMP/squad_index_test"
           c++ -std=c++14 -Wall -Isrc tests/fade_shape_test.cpp -o "$RUNNER_TEMP/fade_shape_test"
           "$RUNNER_TEMP/fade_shape_test"
           c++ -std=c++14 -Wall -Isrc tests/rotor_disc_test.cpp -o "$RUNNER_TEMP/rotor_disc_test"
@@ -378,6 +405,50 @@ jobs:
           git fetch --no-tags --depth=1 origin tag v0.8.0 tag v0.8.3 tag v0.8.4 tag v0.8.5
           bash tests/launcher/pack_patch_test.sh linux
 
+  linux-awk:
+    # The launcher's shell code must run with the awk a stock system has: Ubuntu 22.04 and Debian 12 ship mawk 1.3.4
+    # 20200120 (no {n} repeats in patterns), small systems busybox awk. /usr/bin/awk is switched for the whole job.
+    name: Linux (launcher tests, ${{ matrix.awk }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        awk: [mawk, busybox]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Make ${{ matrix.awk }} the system awk
+        run: |
+          if [ "${{ matrix.awk }}" = busybox ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends busybox
+            sudo update-alternatives --install /usr/bin/awk awk "$(command -v busybox)" 100
+            sudo update-alternatives --set awk "$(command -v busybox)"
+          else
+            [ -x /usr/bin/mawk ] || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends mawk; }
+            sudo update-alternatives --set awk /usr/bin/mawk
+          fi
+          readlink -f /usr/bin/awk
+          v="$(awk -W version 2>&1 </dev/null || true)"; echo "${v%%$'\n'*}"
+          echo "{n} repeats: $(echo aaa | awk '/^a{3}$/ { print "understood" }' | grep . || echo "not understood")"
+
+      - name: Launcher tests (new-version notice + one-click update, no network)
+        run: bash tests/launcher/update_notice_test_linux.sh
+
+      - name: Launcher tests (RESTART NOW engine loop, stub engine)
+        run: bash tests/launcher/relaunch_test.sh linux
+
+      - name: Launcher tests (first-start setup, disk space, notices, the same words on every platform)
+        run: bash tests/launcher/launcher_text_test.sh linux
+
+      - name: Launcher tests (downloads carry on where they stopped, local server only)
+        run: bash tests/launcher/download_resume_test.sh linux
+
+      - name: Launcher tests (Reforge pack updates, local server only; released validators from the tags)
+        run: |
+          git fetch --no-tags --depth=1 origin tag v0.8.0 tag v0.8.3 tag v0.8.4 tag v0.8.5
+          bash tests/launcher/pack_patch_test.sh linux
+
   windows-tests:
     name: Windows (launcher tests)
     runs-on: windows-latest
@@ -390,6 +461,10 @@ jobs:
         run: |
           g++ -std=c++14 -Wall -static -Isrc tests/ui_region_test.cpp -o "$RUNNER_TEMP/ui_region_test.exe"
           "$RUNNER_TEMP/ui_region_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/fill_clip_test.cpp -o "$RUNNER_TEMP/fill_clip_test.exe"
+          "$RUNNER_TEMP/fill_clip_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/gui_place_test.cpp -o "$RUNNER_TEMP/gui_place_test.exe"
+          "$RUNNER_TEMP/gui_place_test.exe"
           g++ -std=c++14 -Wall -static -Isrc tests/text_cover_test.cpp -o "$RUNNER_TEMP/text_cover_test.exe"
           "$RUNNER_TEMP/text_cover_test.exe"
           g++ -std=c++14 -Wall -static -Itests/locale_stub -Isrc tests/locale_builtin_test.cpp src/locale/builtin.cpp \
@@ -401,6 +476,9 @@ jobs:
           g++ -std=c++14 -Wall -static -Isrc tests/report_list_test.cpp src/report_list.cpp src/report_logic.cpp \
               src/save_safety.cpp -pthread -o "$RUNNER_TEMP/report_list_test.exe"
           "$RUNNER_TEMP/report_list_test.exe" "$RUNNER_TEMP"
+          g++ -std=c++14 -Wall -static -Isrc tests/save_safety_test.cpp src/save_safety.cpp \
+              -o "$RUNNER_TEMP/save_safety_test.exe"
+          "$RUNNER_TEMP/save_safety_test.exe" "$RUNNER_TEMP"
           g++ -std=c++14 -Wall -static -Isrc tests/display_layout_test.cpp src/profile_patch.cpp -o "$RUNNER_TEMP/display_layout_test.exe"
           (cd "$RUNNER_TEMP" && ./display_layout_test.exe)
           g++ -std=c++14 -Wall -static -Isrc tests/display_modes_test.cpp -o "$RUNNER_TEMP/display_modes_test.exe"
@@ -423,6 +501,10 @@ jobs:
           (cd "$RUNNER_TEMP" && ./look_logic_test.exe)
           g++ -std=c++14 -Wall -static -Isrc tests/options_layout_test.cpp -o "$RUNNER_TEMP/options_layout_test.exe"
           "$RUNNER_TEMP/options_layout_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/backdrop_source_test.cpp -o "$RUNNER_TEMP/backdrop_source_test.exe"
+          "$RUNNER_TEMP/backdrop_source_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/squad_index_test.cpp -o "$RUNNER_TEMP/squad_index_test.exe"
+          "$RUNNER_TEMP/squad_index_test.exe"
 
       - name: Launcher tests (RESTART NOW engine loop, stub engine; Windows PowerShell 5.1)
         shell: bash

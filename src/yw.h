@@ -2462,6 +2462,8 @@ public:
     void LoadKeyNames();
     
     NC_STACK_ypabact *GetDefaultCmdr() const;
+    NC_STACK_ypabact *ActiveCmdr() const; // the selected squad, NULL when none or the index is stale
+    void ForgetSquadList(); // level end: drop the squad list and any squad drag in progress
     NC_STACK_ypabact *GetNextCmdrByCmdId(uint32_t cmdrId) const;
     NC_STACK_ypabact *GetNextSquad() const;
     
