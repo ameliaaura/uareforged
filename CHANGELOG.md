@@ -6,7 +6,7 @@ Desktop apps (macOS, Windows) and the Quest app have their own version numbers.
 
 ## [Unreleased]
 
-## [0.8.9] - Desktop - unreleased
+## [0.8.9] - Desktop - 2026-12-07
 
 0.8.9 fixes five faults in 0.8.7 and 0.8.8. Nothing else changes; the Quest app stays 0.9.2 and the Reforge pack
 stays 0.8.1.
@@ -16,9 +16,9 @@ stays 0.8.1.
   Since 0.8.7 every save of these two missions was refused with "A saved mission file is damaged": loading it,
   restarting the mission from the in-mission menu or switching the look with F10 took you back to the campaign map.
   The files were never damaged. Saves you made with 0.8.7 or 0.8.8 load in 0.8.9 as they are; keep them.
-- **The game could crash a moment after Esc opened the in-mission menu in the 1998 look.** It happened when the
-  interface has fewer than about 484 rows: the 1998 look at 640 x 480, or a large interface size on a smaller
-  screen. The menu now always fits between the energy bar and the toolbar and stays on screen, also when you drag
+- **The game could crash a moment after Esc opened the in-mission menu at 640 x 480.** It happened when the
+  interface has fewer than about 484 rows: the game at 640 x 480 (the 1998 resolution), or a large interface size on
+  a smaller screen. The menu now always fits between the energy bar and the toolbar and stays on screen, also when you drag
   it by its title. At those sizes the controller page shows only the hint lines that fit.
 - **A crash in the Squadron Manager when a squad was destroyed or merged while you were dragging it** (seen
   in a crash report). Windows stopped the game; on macOS and Linux the list was read past its end.
