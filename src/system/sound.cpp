@@ -50,6 +50,7 @@ int SFXEngine::init()
         flt_546F18[i] = 0.0;
 
     musPlayer = NULL;
+    AudioStream = NULL; // stays NULL without an audio device
     musWait = false;
     musOn = false;
     musWaitSTime = 0;
@@ -90,13 +91,14 @@ int SFXEngine::init()
         for (int i = 0; i < audio_channels; i++)
         {
             snd_channels[i].hSample = digDriver->newSample(); //miles_allocSample(digDriver);
-            snd_channels[i].hSample->setMasterVolume(audio_volume);
 
             if ( !snd_channels[i].hSample )
             {
                 audio_channels = i;
                 break;
             }
+
+            snd_channels[i].hSample->setMasterVolume(audio_volume);
         }
 
         musPlayer = digDriver->createMusicPlayer();
@@ -106,6 +108,7 @@ int SFXEngine::init()
     else
     {
         ypa_log_out("Couldn't initialize audio!\n");
+        audio_channels = 0; // no device: no channels (every channel loop then does nothing)
     }
 
     return 1;

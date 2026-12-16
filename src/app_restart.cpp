@@ -1,6 +1,7 @@
 // Restart the game for the player. See app_restart.h.
 
 #include "app_restart.h"
+#include "join_link.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -64,6 +65,23 @@ int Finish()
     if ( n > 0 && n < sizeof(exe) / sizeof(exe[0]) )
     {
         std::wstring cmd = GetCommandLineW();
+        // a join link answered in this run (JOIN or BACK) is not asked again: the marker and the link after it (always
+        // the last two arguments: src/join_link.h) are cut off; a link still unanswered stays
+        if ( JoinLink::StartHadLink() && JoinLink::RestartLink().empty() )
+        {
+            size_t at = std::wstring::npos;
+            for ( const wchar_t *m : {L" -joinlink", L" \"-joinlink\""} )
+            {
+                const size_t f = cmd.rfind(m);
+                if ( f != std::wstring::npos && (at == std::wstring::npos || f < at) )
+                    at = f;
+            }
+            if ( at != std::wstring::npos )
+            {
+                cmd.resize(at);
+                printf("restart: the join link was answered: started again without it\n");
+            }
+        }
         std::vector<wchar_t> buf(cmd.begin(), cmd.end());
         buf.push_back(0);
         STARTUPINFOW si;
@@ -85,6 +103,15 @@ int Finish()
 #else
     if ( s_args.empty() )
         return 0;
+    // the arguments before the join link marker (SaveArgs), and a link still unanswered after it (src/join_link.h);
+    // an answered one is not passed on
+    const std::string link = JoinLink::RestartLink();
+    if ( !link.empty() )
+    {
+        s_args.push_back(JoinLink::kMarker);
+        s_args.push_back(link);
+        printf("restart: the join link is still unanswered: it goes on to the new start\n");
+    }
     std::vector<char *> argv;
     for (std::string &a : s_args)
         argv.push_back(&a[0]);

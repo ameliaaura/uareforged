@@ -66,6 +66,8 @@ try { $script:ICON = [System.Drawing.Icon]::ExtractAssociatedIcon((Join-Path $IN
 . (Join-Path $HERE 'downloads.ps1')
 # "Install on my Quest": UA Reforged VR onto a Meta Quest over USB
 . (Join-Path $HERE 'quest.ps1')
+# Windows Firewall and co-op hosting: a Block rule for the game file is noticed and can be fixed with one prompt
+. (Join-Path $HERE 'firewall.ps1')
 
 # ---------------------------------------------------------------- uninstall: remove our data folder
 if ($args.Count -ge 1 -and $args[0] -eq '-UaPurge') {
@@ -258,6 +260,9 @@ Pack-LocksDone
 # the new-version notice, when links.json came in too late for it before the launcher
 try { Update-CheckLate } catch { Log "update check: $_" }
 if ($script:UPDATE_HANDED) { Log 'update: handed over to the installer; this launcher stops'; exit 0 }
+
+# Windows Firewall blocks the game file (an unanswered question at an earlier host): offer the fix
+try { Firewall-Offer $ENGINE } catch { Log "firewall: $_" }
 
 $engineArgs = @($args | Where-Object { $_ -ne '-UaQuest' })
 if ($campaign -eq 'ghor') { $engineArgs = @('-env', 'Ghor_env') + $engineArgs }

@@ -72,7 +72,9 @@ thumbstick and press A).
   * Anonymous usage stats: optional, off unless you say yes on the first start. Change it any time in
     Pause > Settings > CONTROLS, PRIVACY. When on: crash reports, performance summaries, how missions end
     and how long they load, session length, time at the table / inside units, coarse headset details, error
-    codes and a usage count; no name, no IP, no files, no personal data. Details: docs/usage-stats.md.
+    codes, a usage count, how far a new install got (title screen, first mission), whether a training lesson
+    was finished, and how hosting and joining co-op games went (never a code, an address or a name); no name,
+    no IP, no files, no personal data. Details: docs/usage-stats.md.
   * Pause > Report a Bug opens the feedback form on the website in the headset's browser.
 
 

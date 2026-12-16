@@ -637,6 +637,7 @@ Result Reload(NC_STACK_ypaworld *yw, int peek, int fallbackPeek)
         printf("look switch: reload in %s failed\n", GfxSettings::PresetKey(attempts[i]));
     }
     KeepRecovery();
+    LookSwitch::ReloadFailed();
     yw->_levelInfo.State = TLevelInfo::STATE_ABORTED; // as a failed Load does: back to the menu
     return FAILED;
 }

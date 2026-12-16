@@ -1,7 +1,7 @@
 CC = gcc
 CXX = g++
 
-lib2ndnet.a: client.o client_threads.o server.o server_session.o server_threads.o single.o single_threads.o zndNet.o
+lib2ndnet.a: client.o client_threads.o netsecure.o single.o single_threads.o zndNet.o udpio.o
 	ar rcs ../$@ $^
 
 client.o: client.cpp
@@ -10,13 +10,7 @@ client.o: client.cpp
 client_threads.o: client_threads.cpp
 	$(CXX) -fPIC -c -o $@ $<
 
-server.o: server.cpp
-	$(CXX) -fPIC -c -o $@ $<
-
-server_session.o: server_session.cpp
-	$(CXX) -fPIC -c -o $@ $<
-
-server_threads.o: server_threads.cpp
+netsecure.o: netsecure.cpp
 	$(CXX) -fPIC -c -o $@ $<
 
 single.o: single.cpp
@@ -26,6 +20,9 @@ single_threads.o: single_threads.cpp
 	$(CXX) -fPIC -c -o $@ $<
 
 zndNet.o: zndNet.cpp
+	$(CXX) -fPIC -c -o $@ $<
+
+udpio.o: udpio.cpp
 	$(CXX) -fPIC -c -o $@ $<
 
 clean:

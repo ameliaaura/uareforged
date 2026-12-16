@@ -735,8 +735,10 @@ void Init()
 
     if (gPreset != PRESET_NONE)
     {
+        // the file name only: the log goes into reports, so it never carries the player's folders
+        const size_t slash = gFile.find_last_of("/\\");
         printf("gfx: preset %s%s (file %s)", kPresetKeys[gPreset], gEnvPreset ? (gLookMode ? " [UA_GFX_LOOK]" : " [UA_GFX_PRESET]") : "",
-               gFile.c_str());
+               gFile.c_str() + (slash == std::string::npos ? 0 : slash + 1));
         if (gLookMode)
             printf(" look=%s%s quality=%s", GfxLook::LookKey(EffectiveLook()), gLook == GfxLook::LOOK_UNSET ? "(not chosen)" : "",
                    gQuality == GfxLook::QUALITY_UNSET ? "auto" : GfxLook::QualityKey(gQuality));
@@ -1110,6 +1112,18 @@ int LookPreset()
 {
     Init();
     return gPeek != PRESET_NONE ? gPeek : BasePreset();
+}
+
+static int gStartLook = -1;   // StartLookReforged: -1 = not taken yet
+
+bool StartLookReforged()
+{
+    if ( gStartLook < 0 )
+    {
+        const int p = BasePreset();   // (no peek at start; BasePreset never changes with one)
+        gStartLook = (p == PRESET_ORIGINAL || p == PRESET_VRCLASSIC) ? 0 : 1;
+    }
+    return gStartLook == 1;
 }
 
 int LookPeek()
@@ -1617,6 +1631,7 @@ void ResetForTest()
     gNewPlayerStart = false;
     gPreset = PRESET_NONE;
     gPeek = PRESET_NONE;
+    gStartLook = -1;
     gEnvPreset = false;
     gSkies = -1;
     gViewShape = VIEWSHAPE_ROUND;

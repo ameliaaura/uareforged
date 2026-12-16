@@ -114,6 +114,43 @@ if ($main -match "Remove-Item Env:UA_FIRST_SETUP" -and $main -match "if \(\`$scr
 else { Bad 'UA_FIRST_SETUP not set as expected' }
 if ($main -match 'Start-EngineLoop \$ENGINE \$engineArgs \$RUN \$SUPPORT') { Ok 'UA-Reforged.ps1 runs the engine through Start-EngineLoop' } else { Bad 'UA-Reforged.ps1 does not call Start-EngineLoop' }
 
+# the log cap: 3000 lines with a 20 KB cap; engine.log keeps at most the cap and one line that says so, the engine runs
+# to its end (exit code 7 reaches the launcher)
+$capStub = "$T\cap.cmd"
+Set-Content $capStub -Encoding ASCII @'
+@echo off
+for /l %%i in (1,1,3000) do echo engine line %%i with some words to make it about as long as a game log line
+exit /b 7
+'@
+$script:EngineLogCap = 20000
+$r = RunStub 'logcap' $capStub 1
+$script:EngineLogCap = 64MB
+$sz = (Get-Item "$($r.dir)\engine.log").Length
+$marks = @(Select-String -Path "$($r.dir)\engine.log" -Pattern 'this log reached its size limit' -SimpleMatch).Count
+if ($r.rc -eq 7 -and $sz -le 20000 -and $marks -eq 1) {
+    Ok "the game's output stops at the log cap ($sz bytes for a 20000-byte cap, the line that says so once and inside it), the game runs to its end" }
+else { Bad "log cap ($sz bytes, $marks lines that say so)" "$($r.dir)\launcher.log" }
+
+# a later start of the same launch that finds engine.log at its cap adds nothing (not the line again either)
+$full = "$T\full"
+New-Item -ItemType Directory -Force $full | Out-Null
+$fs = New-Object IO.FileStream("$full\engine.log", [IO.FileMode]::Create)
+$note = [Text.Encoding]::ASCII.GetBytes("x" * 19900 + "`r`n[the game's output stops here: this log reached its size limit]`r`n")
+$fs.Write($note, 0, $note.Length)
+$src = New-Object IO.MemoryStream(,[Text.Encoding]::ASCII.GetBytes(("more output`r`n" * 100)))
+[void][UaLogCap2]::Copy($src, $fs, [long]20000).Wait(5000)
+$len = $fs.Length; $fs.Dispose()
+if ($len -eq $note.Length) { Ok 'a later start finds the log at its cap: nothing more, not the line again' }
+else { Bad "a later start added $($len - $note.Length) bytes to a full log" }
+# the read that crosses the cap writes the line (also when it is the last read)
+$fs = New-Object IO.FileStream("$full\last.log", [IO.FileMode]::Create)
+$src = New-Object IO.MemoryStream(,[Text.Encoding]::ASCII.GetBytes("y" * 30000))
+[void][UaLogCap2]::Copy($src, $fs, [long]20000).Wait(5000)
+$len = $fs.Length; $fs.Dispose()
+$text = [IO.File]::ReadAllText("$full\last.log")
+if ($len -eq 20000 -and $text.EndsWith("this log reached its size limit]`r`n")) { Ok 'one read past the cap: the log ends at the cap with the line that says so' }
+else { Bad "one read past the cap: $len bytes" }
+
 Remove-Item -Recurse -Force $T -ErrorAction SilentlyContinue
 Write-Output "relaunch_test: $($script:PASS) passed, $($script:FAIL) failed"
 if ($script:FAIL) { exit 1 }

@@ -812,12 +812,15 @@ private:
         glDrawArrays(GL_TRIANGLES, 0, 6);
     }
 
+    void RequestShot() override { _shotNext = true; }
+
     void MaybeShot(bool world)
     {
         if (_shotDir.empty())
             return;
-        bool take = false;
-        if (!world)
+        bool take = _shotNext;   // RequestShot (test builds' key scripts)
+        _shotNext = false;
+        if (!take && !world)
         {
             // UA_VR_SHOT_THEATRE=n: one capture of the n-th presented frame
             // without a 3D world (menus / briefing / FMV on the theatre screen).
@@ -826,7 +829,7 @@ private:
             if (!take)
                 return;
         }
-        else
+        else if (!take)
         {
             if (_shotEvery > 0 && (_worldFrames % _shotEvery) == 0)
                 take = true;
@@ -919,6 +922,7 @@ private:
     int _shotEvery = 0;
     std::vector<int> _shotAt;
     int _worldFrames = 0, _flatFrames = 0, _shotTheatre = 0;
+    bool _shotNext = false;
 };
 
 } // namespace

@@ -18,7 +18,7 @@ constexpr const char *PortName    = "Urban Assault: Reforged";
 #ifdef UA_VR_NEWLOOK
 constexpr const char *PortVersion = "0.9.2"; // the Quest app (UA Reforged VR)
 #else
-constexpr const char *PortVersion = "0.8.9";
+constexpr const char *PortVersion = "0.9.3";
 #endif
 
 // Short label for the title screen (the corner next to the language button) and
@@ -31,9 +31,20 @@ constexpr const char *ShellPrefix = "UA Reforged VR ";
 constexpr const char *ShellPrefix = "UA Reforged ";
 #endif
 
+#ifndef UA_RELEASE_LABEL
+#define UA_RELEASE_LABEL ""
+#endif
+
+// The version as players see it: "0.9.3", or "0.9.4 beta 2" for a test release (UA_RELEASE_LABEL, set at build time)
+inline std::string VersionText()
+{
+    const std::string label = UA_RELEASE_LABEL;
+    return label.empty() ? std::string(PortVersion) : std::string(PortVersion) + " " + label;
+}
+
 inline std::string ShellLabel()
 {
-    return std::string(ShellPrefix) + PortVersion;
+    return std::string(ShellPrefix) + VersionText();
 }
 
 inline std::string PortIdentity()

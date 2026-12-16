@@ -624,8 +624,14 @@ void GFXEngine::GroundInit()
     }
 
     _groundOn = true;
+    // the pack folder's own name only: the log goes into reports, so it never carries the player's folders
+    std::string shown = dir;
+    while ( !shown.empty() && (shown.back() == '/' || shown.back() == '\\') )
+        shown.pop_back();
+    if ( shown.find_last_of("/\\") != std::string::npos )
+        shown = shown.substr(shown.find_last_of("/\\") + 1);
     printf("UA_R2_GROUND: active, pack %s: %d layers, %d masks, %.1f MB GPU; detail %.2f/%.2f/%.2f var %.3f "
-           "macro bias %.2f fade %.0f..%.0f debug %d\n", dir.c_str(), gPack.layers, nmask, bytes / 1048576.0,
+           "macro bias %.2f fade %.0f..%.0f debug %d\n", shown.c_str(), gPack.layers, nmask, bytes / 1048576.0,
            gStrength[0], gStrength[1], gStrength[2], gVar, gMacroBias, gFade[0], gFade[1], gDebug);
 }
 

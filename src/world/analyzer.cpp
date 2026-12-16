@@ -101,7 +101,7 @@ bool GameAnalyzer::IsHSAttacked(NC_STACK_ypaworld *world)
                     if (bact->_status != BACT_STATUS_CREATE
                      && bact->_status != BACT_STATUS_DEAD
                      && bact->_bact_type != BACT_TYPES_UFO
-                     && bact->_owner != hs->_owner)
+                     && !Relations::Friendly(bact->_owner, hs->_owner))
                         return true;
                 }
             }
@@ -182,7 +182,7 @@ bool GameAnalyzer::IsSpottedEnemyPS(NC_STACK_ypaworld *world)
     {
         if (it.second.pCell)
         {
-            if (it.second.pCell->owner != world->_userRobo->_owner &&
+            if (!Relations::Friendly(it.second.pCell->owner, world->_userRobo->_owner) &&
                 it.second.pCell->IsCanSee(world->_userRobo->_owner) )
                 return true;
         }
@@ -251,7 +251,7 @@ bool GameAnalyzer::IsSpottedEnemyHS(NC_STACK_ypaworld *world)
     {
         if ( hs != world->_userRobo
          &&  hs->_bact_type == BACT_TYPES_ROBO
-         &&  hs->_owner != world->_userRobo->_owner
+         &&  !Relations::Friendly(hs->_owner, world->_userRobo->_owner)
          &&  hs->_status != BACT_STATUS_DEAD
          &&  hs->_pSector->IsCanSee( world->_userRobo->_owner) )
         {
@@ -267,7 +267,7 @@ bool GameAnalyzer::IsSpottedEnemyHSwithPS(NC_STACK_ypaworld *world)
     {
         if ( hs != world->_userRobo
          &&  hs->_bact_type == BACT_TYPES_ROBO
-         &&  hs->_owner != world->_userRobo->_owner
+         &&  !Relations::Friendly(hs->_owner, world->_userRobo->_owner)
          &&  hs->_status != BACT_STATUS_DEAD
          &&  hs->_pSector->IsCanSee( world->_userRobo->_owner ) )
         {

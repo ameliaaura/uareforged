@@ -32,10 +32,13 @@
 //                   FILL    = no bars and no stretch in a mission: the logical
 //                             width follows the drawable's shape. The menus
 //                             (always 4:3) stay a centred, undistorted 4:3 box.
-//                   AUTO    = the player has not chosen (the default): STRETCH, except
-//                             that on a screen wider than 1.8:1 (21:9, 32:9) the menus keep their
-//                             4:3 shape (a centred box, as KEEP43 / FILL draw them)
-//                             instead of being pulled sideways. Missions as STRETCH.
+//                   AUTO    = the player has not chosen (the default): missions as STRETCH.
+//                             The menus: with the Reforged interface (HD menu paintings, TV mode
+//                             off) on any screen wider than 4:3 (16:10, 16:9, 21:9 ...) they keep
+//                             their 4:3 shape: a centred box the full height of the screen with the
+//                             soft side fill, exactly as KEEP43 / FILL draw them. Otherwise (the
+//                             1998 interface, TV mode) as before: STRETCH, except that on a screen
+//                             wider than 1.8:1 (21:9, 32:9) the menus keep their 4:3 shape.
 //   TV mode         (a separate switch, off by default; Off = all of the above exactly)
 //                   The whole frame (3D + 2D) is drawn inside a centred safe area that keeps
 //                   kTvSafePermille of the screen free on every side (TVs that crop their
@@ -150,13 +153,24 @@ inline bool WiderThan16x9(Size drawable)
     return drawable.w > 0 && drawable.h > 0 && (long long)drawable.w * kWideH > (long long)drawable.h * kWideW;
 }
 
+// Wider than 4:3 by more than the one pixel FrameBox ignores (16:10, 16:9 and wider; 5:4 and 4:3 are not).
+inline bool WiderThan4x3(Size drawable)
+{
+    return drawable.w > 0 && drawable.h > 0 && drawable.w > (int)(drawable.h * 4.0 / 3.0 + 0.5) + 1;
+}
+
 // The aspect in force: AUTO becomes STRETCH, or KEEP43 for the menus on a screen wider than 16:9
-// (their layout and art are 4:3; KEEP43 and FILL draw the menus the same way). Any other choice as it is.
-inline int EffectiveAspect(int aspect, Size drawable, bool mission)
+// (their layout and art are 4:3; KEEP43 and FILL draw the menus the same way). menus43 (the Reforged look
+// this run started with, GfxSettings::StartLookReforged, whatever the interface sharpness rows say; in TV mode
+// too, where FrameBox fits the box inside the safe area): the menus keep 4:3 on any screen wider than 4:3.
+// Missions never change. Any other choice as it is.
+inline int EffectiveAspect(int aspect, Size drawable, bool mission, bool menus43 = false)
 {
     if ( aspect != ASPECT_AUTO )
         return aspect;
-    return (!mission && WiderThan16x9(drawable)) ? ASPECT_KEEP43 : ASPECT_STRETCH;
+    if ( mission )
+        return ASPECT_STRETCH;
+    return (WiderThan16x9(drawable) || (menus43 && WiderThan4x3(drawable))) ? ASPECT_KEEP43 : ASPECT_STRETCH;
 }
 
 inline int ParseUiSize(const char *v)

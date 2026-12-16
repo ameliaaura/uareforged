@@ -1,7 +1,8 @@
 #ifndef USAGE_STATS_H_INCLUDED
 #define USAGE_STATS_H_INCLUDED
 
-// Anonymous usage stats (opt-in). Wire format and every rule: docs/usage-stats.md (v3).
+// Anonymous usage stats (opt-in). Wire format and every rule: docs/usage-stats.md (v4; bodies that use nothing new
+// in v4 still go as v3, so an older server keeps taking them).
 //
 // Off unless the player said yes. The question is asked once (desktop: the launcher's first-start
 // dialog; Quest: a start screen); Options has "Send anonymous usage stats" on the desktop and in VR.
@@ -10,6 +11,8 @@
 //   Quest: table / unit time) · perf (after each mission) · session_end (minutes open, look / preset changes)
 //   · crash (next start after a crash) · error (a code from a fixed list + a number) · bug_report (a reference
 //   that matches the note the player writes on the site's form; the note itself never goes through here)
+//   v4: level_end "done" (a training lesson finished) · setup (how far a new install got, each stage once) ·
+//   coop_host (once per hosted co-op session) · coop_join (once per join the player started)
 // Background thread only, 3 s timeout, one retry, then a local queue of at most 20 events (oldest
 // dropped) sent on a later start. Never blocks the game; silent on failure; nothing about a request is
 // logged to disk (UA_STATS_DEBUG=1: one console line per request, never the install number).
@@ -42,10 +45,16 @@ enum Answer
     ANSWER_YES          // "Yes, happy to help", or turned on in Options
 };
 
+// How far a new install got (v4 "setup"): kept in usage-stats.txt as "setup = <stage>" next to the install number.
+// SETUP_OFF: not followed (an install number from before v4, or stats turned on in Options): nothing is sent for it.
+enum SetupStage { SETUP_OFF = -1, SETUP_NONE = 0, SETUP_TITLE, SETUP_MISSION_STARTED, SETUP_MISSION_ENDED };
+const char *SetupStageName(int stage); // "title", "mission_started", "mission_ended"; "" for the others
+
 struct State
 {
     Answer answer = ANSWER_UNASKED;
     std::string install; // 32 lowercase hex; only kept while the answer is yes
+    int setup = SETUP_OFF; // only while the answer is yes and a number is kept
 };
 
 typedef bool (*RandomFn)(uint8_t out[16]); // secure random bytes; false = none (stats stay off)
@@ -55,9 +64,9 @@ std::string HexId(const uint8_t bytes[16]);
 State ParseState(const std::string &text);   // "answer = yes|no", "install = <hex>"
 std::string FormatState(const State &s);
 // The state machine; each returns true when the state changed.
-bool ApplyAnswer(State &s, bool yes, RandomFn rnd); // first-start question (dismissed = no)
+bool ApplyAnswer(State &s, bool yes, RandomFn rnd); // first-start question (dismissed = no); yes follows the setup
 bool SetEnabled(State &s, bool on, RandomFn rnd);   // Options: off deletes the number, on makes a NEW one
-bool EnsureInstallId(State &s, RandomFn rnd);       // yes without a number (the launcher wrote the answer)
+bool EnsureInstallId(State &s, RandomFn rnd);       // yes without a number (the launcher wrote the answer): follows the setup
 bool Sending(const State &s);                       // yes + a valid number
 
 // ------------------------------------------------------------------ events
@@ -91,6 +100,31 @@ std::string FormatQueue(const std::vector<Record> &q, size_t max);
 
 // Fixed error codes (docs/usage-stats.md)
 bool ValidErrorCode(const std::string &code);
+
+// ------------------------------------------------------------------ v4 helpers (pure)
+// The wire version a record needs: 4 for coop_host, coop_join, setup and a level_end with result "done"; else 3.
+int WireVersion(const Record &r);
+// Training Mission 1 and 2 (levels 25, 26) are never won: their lesson ends and asks the player to leave. A run of
+// one that ends as "quit" is "done" when the lesson asked to leave (exitShown) or no enemy Host Station was left
+// (noEnemyStation; the same rule as the title card's "Training Mission 1 finished", src/newcomer.cpp). Single player only.
+// worldLive: the mission's world is still there to look at (every mission end before its level is deleted, Exit
+// Mission included); false only when the app is closing during the mission, and then noEnemyStation is not used.
+bool LessonLevel(int level);
+const char *LessonResult(const char *result, int level, bool netGame, bool exitShown, bool worldLive, bool noEnemyStation);
+// Minutes from the invite being copied to the first guest in the lobby: "<1m", "1-3m", "3-10m", ">10m"; "none" (< 0)
+const char *WaitBucket(long ms);
+// One hosted co-op session (coop_host). reach: CoopStats::Reach ("" = never known: left out).
+struct CoopHostFacts
+{
+    std::string reach;
+    bool copied = false;   // the invite (message or code) was copied
+    bool guest = false;    // a guest sat in the lobby
+    long waitMs = -1;      // the first copy to the first guest in the lobby (-1: not both, or the guest came first)
+    int missions = 0;      // shared missions started (two players or more)
+    int maxPlayers = 0;    // the most players at a shared mission's start
+};
+Record CoopHostRecord(const CoopHostFacts &f);
+Record CoopJoinRecord(const char *route, const char *outcome);
 
 // Coarse hardware buckets (launch): 0 / "" = unknown (the field is left out).
 int BucketRamGb(long long mb);            // 2, 4, 8, 16, 32, 64 (= 64 or more)
@@ -147,6 +181,8 @@ int DefaultSend(const std::string &url, const std::string &body, int timeoutMs);
 // Content-Length (no chunked upload), no redirect followed (a 3xx is returned as its status), normal TLS checks, and a
 // hard cap on the whole request of timeoutMs + 1 s (-2), connect, upload and answer together.
 // retryAfter (optional): the answer's Retry-After header in seconds, -1 when absent (RetryAfterSeconds).
+int MeetPost(const std::string &url, const std::string &body, int timeoutMs, std::string *resp,
+             const std::atomic<bool> *cancel, long *retryAfter, int family);
 int DefaultSendEx(const std::string &url, const std::string &body, int timeoutMs, std::string *resp,
                   const std::atomic<bool> *cancel, long *retryAfter = nullptr);
 // A GET with no body for the report box's "Your reports" (the status of a report on the board): the same rules as
@@ -175,7 +211,9 @@ std::string SettingsDir();
 bool Enabled();
 bool Asked();
 // Options (and the Quest start screen). Off: every unsent event, the queue, a crash file and the
-// install number are deleted at once.
+// install number are deleted at once. On or off: a new accounting interval starts (session clock from now, every
+// counter and flag from zero; a mission or co-op record already open is never reported), so nothing that happened
+// while it was off is ever sent.
 void SetEnabledByUser(bool on);
 void RecordAnswer(bool yes);
 
@@ -229,10 +267,39 @@ bool OpenBugForm();
 // https://uareforged.pages.dev/feedback/<number>/ (test runs: the same page of a board on this machine); false = not
 // such an address, or the browser could not be opened.
 bool OpenBoardPage(const std::string &url);
+// The report box's "See the board": the board itself (https://uareforged.pages.dev/feedback/, what has been reported
+// and what is fixed) in the browser, the same opener; nothing is sent through the stats. false = not opened.
+bool OpenBoard();
+const char *BoardUrl();
 bool BoardPageAllowed(const std::string &url);
+// ---- v4 (main thread; each a no-op when off: nothing is kept, counted or queued then)
+// The setup stage reached (SETUP_TITLE ...): sent once per stage for an install that follows the setup.
+void SetupReached(int stage);
+// The mission just begun is not a player's (the first start's graphics benchmark): no setup stage from it.
+void MissionNotForSetup();
+// The training lesson asked the player to leave (res/lessons.lua, World.ExitTutorialWindow); reset per mission; kept only
+// while on.
+void NoteLessonExit();
+bool LessonExitShown();
+// Co-op hosting (src/coop_page.cpp): Begin when the player starts hosting, End when the hosted session ends (the
+// app closing ends it too: Shutdown). Frame: the lobby's reach line value and the guests sitting in the lobby.
+void CoopHostBegin();
+void CoopInviteCopied();
+void CoopHostFrame(const char *reach, int guestsSeated);
+void CoopHostMission(int players);
+void CoopHostEnd();
+// Co-op joining: Link when the join page took a join link's code (kept only while on), Begin when the player starts a join (route from
+// CoopStats::Route), End with its outcome (CoopStats::JoinOutcome, "joined", "cancelled", "bad_code"). One coop_join
+// per Begin; an attempt still open at Shutdown is "cancelled". A join the game makes by itself (after a mission) has
+// no Begin and sends nothing.
+void CoopJoinLink(bool on);
+bool CoopJoinLinked();
+void CoopJoinBegin(const char *route);
+void CoopJoinEnd(const char *outcome);
 // What the crash handler records about "now" (cheap; any thread).
 void SetCrashContext(const char *preset, int level);
-// At quit: session_end, then waits up to 1 s for requests in flight, then keeps anything unsent in the queue.
+// At quit: session_end, then waits up to 1 s for requests in flight, then keeps anything unsent in the queue (once
+// each; a request still without an answer is kept too and taken out again if it then goes through before the exit).
 void Shutdown();
 
 // Crash handler (usage_stats_crash.cpp): installs once; writes usage-stats-crash.txt only while on.

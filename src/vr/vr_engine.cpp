@@ -562,6 +562,7 @@ void Shutdown()
         return;
     g_active = false;
     System::SetPresentHook(NULL);
+    Aim::Shutdown();
     g_backend->Shutdown();
     delete g_backend;
     g_backend = NULL;
@@ -671,6 +672,129 @@ void XrScriptInput(ControllerState c[2])
     }
 }
 
+#ifdef UA_TEST_HOOKS
+// TestLaserClick (vr.h): each click aims the right hand's laser at a panel pixel, reads back the 2D screen point the
+// pointer lands on (as the game's input turns it into the mouse) and moves the aim by the difference until it is
+// there, then holds the button down for 4 polls and up for 4 more, still aimed.
+namespace
+{
+struct TestClick
+{
+    int x = 0, y = 0;     // the 2D screen point (logical pixels)
+    bool right = false;   // B (a right click) instead of the trigger
+    double px = -1, py = -1;   // the panel pixel aimed at
+    int polls = 0, settled = 0, phase = 0;   // phase 0 aim, 1 down, 2 up
+};
+std::vector<TestClick> g_testClicks;
+
+void TestLaserPre(ControllerState c[2])
+{
+    if (g_testClicks.empty())
+    {
+        Aim::TestAim(false, 0, 0);
+        return;
+    }
+    TestClick &t = g_testClicks.front();
+    if (t.px < 0)
+    {
+        // first guess: the screen point scaled to the panel
+        const Common::Point lg = GFX::Engine.GetScreenSize();
+        int pw = 0, ph = 0;
+        Aim::PanelPixels(&pw, &ph);
+        t.px = (double)t.x * pw / std::max(1, (int)lg.x) + 0.5;
+        t.py = (double)t.y * ph / std::max(1, (int)lg.y) + 0.5;
+    }
+    ControllerState &r = c[1];
+    if (!r.active)
+    {
+        r = ControllerState();
+        r.active = true;
+        r.aimPose.position.x = r.gripPose.position.x = 0.2f;
+        r.aimPose.position.y = r.gripPose.position.y = -0.35f;
+        r.aimPose.position.z = r.gripPose.position.z = -0.35f;
+    }
+    if (t.phase == 1)
+    {
+        if (t.right)
+            r.buttons |= BTN_B;
+        else
+            r.trigger = 1.0f;
+    }
+    Aim::TestAim(true, t.px, t.py);
+}
+
+void TestLaserPost()
+{
+    if (g_testClicks.empty())
+        return;
+    TestClick &t = g_testClicks.front();
+    t.polls++;
+    if (t.phase == 0)
+    {
+        int rx = 0, ry = 0, mode = 0;
+        if (GetPointerRaw(&rx, &ry, &mode))
+        {
+            const Common::Point at = GFX::Engine.ConvertPosTo2DStuff(Common::Point(rx, ry));
+            const int ex = t.x - at.x, ey = t.y - at.y;
+            if (std::abs(ex) <= 1 && std::abs(ey) <= 1)
+                t.settled++;
+            else
+            {
+                const Common::Point lg = GFX::Engine.GetScreenSize();
+                int pw = 0, ph = 0;
+                Aim::PanelPixels(&pw, &ph);
+                t.px += (double)ex * pw / std::max(1, (int)lg.x);
+                t.py += (double)ey * ph / std::max(1, (int)lg.y);
+                t.settled = 0;
+            }
+            if (t.settled >= 2 || t.polls >= 40)
+            {
+                fprintf(stderr, "UAVR test: laser %s click (after %d polls%s)\n", t.right ? "right" : "left",
+                        t.polls, t.settled >= 2 ? "" : ", not settled");
+                t.phase = 1;
+                t.polls = 0;
+            }
+        }
+        else if (t.polls >= 40)
+        {
+            fprintf(stderr, "UAVR test: laser click: the ray never met the panel; given up\n");
+            g_testClicks.erase(g_testClicks.begin());
+        }
+    }
+    else if (t.polls >= 4)
+    {
+        t.polls = 0;
+        if (++t.phase > 2)
+            g_testClicks.erase(g_testClicks.begin());
+    }
+}
+} // namespace
+
+void TestLaserClick(int x, int y, bool right)
+{
+    TestClick t;
+    t.x = x;
+    t.y = y;
+    t.right = right;
+    g_testClicks.push_back(t);
+}
+
+bool TestLaserBusy()
+{
+    return !g_testClicks.empty();
+}
+
+void TestEyeShot()
+{
+    if (g_active && g_backend)
+        g_backend->RequestShot();
+}
+#else
+void TestLaserClick(int, int, bool) {}
+bool TestLaserBusy() { return false; }
+void TestEyeShot() {}
+#endif
+
 void FrameStart()
 {
     if (!g_active)
@@ -684,7 +808,13 @@ void FrameStart()
     if (const char *label = ComfortFilterCombo(g_ctrl)) // swallows the combo's clicks
         g_comboLabel = label;
     Cmd::Filter(g_ctrl);     // command layer: owned inputs, board / wheel picks, fades
+#ifdef UA_TEST_HOOKS
+    TestLaserPre(g_ctrl);    // test builds: a scripted laser click (TestLaserClick)
+#endif
     Aim::FrameStart(g_ctrl); // laser pointer vs last frame's panel
+#ifdef UA_TEST_HOOKS
+    TestLaserPost();
+#endif
     g_ft = FrameTimes();
     g_ft.start = Now();
 }

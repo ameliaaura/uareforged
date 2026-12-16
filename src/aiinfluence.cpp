@@ -56,7 +56,7 @@ void InfluenceMap::Update(NC_STACK_ypaworld *world, int owner, int clock)
             if ( bct->_bact_type == BACT_TYPES_MISSLE || bct->_status == BACT_STATUS_DEAD )
                 continue;
 
-            if ( bct->_owner == owner )
+            if ( Relations::Friendly(bct->_owner, owner) )
                 _friendRaw[i] += (float)bct->_energy;
             else if ( bct->_owner && visible )
                 _enemyRaw[i] += (float)bct->_energy;

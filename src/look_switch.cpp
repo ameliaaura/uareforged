@@ -1,5 +1,6 @@
 #include "look_switch.h"
 #include "display_fit.h"
+#include "skirmish.h"
 DisplayLayout::Box yw_SaveNoticeBox(NC_STACK_ypaworld *yw); // yw.cpp
 // yw_game_ui.cpp: the windows, message lines, frame rate, destruction caption, tooltip, damaged-save line
 int yw_CardAvoidBoxes(NC_STACK_ypaworld *yw, DisplayLayout::Box *out, int max, int *nWin);
@@ -72,7 +73,7 @@ Action s_request = ACT_NONE;
 enum Phase { PH_IDLE = 0, PH_CMP_WAIT_A, PH_CMP_SWAP1, PH_CMP_WAIT_B, PH_CMP_SWAP2 };
 Phase s_phase = PH_IDLE;
 int s_phaseFrames = 0;
-bool s_reloadStart = false;            // the next mission start is a look reload
+LookLogic::ReloadMark s_reload;        // the next mission start is a look reload (look_logic.h)
 bool s_stepOnce = false;               // compare: one game step right after a reload (see HoldsMission)
 std::vector<uint8_t> s_shotA, s_shotB; // top-down RGB
 int s_shotW = 0, s_shotH = 0;
@@ -681,6 +682,8 @@ bool Available(NC_STACK_ypaworld *yw)
     if ( VR::Active() )
         return false;
 #endif
+    if ( Skirmish::Active() )
+        return false; // a skirmish: the look switch is off (skirmish.h)
     return yw && !yw->_isNetGame && yw->_GameShell && GfxSettings::PackPresent() && !GfxSettings::BenchRunning();
 #endif
 }
@@ -689,9 +692,16 @@ bool KeyFree(NC_STACK_ypaworld *yw)
 {
     if ( !yw || !yw->_GameShell )
         return true;
-    for (const UserData::TInputConf &c : yw->_GameShell->InputConfig)
+    for (size_t i = 0; i < yw->_GameShell->InputConfig.size(); i++)
+    {
+        // the ally's rows (src/ally_keys.h) never take F10 from the look switch: they work only in a skirmish, where
+        // the look switch is off and F10 goes to the ally
+        if ( (int)i >= World::INPUT_BIND_ALLY_HELP && (int)i <= World::INPUT_BIND_ALLY_TALK )
+            continue;
+        const UserData::TInputConf &c = yw->_GameShell->InputConfig[i];
         if ( c.PKeyCode == Input::KC_F10 || c.NKeyCode == Input::KC_F10 )
             return false;
+    }
     return true;
 }
 
@@ -737,15 +747,23 @@ std::string CompareKeyName()
 
 void NoteReload()
 {
-    s_reloadStart = true;
+    s_reload.Arm();
     s_stepOnce = s_phase != PH_IDLE;
 }
 
 bool TakeReloadStart()
 {
-    const bool r = s_reloadStart;
-    s_reloadStart = false;
-    return r;
+    return s_reload.Take();
+}
+
+void ReloadFailed()
+{
+    s_reload.Clear(); // the mission is lost: the next mission start is a new one
+}
+
+void MissionEntered()
+{
+    NC_STACK_winp::NoteMissionEntered(s_reload.armed);
 }
 
 bool HoldsMission()
@@ -782,6 +800,7 @@ void MissionEnded()
     s_phase = PH_IDLE;
     s_request = ACT_NONE;
     s_stepOnce = false;
+    s_reload.Clear();
     s_shotA.clear();
     s_shotB.clear();
     LookSnapshot::Drop();
@@ -800,8 +819,9 @@ void MissionStarted(NC_STACK_ypaworld *yw, bool reload)
 {
     if ( reload )
         return;
-    MissionEnded();
-    NC_STACK_winp::TakeLookKeyPress(); // a press from before the mission does not count
+    printf("look switch: mission start of level %d\n", yw->_levelInfo.LevelID);
+    MissionEnded(); // (a press from before the mission was made stale by its entry: MissionEntered)
+    NC_STACK_winp::NoteMissionStarted(); // a look press made while the mission loaded is acted on from now (this frame)
     if ( LookLogic::HintDue(Prefs(), Available(yw) && KeyFree(yw), ReforgedNow()) )
     {
         // counted once it is on screen (Draw): a mission where it never got room does not use one of its shows
@@ -824,8 +844,12 @@ void HandleInput(NC_STACK_ypaworld *yw, TInputState *inpt)
     (void)inpt;
     return;
 #else
-    // F10: first keydown only (repeats while it is held never count), Shift read from that keydown
-    const int press = NC_STACK_winp::TakeLookKeyPress();
+    // F10: first keydown only (repeats while it is held never count), Shift read from that keydown; a press made
+    // before this mission was entered (on the last frame of the one before, read only now) does not count
+    bool stale = false;
+    const int press = NC_STACK_winp::TakeLookKeyPress(&stale);
+    if ( stale )
+        printf("look switch: a look key press from before the mission is not used\n");
     if ( s_phase != PH_IDLE )
     {
         // taking a compare screenshot: the mission holds, keys wait
@@ -905,7 +929,12 @@ void Frame(NC_STACK_ypaworld *yw)
                     const std::string item(c, e ? (size_t)(e - c) : strlen(c));
                     if ( f > 0 )
                         at.push_back({f, item.find("compare") != std::string::npos ? ACT_COMPARE
-                                       : (item.find("keep") != std::string::npos ? ACT_KEEP : ACT_TOGGLE)});
+                                       : (item.find("keep") != std::string::npos ? ACT_KEEP
+#ifdef UA_TEST_HOOKS
+                                       : (item.find("restart") != std::string::npos ? ACT_NONE : ACT_TOGGLE))});
+#else
+                                       : ACT_TOGGLE)});
+#endif
                     if ( !e )
                         break;
                     c = e + 1;
@@ -919,7 +948,15 @@ void Frame(NC_STACK_ypaworld *yw)
             if ( a.first == frames )
             {
                 printf("look switch: dev aid UA_LOOK_AT: %s at frame %d\n",
-                       a.second == ACT_COMPARE ? "compare" : (a.second == ACT_KEEP ? "keep" : "switch"), frames);
+                       a.second == ACT_COMPARE ? "compare" : (a.second == ACT_KEEP ? "keep" : (a.second == ACT_NONE ? "restart" : "switch")), frames);
+#ifdef UA_TEST_HOOKS
+                // test builds: "<frame>:restart" answers RESTART NOW as the menu's box does
+                if ( a.second == ACT_NONE )
+                {
+                    RestartForLook(yw);
+                    continue;
+                }
+#endif
                 if ( a.second == ACT_KEEP )
                 {
                     // as the menu row: opens the menu's RESTART NOW TO FINISH? box when the interface must follow
@@ -939,6 +976,7 @@ void Frame(NC_STACK_ypaworld *yw)
             return;
         if ( !Available(yw) )
         {
+            Skirmish::RefuseLook(a == ACT_COMPARE ? "Shift+F10 compare" : (a == ACT_KEEP ? "keep this look" : "F10 switch"));
             Message(yw, Locale::Text::Advanced(Locale::ADV_LOOK_UNAVAIL));
             return;
         }
@@ -1206,7 +1244,7 @@ bool HintVisible()
 }
 
 // the tip card's box: like HintSeq, the second row only when there is one
-static void CardSeq(NC_STACK_ypaworld *yw, CmdStream *box, int cx, int cy, int bw, const std::string &l1, const std::string &l2)
+static void CardSeq(NC_STACK_ypaworld *yw, CmdStream *box, int cx, int cy, int bw, const std::vector<std::string> &lines)
 {
     box->reserve(1024);
     FontUA::reset_tileset(box, 0);
@@ -1218,9 +1256,8 @@ static void CardSeq(NC_STACK_ypaworld *yw, CmdStream *box, int cx, int cy, int b
     FontUA::store_s8(box, 'v');
     FontUA::store_s8(box, 'w');
     FontUA::next_line(box);
-    Row(yw, box, bw, l1);
-    if ( !l2.empty() )
-        Row(yw, box, bw, l2);
+    for (const std::string &l : lines)
+        Row(yw, box, bw, l);
     FontUA::reset_tileset(box, 0);
     FontUA::set_yoff(box, yw->_guiTiles[0]->h - yw->_fontBorderH);
     FontUA::store_s8(box, 'x');
@@ -1243,12 +1280,21 @@ static int yw_TipLineWidth(NC_STACK_ypaworld *yw, const std::string &t)
 
 bool DrawTipCard(NC_STACK_ypaworld *yw, const std::string &l1, const std::string &l2)
 {
-    if ( !yw || l1.empty() )
+    if ( l2.empty() )
+        return DrawTipCardLines(yw, {l1});
+    return DrawTipCardLines(yw, {l1, l2});
+}
+
+bool DrawTipCardLines(NC_STACK_ypaworld *yw, const std::vector<std::string> &lines)
+{
+    if ( !yw || lines.empty() || lines[0].empty() )
         return false;
-    const int rows = l2.empty() ? 1 : 2;
+    const int rows = (int)lines.size();
+    int widest = 0;
+    for (const std::string &l : lines)
+        widest = std::max(widest, yw_TipLineWidth(yw, l));
     const int bw = std::min(yw->_screenSize.x - 4 * yw->_fontBorderW,
-                            std::max(yw->_screenSize.x * 6 / 10,
-                                     std::max(yw_TipLineWidth(yw, l1), l2.empty() ? 0 : yw_TipLineWidth(yw, l2)) + 4 * yw->_fontBorderW));
+                            std::max(yw->_screenSize.x * 6 / 10, widest + 4 * yw->_fontBorderW));
     int bx = (yw->_screenSize.x - bw) / 2;
     int by = yw->_upScreenBorder + yw->_fontH * 3;
     const int m = 4;
@@ -1262,11 +1308,11 @@ bool DrawTipCard(NC_STACK_ypaworld *yw, const std::string &l1, const std::string
         by = spot.y + m;
     }
     CmdStream panel;
-    CardSeq(yw, &panel, m - pw / 2, m - ph / 2, bw, l1, l2);
+    CardSeq(yw, &panel, m - pw / 2, m - ph / 2, bw, lines);
     if ( GFX::Engine.PanelShow(panel, pw, ph, bx - m, by - m) )
         return true;
     CmdStream box;
-    CardSeq(yw, &box, bx - yw->_screenSize.x / 2, by - yw->_screenSize.y / 2, bw, l1, l2);
+    CardSeq(yw, &box, bx - yw->_screenSize.x / 2, by - yw->_screenSize.y / 2, bw, lines);
     GFX::Engine.ProcessDrawSeq(box);
     return true;
 }
@@ -1539,6 +1585,11 @@ bool KeepAvailable(NC_STACK_ypaworld *yw)
 
 bool KeepFromMenu(NC_STACK_ypaworld *yw)
 {
+    if ( Skirmish::RefuseLook("keep this look") )
+    {
+        Message(yw, Locale::Text::Advanced(Locale::ADV_LOOK_UNAVAIL));
+        return false;
+    }
     if ( !KeepAvailable(yw) )
         return false;
     const int kept = GfxSettings::KeepLook();
@@ -1558,6 +1609,11 @@ bool KeepFromMenu(NC_STACK_ypaworld *yw)
 
 void RestartForLook(NC_STACK_ypaworld *yw)
 {
+    if ( Skirmish::RefuseLook("restart now") )
+    {
+        Message(yw, Locale::Text::Advanced(Locale::ADV_LOOK_UNAVAIL));
+        return; // no resume file, no restart
+    }
     const std::string user = (yw && yw->_GameShell) ? yw->_GameShell->UserName : std::string();
     if ( !yw || !LookSnapshot::WriteResume(yw, user) )
     {

@@ -9,15 +9,24 @@
 #include <string.h>
 #include "log.h"
 #include "yw.h"
+#include "skirmish.h"
+#include "teammate_link.h"
+#include "coop_page.h"
 #include "yparobo.h"
+#include "kill_credit_hooks.h"
 #include "save_safety.h"
 #include "frame_rate.h"
 #include "test_probes.h"
 
 #include "yw_net.h"
+#include "remote_orders.h"
+#include "coop_tactical.h"
 #include "fmtlib/printf.h"
 #include "system/inivals.h"
 #include "aituning.h"
+#include "coop_difficulty_game.h"
+#include "station_flight_game.h"
+#include "station_turn_game.h"
 
 #include <math.h>
 
@@ -315,6 +324,10 @@ void NC_STACK_yparobo::AI_layer1(update_msg *arg)
         _target_vec = vec3d(0.0, 0.0, 0.0);
 
     int v9 = getBACT_inputting();
+#ifdef UA_TEST_HOOKS
+    if ( Skirmish::PlayerBot() )
+        v9 = 0; // skirmish bot=1: the commander plays the player's station (no player input)
+#endif
 
     if ( v9 )
         User_layer(arg);
@@ -327,6 +340,7 @@ void NC_STACK_yparobo::sub_4A9F24(NC_STACK_ypabact *unit)
 {
     if ( _roboState & ROBOSTATE_SETDOCKTARGET )
     {
+        Teammate::NoteDock(_world, this, unit); // an allied station says what the new unit was made for (read only)
         setTarget_msg arg67;
         arg67.tgt_type = _roboDockTargetType;
         arg67.priority = 0;
@@ -496,6 +510,7 @@ void NC_STACK_yparobo::InitForce(NC_STACK_ypabact *unit)
     }
 
     _roboDockEnerg -= newUnit->_energy;
+    CoopDifficultyGame::NoteDocked(_world, this, newUnit->_energy);   // (a co-op host's test lines)
 
     setState_msg arg78;
     arg78.setFlags = 0;
@@ -626,7 +641,7 @@ void NC_STACK_yparobo::sb_0x4a7010__sub1__sub0(NC_STACK_ypabact *unit1, NC_STACK
                 {
                     for( NC_STACK_ypabact* &v10 : pcell.unitsList )
                     {
-                        if ( v10->_bact_type == BACT_TYPES_GUN && unit1->_owner == v10->_owner && v10->_status != BACT_STATUS_DEAD )
+                        if ( v10->_bact_type == BACT_TYPES_GUN && Relations::Friendly(unit1->_owner, v10->_owner) && v10->_status != BACT_STATUS_DEAD )
                         {
                             NC_STACK_ypagun *gun = dynamic_cast<NC_STACK_ypagun *>( v10 );
 
@@ -1319,9 +1334,17 @@ void NC_STACK_yparobo::doUserCommands(update_msg *arg)
 
     int v6;
 
+    // an order for another station (src/order_queue.h): the same steps, without the player's selection, error sound
+    // and squad messages
+    const bool forPlayer = this == _world->_userRobo; // HandleUserCommands runs only for that one
+
     switch ( arg->user_action )
     {
     case World::DOACTION_2: //Move squad
+    {
+        // an attack order on an ally's unit (any order source) becomes a move to where it stands (relations.h)
+        const bool toAlly = !arg->target_Sect && arg->target_Bact &&
+                            Relations::Allied(arg->selectBact->_owner, arg->target_Bact->_owner);
         arg->selectBact->_status_flg &= ~(BACT_STFLAG_WAYPOINT | BACT_STFLAG_WAYPOINTCCL);
 
         if ( arg->target_Sect )
@@ -1330,12 +1353,27 @@ void NC_STACK_yparobo::doUserCommands(update_msg *arg)
             arg67.tgt_pos.z = arg->target_point.z;
             arg67.tgt_type = BACT_TGT_TYPE_CELL;
         }
+        else if ( toAlly )
+        {
+            // every order source (the map, the 3D view, the VR board and table) ends here: an ally's unit is
+            // never an attack target; the squad moves to where it stands instead (relations.h)
+            arg67.tgt_pos.x = arg->target_Bact->_position.x;
+            arg67.tgt_pos.z = arg->target_Bact->_position.z;
+            arg67.tgt_type = BACT_TGT_TYPE_CELL;
+#ifdef UA_TEST_HOOKS
+            Skirmish::NoteDropped("a player's attack order on an ally's unit became a move");
+#endif
+        }
         else
         {
             arg67.tgt_type = BACT_TGT_TYPE_UNIT;
             arg67.tgt.pbact = arg->target_Bact;
         }
 
+#ifdef UA_TEST_HOOKS
+        if ( arg67.tgt_type == BACT_TGT_TYPE_UNIT && arg67.tgt.pbact && Relations::Allied(arg->selectBact->_owner, arg67.tgt.pbact->_owner) )
+            Skirmish::NoteForbidden(Skirmish::F_ORDER_TARGET, arg->selectBact, arg67.tgt.pbact->_owner);
+#endif
         arg67.priority = 0;
         arg->selectBact->SetTarget(&arg67);
 
@@ -1353,15 +1391,18 @@ void NC_STACK_yparobo::doUserCommands(update_msg *arg)
 
         if ( arg->target_Sect )
             v6 = sub_4A5A08(arg->selectBact, arg->target_point.x, arg->target_point.z);
+        else if ( toAlly )
+            v6 = sub_4A5A08(arg->selectBact, arg->target_Bact->_position.x, arg->target_Bact->_position.z);
         else
             v6 = sub_4A58C0(arg->selectBact, arg->target_Bact);
+        _queuedMoveRouted = v6;   // read by the order queue (src/order_queue.h); nothing else uses it
 
         if ( !v6 )
         {
-            if ( _world->_GameShell )
+            if ( _world->_GameShell && forPlayer )
                 SFXEngine::SFXe.startSound(&_world->_GameShell->samples1_info, World::SOUND_ID_ERROR);
         }
-        else
+        else if ( forPlayer )
         {
 
             NC_STACK_ypabact *v8 = arg->selectBact;
@@ -1378,7 +1419,7 @@ void NC_STACK_yparobo::doUserCommands(update_msg *arg)
 
             if ( v8->_primTtype == BACT_TGT_TYPE_CELL )
             {
-                if ( v8->_primT.pcell->owner == _owner )
+                if ( Relations::Friendly(v8->_primT.pcell->owner, _owner) )
                 {
                     arg134.field_4 = 15;
                 }
@@ -1391,7 +1432,7 @@ void NC_STACK_yparobo::doUserCommands(update_msg *arg)
             }
             else if ( v8->_primTtype == BACT_TGT_TYPE_UNIT )
             {
-                if ( v8->_primT.pbact->_owner == _owner )
+                if ( Relations::Friendly(v8->_primT.pbact->_owner, _owner) )
                 {
                     arg134.field_4 = 15;
                 }
@@ -1406,6 +1447,7 @@ void NC_STACK_yparobo::doUserCommands(update_msg *arg)
         sub_4A4538(arg->selectBact);
         arg->selectBact->ChangeEscapeFlag(false);
         break;
+    }
 
     case World::DOACTION_ADD_UNIT1:
         if ( arg->energy <= _roboEnergyLife )
@@ -1467,7 +1509,8 @@ void NC_STACK_yparobo::doUserCommands(update_msg *arg)
                 newbact->_host_station = this;
                 _roboEnergyLife -= arg->energy;
                 
-                _world->SetCmdrIdToSelect(newbact->_commandID); // Select it for add next units
+                if ( forPlayer )
+                    _world->SetCmdrIdToSelect(newbact->_commandID); // Select it for add next units
 
                 _world->HistoryAktCreate(newbact);
             }
@@ -1547,12 +1590,25 @@ void NC_STACK_yparobo::doUserCommands(update_msg *arg)
                     sbMsg.sec_y = arg->target_Sect->CellId.y;
 
                     _world->NetBroadcastMessage(&sbMsg, sizeof(sbMsg), true);
+                    yw_NetSharedBuildStart(_world, arg->target_Sect->CellId, _owner, (uint8_t)arg->protoID);   // shared only
                 }
             }
         }
         break;
 
     case World::DOACTION_10:
+        // a shared station on Flies: the move order makes it fly there, free; it never beams (src/station_flight_game.h)
+        if ( StationFlightGame::Hosts(this) )
+        {
+            StationFlightGame::Order(_world, this, arg->target_point, StationFlightGame::OrderSeat());
+            break;
+        }
+        // (a shared station: no beam once its gate exit has begun, from the host's own click either)
+        if ( RemoteOrders::GateExitBlocksBeam(g_netShared.Active(), _pSector && _pSector->PurposeType == cellArea::PT_GATEOPENED) )
+        {
+            printf("[RORD] station %u: no beam, its gate exit has begun\n", _gid);
+            break;
+        }
         if ( !(_roboState & ROBOSTATE_MOVE) )
         {
             SFXEngine::SFXe.startSound(&_soundcarrier, 9);
@@ -1821,6 +1877,32 @@ void NC_STACK_yparobo::HandleUserCommands(update_msg *arg)
         doUserCommands(arg);
 }
 
+int NC_STACK_yparobo::BestBuilding(int kind)
+{
+    // the commander's own choice (FindBestBld*: model 1 power, 2 flak, 3 radar; the most power, guns count 10),
+    // without its own energy rule: an order's energy is checked when it runs (src/order_queue.h)
+    if ( kind < 0 || kind > 2 )
+        return -1;
+    int id = -1, power = 0, i = 0;
+    for (const World::TBuildingProto &proto : _world->GetBuildProtos())
+    {
+        if ( (proto.EnableMask & (1 << _owner)) && proto.ModelID == kind + 1 )
+        {
+            int protoPow = proto.Power;
+            for (const World::TBuildingProto::TGun &gun : proto.Guns)
+                if ( gun.VhclID )
+                    protoPow += 10;
+            if ( id < 0 || protoPow > power )
+            {
+                power = protoPow;
+                id = i;
+            }
+        }
+        i++;
+    }
+    return id;
+}
+
 int NC_STACK_yparobo::FindBestBldRadar()
 {
     int id = -1;
@@ -1967,6 +2049,7 @@ void NC_STACK_yparobo::buildRadar(update_msg *arg)
 
                     if ( _world->ypaworld_func148(&arg148) )
                     {
+                        Teammate::NoteDuty(_world, this, ROBOSTATE_BUILDRADAR, _roboBuildingCellID); // an allied station says what it builds (read only)
                         const World::TBuildingProto &proto = _world->GetBuildProtos().at(build_id);
 
                         if ( _roboBuildSpare >= proto.Energy )
@@ -2128,6 +2211,7 @@ void NC_STACK_yparobo::buildPower(update_msg *arg)
 
                         if ( _world->ypaworld_func148(&arg148) )
                         {
+                            Teammate::NoteDuty(_world, this, ROBOSTATE_BUILDPOWER, _roboBuildingCellID); // an allied station says what it builds (read only)
                             const World::TBuildingProto &proto = _world->GetBuildProtos().at(bldid);
 
                             if ( _roboBuildSpare >= proto.Energy )
@@ -2293,6 +2377,7 @@ void NC_STACK_yparobo::buildSafe(update_msg *arg)
 
                     if ( _world->ypaworld_func148(&arg148) )
                     {
+                        Teammate::NoteDuty(_world, this, ROBOSTATE_BUILDSAFE, _roboBuildingCellID); // an allied station says what it builds (read only)
                         const World::TBuildingProto &proto = _world->GetBuildProtos().at(build_id);
 
                         if ( _roboBuildSpare >= proto.Energy )
@@ -2389,6 +2474,27 @@ void NC_STACK_yparobo::changePlace()
     }
 }
 
+
+// does one of the station's own squads already fight the squad of command id `cmd`? Its leader's unit target is a
+// live unit of that squad as it is now (a target that regrouped counts for its new squad, not under its old id)
+static bool CoopDefended(NC_STACK_yparobo *robo, uint32_t cmd)
+{
+    for ( NC_STACK_ypabact *lead : robo->_kidList )
+    {
+        if ( lead->_bact_type == BACT_TYPES_GUN || lead->_status == BACT_STATUS_DEAD || lead->_primTtype != BACT_TGT_TYPE_UNIT )
+            continue;
+        const NC_STACK_ypabact *t = lead->_primT.pbact;
+        if ( t && t->_status != BACT_STATUS_DEAD && t->_commandID == cmd )
+            return true;
+    }
+    return false;
+}
+
+// a defence's target squad (only a defence order sets it: 0 for the other jobs), for a co-op host's test lines
+static uint32_t CoopForceTarget(const robo_loct1 *arg)
+{
+    return (arg->job >= 2 && arg->job <= 4) ? (uint32_t)arg->command_id : 0;
+}
 
 NC_STACK_ypabact *NC_STACK_yparobo::AllocForce(robo_loct1 *arg)
 {
@@ -2529,7 +2635,10 @@ NC_STACK_ypabact *NC_STACK_yparobo::AllocForce(robo_loct1 *arg)
     //arg->field_34;
 
     if ( v85 == -1 && !selectedCommander )
+    {
+        CoopDifficultyGame::NoteForce(_world, this, arg->job, arg->energ, CoopForceTarget(arg), false);   // no vehicle for it (a co-op host's lines)
         return NULL;
+    }
 
     if ( v85 == -1 )
     {
@@ -2610,6 +2719,7 @@ NC_STACK_ypabact *NC_STACK_yparobo::AllocForce(robo_loct1 *arg)
 
         _roboDockUser = newUnit->_commandID;
         _roboDockEnerg = arg->energ - newUnit->_energy;
+        CoopDifficultyGame::NoteDocked(_world, this, newUnit->_energy);   // (a co-op host's test lines)
 
         newUnit->_scale_time = (float)newUnit->_energy_max * 0.2;
 
@@ -2683,6 +2793,9 @@ NC_STACK_ypabact *NC_STACK_yparobo::AllocForce(robo_loct1 *arg)
         selectedCommander->setBACT_aggression(arg->aggr);
     }
 
+    Teammate::NoteForce(_world, this, arg, selectedCommander); // an allied station says what it sent (read only)
+    // (a co-op host's test lines)
+    CoopDifficultyGame::NoteForce(_world, this, arg->job, arg->energ, CoopForceTarget(arg), selectedCommander != NULL);
     return selectedCommander;
 }
 
@@ -2690,6 +2803,16 @@ NC_STACK_ypabact *NC_STACK_yparobo::AllocForce(robo_loct1 *arg)
 
 void NC_STACK_yparobo::buildConquer()
 {
+    // the sector was chosen earlier and may be an ally's by now: never sent against it (relations.h)
+    if ( _roboVehicleCell && Relations::Allied(_owner, _roboVehicleCell->owner) )
+    {
+#ifdef UA_TEST_HOOKS
+        Skirmish::NoteDropped("a commander's conquer target became an ally's sector");
+#endif
+        _roboVehicleDuty = 0;
+        return;
+    }
+
     bact_arg92 arg92;
     arg92.field_14 = 2;
     arg92.pos = World::SectorIDToCenterPos3( {_roboVehicleCellID % _wrldSectors.x, _roboVehicleCellID / _wrldSectors.x} );
@@ -2711,7 +2834,7 @@ void NC_STACK_yparobo::buildConquer()
 
     for ( NC_STACK_ypabact* &cell_unit : arg130.pcell->unitsList )
     {
-        if ( _owner != cell_unit->_owner && cell_unit->_bact_type == BACT_TYPES_GUN && (cell_unit->_weapon != -1 || cell_unit->_mgun != -1) )
+        if ( !Relations::Friendly(_owner, cell_unit->_owner) && cell_unit->_bact_type == BACT_TYPES_GUN && (cell_unit->_weapon != -1 || cell_unit->_mgun != -1) )
         {
             NC_STACK_ypagun *gun = dynamic_cast<NC_STACK_ypagun *>( cell_unit );
             int a4 = gun->IsRoboGun();
@@ -2740,6 +2863,8 @@ void NC_STACK_yparobo::buildConquer()
 
     if ( enrg > v20 )
         v20 = enrg;
+
+    v20 = CoopDifficultyGame::ConquerForce(_world, this, v20);   // a co-op host's enemy: by the players' number
 
     ypaworld_arg136 arg136;
     arg136.stPos = _position + _roboDockPos - vec3d::OY(100.0);
@@ -2805,6 +2930,24 @@ void NC_STACK_yparobo::buildConquer()
 
 void NC_STACK_yparobo::buildDefense()
 {
+    // a co-op host's enemy station: a defence that came from its group choice goes against that group only while it
+    // still qualifies, else against the group that does now, or nowhere (src/coop_difficulty_game.h)
+    // (the duty keeps where it came from, _coopDutyCmd: the station's later choices do not change what is checked)
+    if ( _coopDutyCmd && _roboVehicleCommandID == _coopDutyCmd )
+    {
+        const uint32_t now = CoopDifficultyGame::GroupAtDispatch(_world, this, CoopDefended, _roboVehicleCommandID);
+        if ( now != _roboVehicleCommandID )
+        {
+            _roboVehicleCommandID = now;
+            _coopDutyCmd = now;
+            if ( !now )
+            {
+                _roboVehicleDuty = 0;
+                return;
+            }
+        }
+    }
+
     setTarget_msg arg132;
     arg132.priority = _roboVehicleCommandID;
 
@@ -2814,7 +2957,9 @@ void NC_STACK_yparobo::buildDefense()
         arg81.enrg_sum = 0;
         arg81.enrg_type = 1;
 
-        arg132.tgt.pbact->GetSummary(&arg81);
+        // (a co-op host's enemy sizes its defence against a squad from a 64-bit sum instead: DefenceForce below)
+        if ( !CoopDifficultyGame::HostileAI(_world, _owner) || arg132.tgt.pbact->_bact_type == BACT_TYPES_GUN )
+            arg132.tgt.pbact->GetSummary(&arg81);
 
         int v18 = arg81.enrg_sum / 2;
 
@@ -2853,6 +2998,8 @@ void NC_STACK_yparobo::buildDefense()
 
         if ( _pSector->height - arg136.isectPos.y >= 50.0 )
         {
+            if ( _coopDutyCmd && _roboVehicleCommandID == _coopDutyCmd )
+                CoopDifficultyGame::NoteGroup(_world, this, "is not on the ground and moves first: no defence yet against", _coopDutyCmd, 0);
             arg132.tgt_pos.x = _position.x + 200.0;
             arg132.tgt_pos.z = _position.z + 300.0;
             arg132.priority = 0;
@@ -2869,6 +3016,8 @@ void NC_STACK_yparobo::buildDefense()
             int v9 = v18;
             if ( v9 >= AITune::g.ForceDefenseCap )
                 v9 = AITune::g.ForceDefenseCap;
+            // a co-op host's enemy: by difficulty and the players' number (src/coop_difficulty_game.h); a gun keeps this
+            v9 = CoopDifficultyGame::DefenceForce(_world, this, arg132.tgt.pbact, v9, arg132.tgt.pbact->_bact_type == BACT_TYPES_GUN);
 
             loct.energ = v9;
             loct.tgType = BACT_TGT_TYPE_UNIT;
@@ -2962,6 +3111,7 @@ void NC_STACK_yparobo::buildRobo()
             int v6 = arg132.tgt.pbact->_energy_max / 2;
             if ( v6 < AITune::g.ForceRoboFloor )
                 v6 = AITune::g.ForceRoboFloor;
+            v6 = CoopDifficultyGame::RoboForce(_world, this, v6);   // a co-op host's enemy: by the players' number
 
             loct.energ = v6;
             loct.tgType = BACT_TGT_TYPE_UNIT;
@@ -3168,6 +3318,8 @@ void NC_STACK_yparobo::AI_doWish(update_msg *arg)
                 _roboBuildingDuty = ROBOSTATE_CHANGEPLACE;
                 _roboState &= ~ROBOSTATE_FOUNDPLACE;
             }
+            if ( found == ROBOSTATE_CHANGEPLACE )
+                Teammate::NoteDuty(_world, this, found, _roboBuildingCellID); // an allied station says where it moves (read only)
         }
     }
 
@@ -3251,10 +3403,13 @@ void NC_STACK_yparobo::AI_doWish(update_msg *arg)
                 _roboVehicleCellID = _roboConqCellID;
                 _roboVehicleCell = _roboConqCell;
                 _roboVehicleDuty = ROBOSTATE_BUILDCONQUER;
+                _coopDutyCmd = 0;
                 _roboState &= ~ROBOSTATE_READYCONQUER;
             }
             else if ( found == ROBOSTATE_BUILDDEFENSE )
             {
+                // a co-op host's enemy: the duty remembers whether its target came from the group choice
+                _coopDutyCmd = (_coopGroupCmd && _roboEnemyCommandID == _coopGroupCmd) ? _roboEnemyCommandID : 0;
                 _roboVehicleDuty = ROBOSTATE_BUILDDEFENSE;
                 _roboEnemyValue = 0;
                 _roboVehicleCommandID = _roboEnemyCommandID;
@@ -3265,6 +3420,7 @@ void NC_STACK_yparobo::AI_doWish(update_msg *arg)
             else if ( found == ROBOSTATE_BUILDRECON )
             {
                 _roboVehicleDuty = ROBOSTATE_BUILDRECON;
+                _coopDutyCmd = 0;
                 _roboExploreValue = 0;
                 _roboExploreCellIndex = 0;
                 _roboVehicleCellID = _roboExploreCellID;
@@ -3278,6 +3434,7 @@ void NC_STACK_yparobo::AI_doWish(update_msg *arg)
                 _roboVehicleCellID = _roboDangerCellID;
                 _roboVehicleCell = _roboDangerCell;
                 _roboVehicleDuty = ROBOSTATE_BUILDROBO;
+                _coopDutyCmd = 0;
                 _roboState &= ~ROBOSTATE_READYROBO;
             }
         }
@@ -3458,7 +3615,8 @@ void NC_STACK_yparobo::searchEnemyRobo()
     for (NC_STACK_ypabact* &unit : _world->_unitsList)
     {
         if ( unit->_status != BACT_STATUS_DEAD &&
-             unit != this && unit->_bact_type == BACT_TYPES_ROBO )
+             unit != this && unit->_bact_type == BACT_TYPES_ROBO &&
+             !Relations::Allied(unit->_owner, _owner) ) // "enemy station found": never an ally's (own stations as before)
         {
             if ( unit->_pSector->IsCanSee(_owner) )
             {
@@ -3750,7 +3908,7 @@ void NC_STACK_yparobo::checkDanger()
             {
                 for ( NC_STACK_ypabact* &v7 : _world->SectorAt(pt).unitsList )
                 {
-                    if (v7->_owner != _owner && v7->_status != BACT_STATUS_DEAD && v7->_weapon != -1 && v7->_mgun != -1)
+                    if (!Relations::Friendly(v7->_owner, _owner) && v7->_status != BACT_STATUS_DEAD && v7->_weapon != -1 && v7->_mgun != -1)
                     {
                         v11 = 1;
                         v12 = v7->_commandID;
@@ -3761,6 +3919,8 @@ void NC_STACK_yparobo::checkDanger()
 
         }
     }
+
+    Teammate::NoteDanger(_world, this, v11 != 0); // an allied station says when its station is under attack (read only)
 
     if ( v11 )
     {
@@ -3953,7 +4113,7 @@ int32_t NC_STACK_yparobo::yparobo_func70__sub6__sub4(const Common::Point &sc)
 {
     cellArea &cell = _world->SectorAt(sc);
     
-    if ( cell.owner == _owner )
+    if ( Relations::Friendly(cell.owner, _owner) )
         return -1;
 
     float v7 = _cellId.LengthTo<float>( sc );
@@ -3989,7 +4149,7 @@ int32_t NC_STACK_yparobo::yparobo_func70__sub6__sub4(const Common::Point &sc)
     {
         for ( NC_STACK_ypabact* &bct : cell.unitsList )
         {
-            if ( bct->_owner != _owner && bct->_owner)
+            if ( !Relations::Friendly(bct->_owner, _owner) && bct->_owner)
             {
                 if ( bct->_bact_type != BACT_TYPES_MISSLE)
                 {
@@ -4102,7 +4262,7 @@ int NC_STACK_yparobo::yparobo_func70__sub6__sub12()
         {
             if ( node->_bact_type == BACT_TYPES_ROBO)
             {
-                if ( _owner != node->_owner )
+                if ( !Relations::Friendly(_owner, node->_owner) )
                 {
                     Common::Point dist = _cellId.AbsDistance( node->_cellId );
                     if ( dist.x < 3 && dist.y < 3 )
@@ -4129,7 +4289,7 @@ int NC_STACK_yparobo::yparobo_func70__sub6__sub13()
                 {
                     if ( bct->_owner )
                     {
-                        if ( bct->_owner != _owner )
+                        if ( !Relations::Friendly(bct->_owner, _owner) )
                         {
                             if ( bct->_bact_type != BACT_TYPES_MISSLE && bct->_bact_type != BACT_TYPES_ROBO && bct->_status != BACT_STATUS_DEAD )
                                 return 1;
@@ -4178,7 +4338,7 @@ int NC_STACK_yparobo::yparobo_func70__sub6__sub5(int *a2, Common::Point *pCellId
     {
         for(NC_STACK_ypabact* &node : *_kidRef.PList())
         {
-            if ( node->_owner != _owner  &&  node->_owner  &&  node->_status != BACT_STATUS_DEAD )
+            if ( !Relations::Friendly(node->_owner, _owner)  &&  node->_owner  &&  node->_status != BACT_STATUS_DEAD )
             {
                 Common::Point dist = _cellId.AbsDistance( node->_cellId );
                 if ( dist.x <= 2 && dist.y <= 2 )
@@ -4245,7 +4405,7 @@ int NC_STACK_yparobo::yparobo_func70__sub6__sub6(int *a2, Common::Point *pCellId
     {
         for(NC_STACK_ypabact* &node : *_kidRef.PList())
         {
-            if ( node->_owner != _owner && node->_owner && node->_status != BACT_STATUS_DEAD )
+            if ( !Relations::Friendly(node->_owner, _owner) && node->_owner && node->_status != BACT_STATUS_DEAD )
             {
                 if ( node->_pSector->IsCanSee(_owner) )
                 {
@@ -4294,9 +4454,11 @@ int NC_STACK_yparobo::sub_4F4E48(const Common::Point &cellId)
             else
                 v15 = 3.0;
 
-            if ( _owner == cll.owner )
+            // an ally's sector counts neither for nor against (its power is not ours)
+            const int stance = Relations::Stance(_owner, cll.owner);
+            if ( stance > 0 )
                 v14 += cll.energy_power * arg176.field_4 + v15;
-            else
+            else if ( stance < 0 )
                 v14 -= cll.energy_power * arg176.field_4 + v15;
 
             for ( NC_STACK_ypabact* &bct : cll.unitsList )
@@ -4320,7 +4482,7 @@ int NC_STACK_yparobo::sub_4F4E48(const Common::Point &cellId)
 
                 if ( v16 > 0.0 )
                 {
-                    if ( bct->_owner == _owner )
+                    if ( Relations::Friendly(bct->_owner, _owner) )
                         v14 += v16;
                     else
                         v14 -= v16;
@@ -4350,12 +4512,14 @@ int NC_STACK_yparobo::yparobo_func70__sub6__sub7()
     return v14;
 }
 
+
 void NC_STACK_yparobo::AI_checkWorld(update_msg *arg)
 {
     int v6 = 1;
     if ( _roboNewAI )
     {
-        _roboConqDelay -= arg->frameTime;
+        // a co-op host's enemy: the conquer and defence waits run by difficulty (src/coop_difficulty_game.h)
+        _roboConqDelay -= CoopDifficultyGame::WaitStep(_world, _owner, arg->frameTime, &_coopWaitCarry[0]);
         if ( _roboConqDelay > 0 )
             v6 = 0;
     }
@@ -4412,7 +4576,7 @@ void NC_STACK_yparobo::AI_checkWorld(update_msg *arg)
     v6 = 1;
     if ( _roboNewAI )
     {
-        _roboEnemyDelay -= arg->frameTime;
+        _roboEnemyDelay -= CoopDifficultyGame::WaitStep(_world, _owner, arg->frameTime, &_coopWaitCarry[1]);
 
         if ( _roboEnemyDelay > 0 )
             v6 = 0;
@@ -4421,8 +4585,47 @@ void NC_STACK_yparobo::AI_checkWorld(update_msg *arg)
     if ( yparobo_func70__sub6__sub13() )
         v6 = 1;
 
+    // a co-op host's enemy station (src/coop_difficulty_game.h): the group that hurts it most and that nothing defends
+    // against yet, scanned at most every 250 ms; while its defence wait runs it looks again for such a group at most
+    // every 10 s (a look that finds nothing counts too; the dock still sends only once the wait has run out)
+    CoopDifficultyGame::Pick group;
+    const bool reopen = !v6 && _roboEpDefense && CoopDifficultyGame::ReopenDue(_world, this, _coopDefenceClock);
+    if ( _roboEpDefense && (v6 || reopen) )
+        group = CoopDifficultyGame::GroupDefence(_world, this, CoopDefended, false);
+    if ( reopen )
+    {
+        _coopDefenceClock = _world->_timeStamp;
+        if ( group.score > 0 )
+        {
+            CoopDifficultyGame::NoteGroup(_world, this, "looks again while its defence wait runs: hurt by", group.cmd, group.score);
+            v6 = 1;
+        }
+    }
+
     if ( _roboEpDefense && v6 )
     {
+        // a value that came from the group choice follows that group: it goes when the group no longer qualifies (its
+        // attacker dead, regrouped away, or already defended against), and the next group or the sweep takes its place
+        if ( _coopGroupCmd && _roboEnemyCommandID == _coopGroupCmd && group.cmd != _coopGroupCmd )
+        {
+#ifdef UA_TEST_HOOKS
+            CoopDifficultyGame::NoteGroup(_world, this, CoopDifficultyGame::WhyNot(this, CoopDefended, _coopGroupCmd), _coopGroupCmd,
+                                          _roboEnemyValue);
+#endif
+            _roboEnemyValue = 0;
+            _roboEnemyCommandID = 0;
+            _coopGroupCmd = 0;
+        }
+        if ( group.score > _roboEnemyValue )
+        {
+            if ( group.cmd != _coopGroupCmd )
+                CoopDifficultyGame::NoteGroup(_world, this, "chooses a defence against", group.cmd, group.score);
+            _roboEnemyValue = group.score;
+            _roboEnemyCommandID = group.cmd;
+            _roboEnemyTime = arg->gTime;
+            _roboEnemyCellID = group.cellY * _wrldSectors.x + group.cellX;
+            _coopGroupCmd = group.cmd;
+        }
         // one sixteenth of the enemy units per 60 fps frame (sub5 steps _roboEnemyDiv), so the
         // whole sweep takes the same real time at any frame rate (frame_rate.h)
         for (int n = FrameRate::Steps(_roboEnemyDivAcc, 1, arg->frameTime); n > 0; n--)
@@ -4446,6 +4649,17 @@ void NC_STACK_yparobo::AI_checkWorld(update_msg *arg)
                     _roboEnemyCellID = cellId.y * _wrldSectors.x + cellId.x;
                 }
             }
+        }
+        // an enemy next to the station keeps its priority (the sweep's value); when the group that hurts the station most
+        // is next to it too, that group is the one defended against
+        if ( group.score > 0 && group.adjacent && _roboEnemyValue >= AITune::g.DesireDefenseStationThreat &&
+             _roboEnemyCommandID != group.cmd )
+        {
+            CoopDifficultyGame::NoteGroup(_world, this, "has enemies next to it: of them it defends against", group.cmd, _roboEnemyValue,
+                                          _roboEnemyCommandID);
+            _roboEnemyCommandID = group.cmd;
+            _roboEnemyCellID = group.cellY * _wrldSectors.x + group.cellX;
+            _coopGroupCmd = group.cmd;
         }
         _roboState |= ROBOSTATE_READYDEFENSE;
     }
@@ -4772,12 +4986,19 @@ void NC_STACK_yparobo::AI_layer3(update_msg *arg)
         if ( _roboState & ROBOSTATE_MOVE )
             doBeamUpdate(arg->frameTime);
 
-        if ( !a4 || ! CollisionWithBact(arg->frameTime) )
+        // (a shared station that flies keeps over other stations and whatever lies ahead by itself, and the collision
+        // push stays off once it has flown: src/station_flight_game.h; every other station exactly as before)
+        if ( !a4 || StationFlightGame::InAir(this) || ! CollisionWithBact(arg->frameTime) )
         {
-            checkCollisions(arg->frameTime * 0.001);
+            if ( !StationFlightGame::Flown(this) )
+                checkCollisions(arg->frameTime * 0.001);
 
             if ( IsPlayerRobo() )
+            {
+                StationFlightGame::Update(this, arg);
+                StationTurnGame::Update(this, arg);   // (a guest at the helm while the player drives a unit)
                 wallow(arg);
+            }
             else
                 AI_doMove(arg);
 
@@ -4788,7 +5009,11 @@ void NC_STACK_yparobo::AI_layer3(update_msg *arg)
                 //doUserCommands(arg);
             }
 
-            if ( !IsPlayerRobo() )
+            bool runCommander = !IsPlayerRobo();
+#ifdef UA_TEST_HOOKS
+            runCommander = runCommander || Skirmish::PlayerBot(); // skirmish test runs: bot=1
+#endif
+            if ( runCommander )
             {
                 // Rebuild the influence layers on the 500 ms strategic
                 // tick (self-gated inside Update) before the desire scorers run.
@@ -4886,7 +5111,7 @@ void NC_STACK_yparobo::User_layer(update_msg *arg)
         if ( _roboState & ROBOSTATE_MOVE )
             doBeamUpdate(arg->frameTime);
 
-        if ( !a4 || !CollisionWithBact(arg->frameTime) )
+        if ( !a4 || StationFlightGame::InAir(this) || !CollisionWithBact(arg->frameTime) )
         {
             checkCommander();
             checkDanger();
@@ -4897,7 +5122,18 @@ void NC_STACK_yparobo::User_layer(update_msg *arg)
                 HandBrake(arg);
 
             //doUserCommands(arg);
-            yparobo_func71__sub0(arg);
+            if ( StationTurnGame::TakeSteer(this, arg->inpt->Sliders[0]) )
+            {
+                // steer turns the station (src/station_turn_game.h); the view stays put on it
+                const float steer = arg->inpt->Sliders[0];
+                arg->inpt->Sliders[0] = 0.0f;
+                yparobo_func71__sub0(arg);
+                arg->inpt->Sliders[0] = steer;
+            }
+            else
+                yparobo_func71__sub0(arg);
+            StationFlightGame::Update(this, arg);   // (a shared station that flies: src/station_flight_game.h)
+            StationTurnGame::Update(this, arg);
             wallow(arg);
 
             _viewer_rotation = _rotation;
@@ -4988,6 +5224,8 @@ void NC_STACK_yparobo::Die()
     {
         hdMsg.msgID = UAMSG_HOSTDIE;
         hdMsg.owner = _owner;
+        if ( _world->NetIsShared() )
+            hdMsg.msgCnt = _gid;   // shared station: which of the owner's stations died (src/net_shared.h)
 
         if (_killer)
             hdMsg.killer = _killer->_gid;
@@ -5007,6 +5245,9 @@ void NC_STACK_yparobo::Die()
                 _world->ypaworld_func177(&arg177); //Reown sectors for new owner
             }
         }
+
+        // the units dying with their station are nobody's kill in a shared session's tally (kill_credit_hooks.h)
+        KillCredit::CascadeBegin();
 
         for (World::RefBactList::iterator kdIt = _kidList.begin(); kdIt != _kidList.end();)
         {
@@ -5070,6 +5311,8 @@ void NC_STACK_yparobo::Die()
             node->setBACT_yourLastSeconds(a4);
         }
 
+        KillCredit::CascadeEnd();
+
         NC_STACK_ypabact *v20 = _world->getYW_userHostStation();
 
         if ( this == v20 )
@@ -5087,7 +5330,7 @@ void NC_STACK_yparobo::Die()
                 placeMessage(&arg134);
             }
         }
-        else
+        else if ( !_world->_disposingLevel ) // not while the level's units are being freed
         {
             robo_arg134 arg134;
             arg134.field_4 = 11;
@@ -5175,7 +5418,11 @@ void NC_STACK_yparobo::EnergyInteract(update_msg *arg)
 
         float v70 = v65 * v63 * v64 * arg176.field_4;
 
-        if ( IsPlayerRobo() )
+        bool playerEnergy = IsPlayerRobo();
+#ifdef UA_TEST_HOOKS
+        playerEnergy = playerEnergy && !Skirmish::PlayerBot(); // skirmish bot=1: the commander's energy rules
+#endif
+        if ( playerEnergy )
         {
             int v67 = 0;
 
@@ -5183,8 +5430,9 @@ void NC_STACK_yparobo::EnergyInteract(update_msg *arg)
 
             if ( _pSector->owner )
             {
+                // on an ally's sector the station neither drains nor recharges (energy stays per owner)
                 if ( _pSector->owner != _owner )
-                    v68 = -v68;
+                    v68 = Relations::Allied(_owner, _pSector->owner) ? 0.0 : -v68;
             }
             else
             {
@@ -5317,13 +5565,16 @@ void NC_STACK_yparobo::EnergyInteract(update_msg *arg)
         {
             _roboEnergyReloadPS = v65 * v64 / 7000.0;
             float v71 = v70 / 7000.0;
-            if ( _owner == _pSector->owner )
+            // own sector: recharge; enemy or neutral: drain; an ally's sector: neither
+            const int stance = Relations::Stance(_owner, _pSector->owner);
+            if ( stance > 0 )
             {
+                v71 = CoopDifficultyGame::StationGain(_world, _owner, v71);   // a co-op host's enemy: by difficulty
                 _roboBuildSpare += v71 * 0.15;
                 _roboVehicleSpare += v71 * 0.7;
                 _energy += v71 * 0.7;
             }
-            else
+            else if ( stance < 0 )
             {
                 _energy -= v71;
             }
@@ -5382,6 +5633,16 @@ void NC_STACK_yparobo::EnergyInteract(update_msg *arg)
 void NC_STACK_yparobo::Renew()
 {
     NC_STACK_ypabact::Renew();
+
+    // a co-op host's enemy (src/coop_difficulty_game.h): nothing of a station this object was before
+    _coopWaitCarry[0] = _coopWaitCarry[1] = 0;
+    _coopDefenceClock = -100000;
+    _coopGroupCmd = 0;
+    _coopDutyCmd = 0;
+    _coopScanAt = -100000;
+    _coopPickScore = -1;
+    _coopPickCmd = 0;
+    _coopPickAdj = false;
 
     _roboRadarValue = 0;
     _roboEnemyValue = 0;
@@ -5903,16 +6164,33 @@ int NC_STACK_yparobo::yparobo_func134__sub1(robo_arg134 *arg)
 
 int NC_STACK_yparobo::placeMessage(robo_arg134 *arg)
 {
+#ifdef UA_TEST_HOOKS
+    if ( arg->field_4 == 6 && Relations::Allied(_owner, arg->field_8) ) // message 6 "enemy station found", field_8 its owner
+        Skirmish::NoteForbidden(Skirmish::F_ENEMY_REPORT, this, arg->field_8);
+#endif
+    // a shared station's guest: its own copy of the station places nothing; the host's messages come instead
+    if ( CoopTactical::g_guestStation && CoopTactical::GuestDropsLocalEvent(this) )
+        return 0;
+
     if ( arg->unit && arg->unit->_bact_type == BACT_TYPES_GUN && arg->field_4 != 7 && arg->field_4 != 19 && arg->field_4 != 6 )
         return 0;
 
     if ( !yparobo_func134__sub1(arg) )
         return 0;
 
+    if ( CoopTactical::g_on )
+        CoopTactical::HostStationEvent(this, arg);   // a shared host: every guest in the mission gets this message
+
+    return ShowStationMessage(arg);
+}
+
+int NC_STACK_yparobo::ShowStationMessage(robo_arg134 *arg, bool logOnly)
+{
     yw_arg159 v8;
+    v8.logOnly = logOnly;
     v8.Priority = arg->field_14;
     v8.unit = arg->unit;
-    v8.MsgID = arg->field_4;
+    v8.MsgID = logOnly ? 0 : arg->field_4;
     
     switch ( arg->field_4 )
     {
@@ -5967,7 +6245,27 @@ int NC_STACK_yparobo::placeMessage(robo_arg134 *arg)
     default:
         break;
     }
-    
+
+    // a quiet message that is normally only spoken: a line of its own for the log (a shared guest's late report)
+    if ( logOnly && v8.txt.empty() )
+    {
+        switch ( arg->field_4 )
+        {
+        case 1: case 3: case 4: case 5:
+            v8.txt = Locale::Text::Advanced(Locale::ADV_TAC_QUIET_ENEMY_DOWN);
+            break;
+        case 7: case 9: case 19:
+            v8.txt = Locale::Text::Advanced(Locale::ADV_TAC_QUIET_CONTACT);
+            break;
+        case 8:
+            v8.txt = Locale::Text::Advanced(Locale::ADV_TAC_QUIET_UNIT_LOST);
+            break;
+        default:
+            v8.txt = Locale::Text::Advanced(Locale::ADV_TAC_QUIET_REPORT);
+            break;
+        }
+    }
+
     _world->ypaworld_func159(&v8);
 
     return 1;
@@ -5976,6 +6274,11 @@ int NC_STACK_yparobo::placeMessage(robo_arg134 *arg)
 
 void NC_STACK_yparobo::ypabact_func65__sub0()
 {
+    // a shared station that flies over the open gate (or still brakes on it) is not going through it: it has to stop
+    // there (src/station_flight_game.h)
+    if ( !_beam_time && !StationFlightGame::GateMayTake(this) )
+        return;
+
     if ( _beam_time )
     {
         if ( _clock - _beam_time > 2000 )
@@ -6000,14 +6303,21 @@ void NC_STACK_yparobo::ypabact_func65__sub0()
                 _position = _old_pos;
                 _roboYPos = _old_pos.y;
 
-                // a practice replay keeps the won end state of the real win (save_safety.h)
-                if ( SaveSafety::EndRules(_world->_practiceReplay, true, false, false).writeWonState &&
-                     !_world->SaveGame( fmt::sprintf("save:%s/%d.fin", _world->_GameShell->UserName, _world->_levelInfo.LevelID) ) )
-                    ypa_log_out("Warning, final sgm save error\n");
+                // a practice replay keeps the won end state of the real win (save_safety.h); a co-op host's first win in
+                // another campaign needs its profile folder there first (src/coop_page.h)
+                CoopPage::PrepareWinFolder(_world);
+                if ( SaveSafety::EndRules(_world->_practiceReplay, true, false, false).writeWonState )
+                {
+                    const bool wonState = _world->SaveGame( fmt::sprintf("save:%s/%d.fin", _world->_GameShell->UserName, _world->_levelInfo.LevelID) );
+                    if ( !wonState )
+                        ypa_log_out("Warning, final sgm save error\n");
+                    CoopPage::NoteWonState(_world, wonState);
+                }
 
                 _position = tt;
 
-                if ( _world->_GameShell )
+                // (a co-op host keeps the player's own single-player restart file: src/coop_page.h)
+                if ( _world->_GameShell && !CoopPage::KeepsRestartFile() )
                     uaDeleteFile( fmt::sprintf("save:%s/%d.rst", _world->_GameShell->UserName, _world->_levelInfo.LevelID) );
                 
                 _status_flg |= BACT_STFLAG_CLEAN;
@@ -6019,6 +6329,11 @@ void NC_STACK_yparobo::ypabact_func65__sub0()
     }
     else
     {
+        // a station that flew here: the won state is saved from where it took off, as a beam's is from where it came
+        // from (never from a gate: a mission played again would end at once)
+        vec3d takeOff;
+        if ( StationFlightGame::SavePlace(this, &takeOff) )
+            _old_pos = takeOff;
 
         _position = World::SectorIDToCenterPos3( _cellId );
 
@@ -6092,8 +6407,10 @@ void NC_STACK_yparobo::setROBO_proto(World::TRoboProto *proto)
 
     _roboGuns = proto->guns;
     
+    int mountIndex = 0;
     for (World::TRoboGun &gun : _roboGuns)
     {
+        const int thisMount = mountIndex++;
         ypaworld_arg146 gun_req;
 
         gun_req.pos = _position + _rotation.Transpose().Transform(gun.pos);
@@ -6112,6 +6429,7 @@ void NC_STACK_yparobo::setROBO_proto(World::TRoboProto *proto)
                 gungun->ypagun_func128(gun.dir, false);
 
                 gungun->setGUN_roboGun(1);
+                gungun->_roboMount = thisMount;
             }
 
             gun_obj->_owner = _owner;

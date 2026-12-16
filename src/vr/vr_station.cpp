@@ -32,6 +32,7 @@
 #include "../yw_internal.h"
 #include "../ypabact.h"
 #include "../yparobo.h"
+#include "../station_flight_game.h"
 
 extern bzd bzda;               // yw_game_ui.cpp: the bottom bar
 extern tehMap robo_map;         // yw_game_ui.cpp: the 2D map window
@@ -624,7 +625,9 @@ void Gameplay(NC_STACK_ypaworld *yw)
         if (st != g_pvStatus || cost / 100 != g_pvCost / 100 || g_pvEvCx != g_pvCx || g_pvEvCy != g_pvCy)
         {
             char buf[96];
-            if (st == BEAM_OK)
+            if (StationFlightGame::Flies()) // a shared mission on Flies: the station flies there, free (src/station_flight_game.h)
+                snprintf(buf, sizeof(buf), "FLY TO %d,%d: %s", g_pvCx, g_pvCy, FlightCheckText(st));
+            else if (st == BEAM_OK)
                 snprintf(buf, sizeof(buf), "BEAM TO %d,%d: COST %d", g_pvCx, g_pvCy, cost / 100);
             else
                 snprintf(buf, sizeof(buf), "BEAM TO %d,%d: %s", g_pvCx, g_pvCy, BeamCheckText(st));
@@ -678,6 +681,20 @@ void WorldHook(NC_STACK_ypaworld *yw)
     g_moveBefore = robo->_roboEnergyMove;
     int cost = 0;
     const int st = RunBeam(yw, g_qCx, g_qCy, true, &cost);
+    if (StationFlightGame::Flies())
+    {
+        // a shared mission on Flies: the order flies the station (the host simulates it); no beam to follow here
+        char buf[96];
+        if (st == BEAM_OK && yw->_updateMessage.user_action == World::DOACTION_10)
+            snprintf(buf, sizeof(buf), "STATION FLYING TO %d,%d", g_qCx, g_qCy);
+        else
+            snprintf(buf, sizeof(buf), "FLIGHT REFUSED: %s", FlightCheckText(st));
+        Ticker(yw, buf);
+        Notice(buf, st == BEAM_OK ? 1 : 2);
+        fprintf(stderr, "UAVR station: flight to sector %d,%d: %s\n", g_qCx, g_qCy, buf);
+        g_bs = B_IDLE;
+        return;
+    }
     if (st != BEAM_OK || yw->_updateMessage.user_action != World::DOACTION_10)
     {
         char buf[96];
@@ -900,6 +917,19 @@ void ConfirmBeam(int cx, int cy)
 }
 
 bool Beaming() { return g_bs != B_IDLE || g_fadeT0 != 0; }
+
+// the same checks' answer for a flight (Flies): too close, the landing site, the station busy
+const char *FlightCheckText(int st)
+{
+    switch (st)
+    {
+    case BEAM_OK: return "OK, FREE";
+    case BEAM_TOOCLOSE: return "TOO CLOSE";
+    case BEAM_ENEMYHOST: return "LANDING SITE TAKEN";
+    case BEAM_BUSY: return "STATION BUSY";
+    default: return "STATION BUSY";
+    }
+}
 
 const char *BeamCheckText(int st)
 {

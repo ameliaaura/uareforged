@@ -23,18 +23,51 @@ int ZNDSingle::_RecvThread(void *data)
 
         while (!_this->threadsEnd)
         {
-            int numrecv = SDLNet_UDP_RecvV(_this->sock, inpkt);
+            uint32_t local[ZNDNET_TUNE_MAXPKTS] = {0};
+            int numrecv = _this->sockIo.Attached() ? _this->sockIo.RecvV(inpkt, local) : SDLNet_UDP_RecvV(_this->sock, inpkt);
 
             if (numrecv > 0)
             {
                 for(int i = 0; i < numrecv; i++)
                 {
-                    InRawPkt *pkt = new InRawPkt(inpkt[i]);
-                    _this->Recv_PushInRaw(pkt);
+                    const NetAddr from = FromIPaddress(inpkt[i]->address);
+#ifdef UA_TEST_HOOKS
+                    if ( _this->testDeafKey && AddrPortKey(from) == _this->testDeafKey )
+                        continue;
+                    if ( _this->rendezvous.TestRouterDrops(from) )
+                        continue;
+#endif
+                    // a STUN answer to this socket's probe, or a punch datagram: taken by the rendezvous, never passed on
+                    if ( _this->RendezvousTap(from, inpkt[i]) )
+                        continue;
+                    // a question from the home network to this co-op host (src/lan_find_net.h): answered here, never passed on
+                    if ( _this->ForeignTake(from, inpkt[i]) )
+                        continue;
+                    _this->RecvTake(inpkt[i], from, NetAddr::V4Net(local[i], 0));
                 }
-
-                SDL_Delay( ZNDNET_TUNE_MAXDELAY - ( ZNDNET_TUNE_MAXDELAY * numrecv / ZNDNET_TUNE_MAXPKTS ) );
             }
+
+            // the IPv6 socket, read the same way after the IPv4 one (its packets were copied: the slots are free again)
+            int numrecv6 = 0;
+            if ( _this->sock6.Opened() )
+            {
+                NetAddr from6[ZNDNET_TUNE_MAXPKTS], local6[ZNDNET_TUNE_MAXPKTS];
+                numrecv6 = _this->sock6.RecvV(inpkt, from6, local6);
+                for (int i = 0; i < numrecv6; i++)
+                {
+#ifdef UA_TEST_HOOKS
+                    if ( _this->testV6Deaf || (_this->testDeafKey && AddrPortKey(from6[i]) == _this->testDeafKey) )
+                        continue;
+                    if ( _this->rendezvous.TestRouterDrops(from6[i]) )
+                        continue;
+#endif
+                    _this->RecvTake6(inpkt[i], from6[i], local6[i]);
+                }
+            }
+
+            const int got = (numrecv > 0 ? numrecv : 0) + (numrecv6 > 0 ? numrecv6 : 0);
+            if (got > 0)
+                SDL_Delay( got >= ZNDNET_TUNE_MAXPKTS ? 0 : ZNDNET_TUNE_MAXDELAY - ( ZNDNET_TUNE_MAXDELAY * got / ZNDNET_TUNE_MAXPKTS ) );
             else
                 SDL_Delay(ZNDNET_TUNE_MAXDELAY);
         }
@@ -73,13 +106,23 @@ int ZNDSingle::_SendThread(void *data)
             if (_this->threadsEnd)
                 lastloop = true;
 
+            size_t pending = 0;
+
             if (SDL_LockMutex(_this->sendModifyMutex) == 0)
             {
-                SendingList::iterator it = _this->sendPktList.begin();
+                _this->Send_TakeNew();
+                SendingList::iterator it = _this->sendWork.begin();
                 size_t sendedBytes = 0;
 
-                while(it != _this->sendPktList.end() && (!_this->threadsEnd || lastloop))
+                while (!_this->threadsEnd || lastloop)
                 {
+                    if (it == _this->sendWork.end())
+                    {
+                        it = _this->Send_TakeNew();   // what came in while this list was sent, in this same pass
+                        if (it == _this->sendWork.end())
+                            break;
+                    }
+
                     if (sendedBytes >= ZNDNET_TUNE_SEND_MAXDATA)
                     {
                         sendedBytes = 0;
@@ -87,6 +130,7 @@ int ZNDSingle::_SendThread(void *data)
                     }
 
                     SendingData* dta = (*it);
+                    const NetAddr to = dta->addr.addr;   // (dta may be handed to the confirm queue before its datagram leaves)
 
                     if (lastloop) //Skip not system packets
                     {
@@ -102,15 +146,11 @@ int ZNDSingle::_SendThread(void *data)
                         if ( PrepareOutPacket(*dta, pkt) == 1 )
                         {
                             sendedBytes += pkt.len;
-                            SDLNet_UDP_Send(_this->sock, -1, &pkt);
+                            _this->NoteSendResult( _this->SockSend(&pkt, to), to );
                         }
 
-                        if ( SDL_LockMutex(_this->sendPktListMutex) == 0 )
-                        {
-                            delete dta;
-                            it = _this->sendPktList.erase(it);
-                            SDL_UnlockMutex(_this->sendPktListMutex);
-                        }
+                        delete dta;
+                        it = _this->sendWork.erase(it);
                     }
                     else
                     {
@@ -131,27 +171,21 @@ int ZNDSingle::_SendThread(void *data)
                             if ( res != 0 )
                             {
                                 sendedBytes += pkt.len;
-                                SDLNet_UDP_Send(_this->sock, -1, &pkt);
 
                                 if (res == 1) //All data send
                                 {
-                                    if ( SDL_LockMutex(_this->sendPktListMutex) == 0 )
-                                    {
-                                        it = _this->sendPktList.erase(it);
-                                        SDL_UnlockMutex(_this->sendPktListMutex);
-                                    }
+                                    it = _this->sendWork.erase(it);
 
-                                    if (dta->flags & PKT_FLAG_GARANT)
+                                    // a guaranteed message waits for its receipt from before its last datagram leaves (a receipt that
+                                    // comes back at once finds it); this thread does not touch it after that (the datagram is a copy)
+                                    if ( (dta->flags & PKT_FLAG_GARANT) && dta->tr_cnt )
                                     {
-                                        if (dta->tr_cnt)
+                                        dta->timeout = TIMEOUT_GARANT + _this->ttime.GetTicks();
+
+                                        if ( SDL_LockMutex(_this->confirmQueueMutex) == 0 )
                                         {
-                                            dta->timeout = TIMEOUT_GARANT + _this->ttime.GetTicks();
-
-                                            if ( SDL_LockMutex(_this->confirmQueueMutex) == 0 )
-                                            {
-                                                _this->confirmQueue.push_back(dta);
-                                                SDL_UnlockMutex(_this->confirmQueueMutex);
-                                            }
+                                            _this->confirmQueue.push_back(dta);
+                                            SDL_UnlockMutex(_this->confirmQueueMutex);
                                         }
                                         else
                                             delete dta;
@@ -163,16 +197,13 @@ int ZNDSingle::_SendThread(void *data)
                                 {
                                     it++;
                                 }
+
+                                _this->NoteSendResult( _this->SockSend(&pkt, to), to );
                             }
                             else
                             {
-                                if ( SDL_LockMutex(_this->sendPktListMutex)  == 0 )
-                                {
-                                    it = _this->sendPktList.erase(it);
-                                    SDL_UnlockMutex(_this->sendPktListMutex);
-
-                                    delete dta;
-                                }
+                                it = _this->sendWork.erase(it);
+                                delete dta;
                             }
                         }
                         else
@@ -181,17 +212,19 @@ int ZNDSingle::_SendThread(void *data)
                     }
                 }
 
+                _this->Send_TakeNew();
+                pending = _this->sendWork.size();
                 SDL_UnlockMutex(_this->sendModifyMutex);
             }
 
             loop++;
 
-            if (_this->sendPktList.size())
+            if (pending)
             {
-                if ( _this->sendPktList.size() > ZNDNET_TUNE_MAXPKTS)
+                if ( pending > ZNDNET_TUNE_MAXPKTS)
                     SDL_Delay( 0 );
                 else
-                    SDL_Delay( ZNDNET_TUNE_MAXDELAY - (ZNDNET_TUNE_MAXDELAY * _this->sendPktList.size() / ZNDNET_TUNE_MAXPKTS));
+                    SDL_Delay( ZNDNET_TUNE_MAXDELAY - (ZNDNET_TUNE_MAXDELAY * pending / ZNDNET_TUNE_MAXPKTS));
             }
             else
                 SDL_Delay(ZNDNET_TUNE_MAXDELAY);
@@ -231,10 +264,8 @@ int ZNDSingle::_UpdateThread(void *data)
                         _this->ProcessSystemPkt(pkt);
                     else
                     {
-                        if (pkt->flags & PKT_FLAG_GARANT)
-                            _this->SendDelivered(pkt->seqid, pkt->addr);
-
-                        _this->ProcessRegularPkt(pkt);
+                        if (_this->Recv_Accept(pkt))   // (acknowledged; a repeat of a delivered message goes no further)
+                            _this->ProcessRegularPkt(pkt);
                     }
 
                     delete pkt;
@@ -248,6 +279,8 @@ int ZNDSingle::_UpdateThread(void *data)
             _this->InterprocessUpdate();
             SDL_UnlockMutex(_this->eSyncMutex);
         }
+
+        _this->RendezvousSend();   // a probe's STUN requests, a punch's datagrams (src/netlib/rendezvous.h)
 
         if (pktsRecv > ZNDNET_TUNE_MAXPKTS)
             SDL_Delay(1);
@@ -268,7 +301,9 @@ int ZNDSingle::_UpdateThread(void *data)
     _this->Pending_Clear();
     _this->Recv_Clear();
 
+    _this->sockIo.Detach();
     SDLNet_UDP_Close(_this->sock);
+    _this->sock6.Close();
 
     return 0;
 }

@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <list>
+#include <functional>
 #include <string>
 
 // Keeping the player's progress safe. No game headers, so tests/save_safety_test.cpp
@@ -26,6 +27,7 @@ enum WriteStage
     WS_WRITE,               // writing the temp file failed (full disk ...)
     WS_SYNC,                // flushing / syncing the temp file failed
     WS_RENAME,              // putting it in place failed (file in use ...)
+    WS_VERIFY,              // the synced temp file did not read back as written: not put in place
 };
 struct WriteResult
 {
@@ -45,6 +47,10 @@ WriteResult WriteSaveEx(const std::string &path, const std::string &data);
 // privateFile: the new file is readable and writable by its owner only (0600 on Mac/Linux, set on the temp file before
 // any data is written, also when an existing file is replaced). Windows: no change (the folder's inherited ACL).
 WriteResult WriteSaveEx(const std::string &path, const std::string &data, bool privateFile);
+// verify: called with the synced, closed temp file's path before it is put in place; false keeps the old file as it
+// was (the temp file is removed, stage WS_VERIFY)
+WriteResult WriteSaveEx(const std::string &path, const std::string &data, bool privateFile,
+                        const std::function<bool(const std::string &tmpPath)> &verify);
 inline bool WriteSave(const std::string &path, const std::string &data) { return WriteSaveEx(path, data).Ok(); }
 
 // tests only: make the next WriteSaveEx fail at these steps (bits; TF_NONE clears)
@@ -62,6 +68,31 @@ std::list<std::string> SplitLines(const std::string &text);
 // Does a file name end with a save extension (.sgm .rst .fin .def, any case)? Leftover
 // temp files ("0.sgm.tmpXXXX") do not (Save As copies only real save files).
 bool IsSaveFileName(const std::string &name);
+
+// ---- deleting one save the player chose to delete ----
+// May the file at diskPath be deleted as the save called `name`? Only a plain file (not a folder, a link or anything
+// else) whose own name is `name` (letter case aside, as the game's file layer matches names). Nothing is deleted here:
+// the caller deletes exactly that one file, and only on RC_OK.
+enum RemoveCheck
+{
+    RC_OK = 0,
+    RC_MISSING,      // nothing there
+    RC_NOT_FILE,     // a folder, a link or something else: never deleted
+    RC_OTHER_NAME,   // the path does not end in `name`: never deleted
+};
+RemoveCheck CheckRemovable(const std::string &diskPath, const std::string &name);
+const char *RemoveCheckName(RemoveCheck c);
+// Deletes one save with `remove` (true = deleted); `afterRemoved` runs only then, after it. What depends on the file
+// being gone (such as no longer offering it as the chosen save) stays as it is when the delete fails.
+bool RemoveThen(const std::function<bool()> &remove, const std::function<void()> &afterRemoved);
+
+// The delete key on a save of a list: the first press asks, a second separate press on the same save deletes it, any
+// other key gives up the question. A held key's auto-repeat is not a press: it neither deletes nor gives up.
+// asked = the save asked about (0 = none); level = the selected save (0 = none that can be deleted);
+// deleteKey = Delete, Backspace or the controller's X this frame; repeat = that key is an auto-repeat;
+// otherKey = any other key or button this frame.
+enum DeleteKeyStep { DK_NONE = 0, DK_ASK, DK_DELETE, DK_GIVE_UP };
+DeleteKeyStep DeleteKey(int asked, int level, bool deleteKey, bool repeat, bool otherKey);
 
 // ---- on-screen notice after a failed save ----
 static const uint32_t kNoticeMs = 10000;   // how long the notice stays up

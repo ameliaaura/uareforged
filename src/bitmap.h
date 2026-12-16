@@ -103,6 +103,9 @@ namespace HDTex
     // <name>_<w>x<h>_<fnv1a>.png - content-addressed, see bitmap.cpp for why.
     std::string UiFileName(const std::string &rsrcName, SDL_Surface *s);
     bool FileExists(const std::string &path);
+    // A pack path as the log shows it: its last part only (a file name, or a folder's own name), never the folders
+    // above it, which can hold the player's account name (UA_UI_DIR is an absolute path in the launchers).
+    std::string LogName(const std::string &path);
     void MakeDir(const std::string &path);
 
     bool UiDumpEnabled();
@@ -124,6 +127,10 @@ namespace HDTex
     // The Reforged menu style's title picture (src/title_picture.h) is composed at load and the title buttons
     // are spaced evenly: true at UI >= 2 with STYLE MODERN unless UA_TITLELOOK=0 (never on the Quest). Read once (logs which).
     bool TitlePictureOn();
+    // CONTINUE changes the button layout. Only a picture with baked
+    // panel slots needs to be composed again after a change.
+    void SetTitleContinueRows(bool on);
+    bool TitleContinueRows();
     // Background-picture twin directories to search, best first, for this run's
     // UI level/style (empty below UI 2). Each holds art_<w>x<h>_<fnv1a>.png.
     const std::vector<std::string> &UiArtDirs();

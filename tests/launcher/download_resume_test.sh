@@ -51,8 +51,9 @@ for i in $(seq 50); do curl -s -o /dev/null "$U/ok/game.zip" -r 0-1023 && break;
 fetch() {
     local c=$1 url=$2 name=$3 bytes=$4 sum=$5; shift 5
     mkdir -p "$T/sup-$c"
-    env -i PATH="$TPATH" HOME="$T" APP="$APP" UA_PACK_NOUI=1 UA_DL_WAITS="${WAITS:-0 0 0 0}" UA_DL_STALL_SECS=3 "$@" /bin/bash -c "
+    ${FETCH_WRAP:-} env -i PATH="$TPATH" HOME="$T" APP="$APP" UA_PACK_NOUI=1 UA_DL_WAITS="${WAITS:-0 0 0 0}" UA_DL_STALL_SECS=3 "$@" /bin/bash -c "
         SUPPORT=\"\$1\"; PACK=\"\$SUPPORT/reforge-pack\"; GAME=''
+        echo \$\$ > \"\$SUPPORT/../$c.pid\"
         $SRC
         dl_status() { printf '%s\t%s\n' \"\$1\" \"\$2\" >> \"\$SUPPORT/../$c.status\"; }
         DL_DIR=\"\$SUPPORT/dl\"; mkdir -p \"\$DL_DIR\"; UI_DIR=\"\$DL_DIR\"
@@ -173,6 +174,60 @@ fetch ver3 "$U/ok/part1.zip" part1.zip 1500000 "$(sha "$FILES/part1.zip")"
 if grep -q 'another version' "$T/ver3.log" && [ "$(sha "$(got ver3 part1.zip)" 2>/dev/null)" = "$(sha "$FILES/part1.zip")" ]; then
     ok "partial for another file size: discarded, file right"
 else bad "partial for another file size" "$T/ver3.log"; fi
+
+# --- 12b. the launcher is told to stop half way: SIGTERM to the launcher process alone (as the system does when it
+# quits the app) or Ctrl-C in the terminal it was started from (SIGINT to its whole process group). The
+# download stops with it (no curl left writing), the partial download stays as it was and the next start carries on
+# from it. Both ways a download runs: curl writing the file, and curl | head (pack updates).
+# Ctrl-C: the launcher runs in a process group of its own with SIGINT at its default, as in a terminal (a background
+# job of this script would start with SIGINT ignored, and bash cannot trap a signal ignored at its start).
+cat > "$T/ctrlc.py" <<'EOF2'
+import os, signal, sys
+os.setpgid(0, 0); signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])
+EOF2
+term_case() { # term_case <case> <TERM|HUP|INT> [env ...]
+    local c=$1 sig=$2 want; shift 2
+    case $sig in TERM) want=143 ;; HUP) want=129 ;; INT) want=130 ;; esac
+    if [ "$sig" = INT ]; then
+        ( FETCH_WRAP="python3 -I $T/ctrlc.py" fetch "$c" "$U/slow/game.zip" game.zip 3000000 "$GSUM" "$@" ) 2>/dev/null &
+    else ( fetch "$c" "$U/slow/game.zip" game.zip 3000000 "$GSUM" "$@" ) 2>/dev/null & fi
+    local FP=$!
+    for i in $(seq 100); do [ "$(size "$(part "$c" game.zip)" 2>/dev/null || echo 0)" -gt 600000 ] && break; sleep 0.1; done
+    local lp; lp="$(cat "$T/$c.pid" 2>/dev/null)"
+    if [ "$sig" = INT ]; then [ -n "$lp" ] && kill -INT -- "-$lp"   # Ctrl-C: the whole process group, curl included
+    else [ -n "$lp" ] && kill -"$sig" "$lp"; fi
+    local gone=0
+    for i in $(seq 40); do kill -0 "$lp" 2>/dev/null || { gone=1; break; }; sleep 0.1; done
+    wait $FP 2>/dev/null; local st=$?
+    sleep 1   # a writer left behind would add to the partial file in this second
+    local left; left="$(pgrep -f "curl.*$U/slow/game.zip" | tr '\n' ' ')"
+    local h1 h2; h1=$(size "$(part "$c" game.zip)" 2>/dev/null || echo 0); sleep 1; h2=$(size "$(part "$c" game.zip)" 2>/dev/null || echo 0)
+    [ -n "$left" ] && kill $left 2>/dev/null   # (so a failure here does not spoil the cases after it)
+    if [ "$gone" = 1 ] && [ "$st" = "$want" ] && [ -z "$left" ] && [ "$h1" -gt 0 ] && [ "$h1" = "$h2" ] && grep -q "told to stop ($sig)" "$T/$c.log"; then
+        ok "SIG$sig to the launcher ($c): it ended by the signal, its curl stopped with it, partial kept at $h1 bytes"
+    else bad "SIG$sig to the launcher ($c): ended=$gone status=$st (want $want) curl left=[${left}] partial $h1 -> $h2" "$T/$c.log"; fi
+    fetch "$c" "$U/ok/game.zip" game.zip 3000000 "$GSUM" "$@"
+    local start; start=$(grep '^ok game.zip range=[1-9]' "$T/server.log" | tail -1 | sed 's/.*range=\([0-9]*\).*/\1/')
+    if [ "${start:-0}" = "$h2" ] && [ "$(sha "$(got "$c" game.zip)" 2>/dev/null)" = "$GSUM" ] && grep -q 'carrying on from' "$T/$c.log"; then
+        ok "after SIG$sig ($c): the next start carried on from $h2 bytes (Range start $start), file right"
+    else bad "after SIG$sig ($c): Range start ${start:-none}, partial $h2" "$T/$c.log"; fi
+}
+term_case term TERM
+term_case termcap TERM DL_STREAMCAP=1
+term_case intr INT
+term_case intrcap INT DL_STREAMCAP=1
+# Ctrl-C when no download runs (here: after one has ended) ends the launcher at once, as before: no trap is left
+mkdir -p "$T/sup-intidle"
+python3 -I "$T/ctrlc.py" env -i PATH="$TPATH" HOME="$T" APP="$APP" /bin/bash -c "
+    SUPPORT=\"\$1\"; echo \$\$ > \"\$SUPPORT/../intidle.pid\"
+    $SRC
+    DL_DIR=\"\$SUPPORT\"; UI_DIR=\"\$SUPPORT\"; sleep 0.3 & dl_wait \$!; echo \"job done rc=\$?\"; sleep 30; echo 'still here'
+" _ "$T/sup-intidle" > "$T/intidle.log" 2>&1 & IP=$!
+for i in $(seq 50); do grep -q 'job done' "$T/intidle.log" 2>/dev/null && break; sleep 0.1; done
+kill -INT -- "-$(cat "$T/intidle.pid")"; t0=$SECONDS; wait $IP; st=$?
+if [ "$st" = 130 ] && [ $((SECONDS - t0)) -lt 5 ] && grep -q 'job done rc=0' "$T/intidle.log" \
+   && ! grep -q 'told to stop\|still here' "$T/intidle.log"; then ok "Ctrl-C with no download running: the launcher ends at once (130), as before"
+else bad "Ctrl-C with no download running: status $st" "$T/intidle.log"; fi
 
 # --- 13. game_get: the connection keeps failing -> "Try again" (carries on) -> game downloaded
 # flaky6: 5 empty tries (first run gives up), Try again, 1 more empty, then drops every 30 % (carries on)

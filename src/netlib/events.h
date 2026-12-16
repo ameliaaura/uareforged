@@ -1,6 +1,7 @@
 #ifndef ZNDNET_EVENT_H_INCLUDED
 #define ZNDNET_EVENT_H_INCLUDED
 
+#include <cstring>
 #include <list>
 
 namespace ZNDNet

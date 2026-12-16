@@ -2,7 +2,7 @@
 
 The Windows build (64-bit, Windows 10 1803+ and 11) is cross-compiled on a Mac:
 
-    brew install mingw-w64 makensis cmake
+    brew install mingw-w64 makensis cmake zstd sevenzip nasm
     packaging/windows/build-windows.sh            # all: engine, stage, installer, zip
     packaging/windows/build-windows.sh engine     # or one step: deps | engine | stage | installer | zip
 
@@ -15,8 +15,33 @@ A native Windows build environment (MSYS2 on Windows) is not set up yet; contrib
 
 ## Dependencies
 `packaging/windows/fetch-deps.py` builds a sysroot from MSYS2 `ucrt64` binary packages (SDL2 and its add-ons,
-OpenAL Soft, Lua, Ogg/Vorbis) and the BtbN LGPL shared build of FFmpeg 8.1. Set `UA_WIN_DEPS=<dir>` to reuse one.
+OpenAL Soft, Lua, Ogg/Vorbis) and FFmpeg 8.1.2, which it builds from the release source. Set `UA_WIN_DEPS=<dir>`
+to reuse one.
+Every download is checked against a SHA-256 kept in this repository, and a mismatch stops the build:
+- MSYS2: `packaging/windows/msys2.lock` lists the exact package files and their SHA-256. The build installs those
+  files only and never reads the (unsigned) package database, so a changed, missing or unlisted package stops it.
+  To move to newer packages on purpose, run `python3 packaging/windows/fetch-deps.py --update-lock <dir>`, review
+  the diff (versions, added or dropped packages) and commit it. The lock holds the package set the 0.8 releases
+  were built with (SDL2 2.32.10). The current MSYS2 database resolves SDL2 to sdl2-compat on SDL3, which the
+  engine does not build against yet, so an update needs a full Windows build and test before it is committed.
+- FFmpeg: the source the Mac and Linux builds use (`FFMPEG_URL`, `FFMPEG_SHA256`), built with the same feature options
+  (`FFMPEG_FEATURES`: decode only, zlib, no external libraries, LGPL 2.1) as shared DLLs (`avcodec-62.dll` ...) with
+  the MinGW-w64 cross compiler and `nasm` (`FFMPEG_TARGET`). The test `tests/packaging/windows_fetch_test.py` fails
+  when the features differ from the Mac or Linux configure line, or when an option brings in an external library,
+  the GPL, LGPL v3 or non-free code; the build stops on such an option too. It uses every core
+  (`UA_DEPS_JOBS=<n>` to limit it). The licence text and a record of the source and configure line go to
+  `sysroot/share/ffmpeg-8.1.2/`; the package ships the text as `licenses/ffmpeg-8.1.2-LGPL-2.1.txt` and the source,
+  its SHA-256 and the configure line in `licenses/THIRD-PARTY.txt` and `SOURCE.txt`.
+Downloads time out (20 s to connect, a transfer stalled below 1 KiB/s for 60 s, 30 min in all) and are tried four
+times with a growing pause; a partial or mismatching file never reaches the cache. The sysroot records which lock,
+FFmpeg source and configure line it was built from (`sysroot/.deps-stamp`); `build-windows.sh` builds it again when
+they change.
+Extraction finishes before the previous sysroot is replaced.
 The build walks the engine's DLL imports and stops if anything outside the bundle is not a Windows system DLL.
+It also stops when an FFmpeg DLL imports anything but Windows, the other FFmpeg DLLs, `zlib1.dll`,
+`libwinpthread-1.dll` or `libgcc_s_seh-1.dll`, when the configuration string built into one names an external
+library, GPL, LGPL v3 or non-free option or differs from the record, and when the cross compiler's MinGW-w64 runtime
+is not the release whose notices ship (`packaging/windows/licenses/mingw-w64`, see the README there).
 `licenses/THIRD-PARTY.txt` lists which package each bundled DLL comes from.
 
 ## Engine changes for Windows

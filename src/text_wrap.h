@@ -77,6 +77,68 @@ std::pair<std::string, std::string> WrapTwoLines(const std::string &a, const std
     return std::make_pair(Trim(all.substr(0, best)), Trim(all.substr(best + 1)));
 }
 
+// A message the .lng writes as fixed lines, made one paragraph for WrapLines. A line break becomes a space,
+// except after a word broken with a hyphen for the 1998 layout ("Fahr- \zeugsteuerung", German tips): before a
+// small letter the hyphen goes and the word is joined ("Fahrzeugsteuerung"); before a capital or a digit the hyphen
+// stays and the parts are joined ("Schwadronen-Manager"); before "und", "oder" and their like it is a word's
+// shared ending and stays with a space ("Vor- und Nachteile"). A dash between words (" - ") is kept as it is.
+inline bool SmallLetterAt(const std::string &t, size_t i)
+{
+    const unsigned char c = i < t.size() ? (unsigned char)t[i] : 0, d = i + 1 < t.size() ? (unsigned char)t[i + 1] : 0;
+    if ( c >= 'a' && c <= 'z' )
+        return true;
+    if ( c == 0xC3 )   // Latin-1 small letters: U+00DF..U+00FF except U+00F7
+        return d >= 0x9F && d <= 0xBF && d != 0xB7;
+    if ( c == 0xD0 )   // Cyrillic small letters U+0430..U+043F
+        return d >= 0xB0 && d <= 0xBF;
+    if ( c == 0xD1 )   // U+0440..U+045F
+        return d >= 0x80 && d <= 0x9F;
+    return false;
+}
+
+inline std::string JoinLines(const std::string &text)
+{
+    static const char *const shared[] = {"und", "oder", "bzw.", "bis", "sowie", "and", "or", "et", "ou",
+                                         "\xD0\xB8", "\xD0\xB8\xD0\xBB\xD0\xB8"};   // (Russian "and", "or")
+    std::string out;
+    out.reserve(text.size());
+    for (size_t i = 0; i < text.size(); i++)
+    {
+        const char c = text[i];
+        if ( c != '\n' && c != '\r' )
+        {
+            out += c;
+            continue;
+        }
+        size_t next = i + 1;
+        while ( next < text.size() && (text[next] == ' ' || text[next] == '\n' || text[next] == '\r') )
+            next++;
+        size_t end = out.size();
+        while ( end > 0 && out[end - 1] == ' ' )
+            end--;
+        const bool hyphen = end >= 2 && out[end - 1] == '-' && out[end - 2] != ' ' && out[end - 2] != '-' && next < text.size();
+        if ( !hyphen )
+        {
+            out += ' ';
+            continue;
+        }
+        size_t wordEnd = next;
+        while ( wordEnd < text.size() && text[wordEnd] != ' ' && text[wordEnd] != '\n' && text[wordEnd] != '\r' )
+            wordEnd++;
+        const std::string word = text.substr(next, wordEnd - next);
+        bool conj = false;
+        for (const char *w : shared)
+            conj = conj || word == w;
+        out.resize(end);
+        if ( conj )
+            out += ' ';
+        else if ( SmallLetterAt(text, next) )
+            out.resize(end - 1);
+        i = next - 1;
+    }
+    return out;
+}
+
 // One message in as many lines as it needs (at most maxLines), split between words where each fits in
 // `room`; a single word wider than the room keeps a line of its own. A text that fits is returned as it is.
 template <typename Measure>

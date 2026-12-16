@@ -140,11 +140,20 @@ int main()
         f.keys.push_back({BIND_HOTKEY, 47, "", "f12"});
         CHECK(!KeysAsk::Due(f));
         f = NewPlayer();
-        f.keys.push_back({BIND_HOTKEY, 48, "", "k"});        // a key on an action nothing knows a default for
+        f.keys.push_back({BIND_HOTKEY, 53, "", "k"});        // a key on an action nothing knows a default for
         CHECK(!KeysAsk::Due(f));
         f = NewPlayer();
-        f.keys.push_back({BIND_HOTKEY, 48, "", ""});         // ... without a key: still untouched
+        f.keys.push_back({BIND_HOTKEY, 53, "", ""});         // ... without a key: still untouched
         CHECK(KeysAsk::Due(f));
+        f = NewPlayer();                                     // the ally's keys at their defaults: untouched
+        f.keys.push_back({BIND_HOTKEY, 48, "", "6"});
+        f.keys.push_back({BIND_HOTKEY, 49, "", "7"});
+        f.keys.push_back({BIND_HOTKEY, 50, "", "8"});
+        f.keys.push_back({BIND_HOTKEY, 51, "", "t"});
+        f.keys.push_back({BIND_HOTKEY, 52, "", "9"});        // ... and the co-op ping's
+        CHECK(KeysAsk::Due(f));
+        Set(f.keys, BIND_HOTKEY, 49, "k");                   // the player's own key for one of them: not asked
+        CHECK(!KeysAsk::Due(f));
         f = NewPlayer();
         f.keys.erase(f.keys.begin());                        // a factory key missing
         CHECK(!KeysAsk::Due(f));
@@ -469,6 +478,73 @@ int main()
         CHECK(seen.size() == 4);
         if ( seen.size() == 4 )
             CHECK(seen[0] == BOX_LOOK && seen[1] == BOX_KEYS && seen[2] == BOX_RESFIT && seen[3] == BOX_NEWCOMER);
+    }
+
+    {
+        using namespace TitleBoxes;
+        // a join link (src/join_link.h): its question after the look and the keys, before the resolution question; no
+        // training card on that title visit; never while the benchmark runs or a restart comes
+        {
+            State j;
+            j.onTitle = true;
+            j.titleFrames = 30;
+            j.lookDue = true;
+            j.joinLinkPending = true;
+            j.resFitDue = true;
+            CHECK(Next(j) == BOX_LOOK);
+            j.lookDue = false;
+            j.benchPending = true;
+            CHECK(Next(j) == BOX_NONE);                // the benchmark first (it runs a mission)
+            j.benchPending = false;
+            CHECK(Next(j) == BOX_KEYS);
+            j.keysChecked = true;
+            j.appRestart = true;
+            CHECK(Next(j) == BOX_NONE);                // the game starts again: asked after the restart
+            j.appRestart = false;
+            CHECK(Next(j) == BOX_JOINLINK);
+            j.joinLinkPending = false;                 // answered (JOIN or BACK): the link is used up
+            j.joinLinkVisit = true;
+            j.pageOpen = true;                         // JOIN: the Co-op page is up over the title (title mode)
+            CHECK(Next(j) == BOX_NONE);                // nothing opens over the page, the size offer waits
+            j.restartDue = true;
+            CHECK(Next(j) == BOX_NONE);                // ... nor the restart offer
+            j.restartDue = false;
+            j.pageOpen = false;                        // back on the bare title
+            j.titleFrames = 0;
+            CHECK(Next(j) == BOX_NONE);                // the boxes wait 30 frames on the bare title
+            j.titleFrames = 30;
+            CHECK(Next(j) == BOX_RESFIT);
+            j.resFitDue = false;
+            CHECK(Next(j) == BOX_NONE);                // no training card on this visit
+            j.joinLinkVisit = false;                   // the next title visit
+            CHECK(Next(j) == BOX_NEWCOMER);
+            // a returning player (no first-start questions): the question at once, no Continue needed
+            State k;
+            k.onTitle = true;
+            k.titleFrames = 30;
+            k.keysCandidate = false;
+            k.joinLinkPending = true;
+            CHECK(Next(k) == BOX_JOINLINK);
+            k.boxOpen = true;
+            CHECK(Next(k) == BOX_NONE);
+            k.boxOpen = false;
+            k.feedbackOpen = true;
+            CHECK(Next(k) == BOX_NONE);
+            // the benchmark armed but unable to start (the look choice switched off): the link does not wait for it
+            State b;
+            b.onTitle = true;
+            b.titleFrames = 30;
+            b.keysCandidate = false;
+            b.joinLinkPending = true;
+            b.benchPending = true;
+            CHECK(Next(b) == BOX_NONE);                // a benchmark that will run: it comes first
+            b.benchStuck = true;
+            CHECK(Next(b) == BOX_JOINLINK);
+            b.keysCandidate = true;                    // with the keys question still due: keys first, then the link
+            CHECK(Next(b) == BOX_KEYS);
+            b.keysChecked = true;
+            CHECK(Next(b) == BOX_JOINLINK);
+        }
     }
 
     std::printf("keys_ask_test: %d checks, %d failures\n", checks, failures);

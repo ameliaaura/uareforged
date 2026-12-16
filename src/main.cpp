@@ -7,6 +7,8 @@
 #include "reforge.h"
 #include "system/system.h"
 #include "dev_input.h"
+#include "soak_aid.h"
+#include "skirmish.h"
 #include "env.h"
 #include "system/perf.h"
 
@@ -43,6 +45,7 @@
 
 #include "font.h"
 #include "yw.h"
+#include "yw_net.h"
 
 #include "button.h"
 
@@ -56,13 +59,26 @@
 #include "look_switch.h"
 #include "newcomer.h"
 #include "cinema_page.h"
+#include "skirmish_page.h"
+#include "coop_chat.h"
+#include "coop_ping.h"
+#include "coop_diag.h"
+#include "coop_page.h"
+#include "coop_save_net.h"
+#include "net_helper_game.h"
 #include "system/inivals.h"
 #include "obj3d.h"
 #include "aituning.h"
 #include "gfxsettings.h"
 #include "app_restart.h"
+#include "join_link.h"
 #include "game_clock.h"
+#ifdef UA_TEST_HOOKS
+extern uint32_t bact_id;   // yw.cpp: the next unit id of a mission
+extern int ypabact_id;     // ypabact.cpp: the next object id
+#endif
 #include "save_safety.h"
+#include "start_profile.h"
 #include "test_probes.h"
 #include "usage_stats.h"
 #include <atomic>
@@ -70,10 +86,13 @@
 #include "help_link.h"
 #include "url_opener.h"
 #include "report_box.h"
+#include "teammate_link.h"
 #include "background_mode.h"
 #include "frame_limit.h"
 #include "frame_pacer.h"
 #include <ctime>
+
+void yw_JoinLinkNoteRestart();   // yw_func2.cpp: a join link answered before RESTART NOW (src/join_link.h)
 void yw_UrlOpenFailed(NC_STACK_ypaworld *yw, const std::string &url); // yw_func2.cpp (yw_internal.h)
 
 
@@ -195,6 +214,28 @@ std::vector<int> AutostartLevels()
     parsed = true;
 
     const char *lvl = getenv("UA_AUTOSTART_LEVEL");
+#ifdef UA_TEST_HOOKS
+    // a skirmish test game (skirmish.h) starts its map the same way
+    if ( !lvl && Skirmish::MapToStart(ypaworld) > 0 )
+    {
+        // UA_SKIRMISH_BEFORE=<level>: an ordinary mission before it in the same process (campaign state, then a skirmish)
+        if ( const char *before = getenv("UA_SKIRMISH_BEFORE") )
+        {
+            const int id = atoi(before);
+            if ( id > 0 && id < 256 )
+                ids.push_back(id);
+        }
+        ids.push_back(Skirmish::MapToStart(ypaworld));
+        // UA_SKIRMISH_THEN=<level>: an ordinary mission after it in the same process (isolation checks)
+        if ( const char *then = getenv("UA_SKIRMISH_THEN") )
+        {
+            const int id = atoi(then);
+            if ( id > 0 && id < 256 )
+                ids.push_back(id);
+        }
+        return ids;
+    }
+#endif
     if ( !lvl )
         return ids;   // the first-launch benchmark is started from the title menu (BenchFromTitle)
 
@@ -449,12 +490,38 @@ void StatsLevelRequested()
 void StatsLevelBegin(int level)
 {
     UsageStats::MissionBegin(level, StatsPreset());
+    if ( GfxSettings::BenchRunning() )
+        UsageStats::MissionNotForSetup(); // the first start's benchmark is not the player's first mission
     s_statsFrameLast = 0;
     StatsReportCounts(level);
 }
 
-// how the mission ended (won / lost / quit / restart); nullptr for the graphics benchmark (not a player's mission)
-const char *StatsResult(int state)
+// Training Mission 1 / 2: no enemy Host Station left (the rule of Newcomer::MissionEnded); only while the world is up
+static bool StatsNoEnemyStation()
+{
+    if ( !ypaworld || !ypaworld->_userRobo )
+        return false;
+    for (NC_STACK_ypabact *u : ypaworld->_unitsList)
+        if ( u && u != ypaworld->_userRobo && u->_bact_type == BACT_TYPES_ROBO && u->_status != BACT_STATUS_DEAD )
+            return false;
+    return true;
+}
+
+// a training lesson left after it ended: "done" instead of "quit" (only looked at with stats on, for levels 25 / 26).
+// worldLive: the level is not deleted yet (every mission end, Exit Mission included: it sets STATE_ABORTED with the
+// world still up); false only when the app is closing during the mission, where only the lesson's own exit counts.
+static const char *StatsLesson(const char *result, bool worldLive)
+{
+    if ( !ypaworld || !UsageStats::Enabled() || !UsageStats::LessonLevel(ypaworld->_levelInfo.LevelID) )
+        return result;
+    const bool noEnemy = worldLive && StatsNoEnemyStation();
+    return UsageStats::LessonResult(result, ypaworld->_levelInfo.LevelID, ypaworld->_isNetGame, UsageStats::LessonExitShown(),
+                                    worldLive, noEnemy);
+}
+
+// how the mission ended (won / lost / quit / restart / done); nullptr for the graphics benchmark (not a player's mission).
+// worldLive: false only at app close (the mission's world is not looked at then).
+const char *StatsResult(int state, bool worldLive = true)
 {
     if ( GfxSettings::BenchRunning() )
         return nullptr;
@@ -465,9 +532,56 @@ const char *StatsResult(int state)
     case TLevelInfo::STATE_COMPLETED: return "won";
     case TLevelInfo::STATE_RESTART:
     case TLevelInfo::STATE_LOAD: return "restart";
-    default: return "quit";
+    default: return StatsLesson("quit", worldLive);
     }
 }
+
+#ifdef UA_TEST_HOOKS
+// TEST ONLY (deterministic runs, UA_SIM_FPS): a mission started after another one in the same process begins with the
+// process-wide counters the first mission began with: the place in UA_SIM_FPS's repeating frame-time pattern, the game
+// clock's tick carry, and the unit / object id counters. Then a level played after another mission (a skirmish, then a
+// campaign level) can be compared byte for byte with the same level in a fresh process. The first mission is never
+// changed. Logged.
+static void TestLineUpMission()
+{
+    static double fps = -1.0;
+    if ( fps < 0.0 )
+    {
+        const char *v = getenv("UA_SIM_FPS");
+        fps = (v && v[0]) ? atof(v) : 0.0;
+    }
+    const int f = (int)fps;
+    if ( f <= 0 || (double)f != fps )
+        return;
+    int g = f, b = 1024;
+    while ( b ) { const int t = g % b; g = b; b = t; }
+    const uint64_t period = (uint64_t)(f / g);   // floor(k * 1024 / f) steps repeat every f / gcd(f, 1024) frames
+    static bool first = true;
+    static uint64_t phase = 0;
+    static GameClock::State clock;
+    static uint32_t unitId = 0;
+    static int objectId = 0;
+    uint64_t &frame = Input::SimFrameCounter();
+    if ( first )
+    {
+        first = false;
+        phase = frame % period;
+        clock = GameClock::Current();
+        unitId = bact_id;
+        objectId = ypabact_id;
+        return;
+    }
+    const uint64_t add = (phase + period - frame % period) % period;
+    printf("[TEST] mission lined up with the first one of this run: %llu simulated frames on, clock carry %lld -> %lld, "
+           "unit id %u -> %u, object id %d -> %d\n", (unsigned long long)add, (long long)GameClock::Current().carry,
+           (long long)clock.carry, bact_id, unitId, ypabact_id, objectId);
+    fflush(stdout);
+    frame += add;
+    GameClock::Set(clock);
+    bact_id = unitId;
+    ypabact_id = objectId;
+}
+#endif
 
 // a mission ends (quitting = the app is closing during it): perf + level_end
 void StatsLevelEnd(const char *result, bool quitting)
@@ -486,6 +600,13 @@ void StatsLevelEnd(const char *result, bool quitting)
 void StatsTick()
 {
     UsageStats::SessionTick();
+    // the setup stage "title" (once per run; sent once per install that follows its setup)
+    static bool titleSeen = false;
+    if ( !titleSeen && userdata.EnvMode == ENVMODE_TITLE )
+    {
+        titleSeen = true;
+        UsageStats::SetupReached(UsageStats::SETUP_TITLE);
+    }
     // the player's look: a compare screenshot's two internal switches are not look changes
     const int p = LookSwitch::PlayerPeek() != GfxSettings::PRESET_NONE ? LookSwitch::PlayerPeek() : GfxSettings::GetPreset();
     if ( p != s_statsPresetSeen )
@@ -606,6 +727,7 @@ void LookReloadHousekeeping()
 }
 
 void yw_NoteLoadFailed();
+void yw_NoteLoadRefused(int textId);
 
 // in-mission message (the message line, as the look switch's)
 static void MissionMessage(const std::string &txt)
@@ -621,20 +743,43 @@ static void MissionMessage(const std::string &txt)
 // A saved mission could not be loaded after the running one was taken down (LoadGame cleaned up its half-built
 // level): back to the campaign map with the state from before the mission, as after an aborted mission, and a
 // notice. Returns 0 only when the menu cannot be opened (as before).
-static int BackToMenuAfterFailedLoad(const char *what)
+// After a skirmish's level was taken down: its definitions could not be read again from the start script, so the tables
+// are partial. The game ends through the fatal path (a log line, the shell closed, a clean exit) and saves nothing: no
+// profile is written from partial tables. The window closes; the reason is in the log.
+static bool SkirmishDefinitionsFatal()
 {
-    ypa_log_out("%s: the saved mission could not be loaded; back to the menu\n", what);
-    printf("UA: %s: the saved mission could not be loaded; back to the menu\n", what);
+    if ( !Skirmish::TakeDefinitionsFailed() )
+        return false;
+    ypa_log_out("Error: the game's start definitions could not be read again after a skirmish; the game ends without saving\n");
+    printf("UA: the start definitions could not be read again after a skirmish: the game ends without saving\n");
+    fflush(stdout);
+    g_quitSaved = true;                        // nothing is saved on the way out
+    GameScreenMode = GAME_SCREEN_MODE_UNKNOWN;  // the shutdown neither tears the level down again nor saves
+    ypaworld->DeinitGameShell();
+    return true;
+}
+
+static int BackToMenuAfterFailedLoad(const char *what, const char *why = "the saved mission could not be loaded",
+                                     bool savedMissionNotice = true, bool coop = false)
+{
+    ypa_log_out("%s: %s; back to the menu\n", what, why);
+    printf("UA: %s: %s; back to the menu\n", what, why);
     fflush(stdout);
     ypaworld->_levelInfo.State = TLevelInfo::STATE_ABORTED;
     ypaworld->DeleteLevel();
-    if ( !ypaworld->LoadSettings("settings.tmp", userdata.UserName, (World::SDF_BUDDY | World::SDF_PROTO | World::SDF_USER), false) )
+    if ( SkirmishDefinitionsFatal() )
+        return 0;
+    if ( coop )
+        CoopPage::LoadFailed(ypaworld);   // its own campaign state back, the session ended (no settings.tmp was written)
+    else if ( !ypaworld->LoadSettings("settings.tmp", userdata.UserName, (World::SDF_BUDDY | World::SDF_PROTO | World::SDF_USER), false) )
         ypa_log_out("Warning: pre-mission state not restored\n");
+    Skirmish::AfterMission(ypaworld); // a skirmish that could not start: its windows and callsign as before (skirmish.h)
     dword_513638 = 0;
     GameScreenMode = GAME_SCREEN_MODE_UNKNOWN;
     world_update_arg.TimeStamp = 0;
     userdata.lastInputEvent = 0;
-    yw_NoteLoadFailed();
+    if ( savedMissionNotice )
+        yw_NoteLoadFailed();   // "a saved mission file is damaged" (not for a skirmish: its page says what failed)
     if ( !ypaworld->OpenGameShell() )
     {
         ypa_log_out("GameShell-Error!!!\n");
@@ -675,6 +820,9 @@ int ProcessGameplayFrame()
     }
 
     DevInput::GameplayFrame(ypaworld); // dev aid UA_GAME_INPUT (inert unless set)
+#ifdef UA_TEST_HOOKS
+    SoakAid::GameplayFrame(ypaworld); // test aid UA_SOAK (inert unless set)
+#endif
 
     {
         Perf::Scope perfProc(Perf::PROC);
@@ -688,13 +836,40 @@ int ProcessGameplayFrame()
     // After Process(): a gameplay frame resets the level state, so a forced
     // end set before it would be swallowed.
     AutostartLevelTimeout();
+    CoopPage::AfterProcess(ypaworld); // a co-op host's destroyed station ends the mission (also with the menu open)
     DevInput::AfterProcess(ypaworld); // dev aid UA_GAME_INPUT save / load (inert unless set)
+#ifdef UA_TEST_HOOKS
+    SoakAid::AfterProcess(ypaworld); // test aid UA_SOAK: its save / load
+#endif
 
     // look switch (F10 / Esc menu): a requested switch or the steps of a compare screenshot, between frames
     if ( ypaworld->GetLevelInfo().State == TLevelInfo::STATE_PLAYING )
         LookSwitch::Frame(ypaworld);
     if ( LookSwitch::InterceptMissionExit(ypaworld) )
         return 1; // a compare's temporary look ended the mission: the checkpoint was put back, the mission goes on
+
+    // a skirmish never completes a campaign level and never turns into a loaded saved game (developer aids can ask for
+    // either: a forced win, a scripted load): a completion ends it as left, a load is refused as saving is (skirmish.h)
+    if ( Skirmish::Active() )
+    {
+        TLevelInfo &li = ypaworld->_levelInfo;
+        if ( li.State == TLevelInfo::STATE_COMPLETED )
+        {
+            printf("[SKIRMISH] a campaign completion is off in a skirmish: the mission ends as left\n");
+            fflush(stdout);
+            li.State = TLevelInfo::STATE_ABORTED;
+        }
+        else if ( li.State == TLevelInfo::STATE_LOAD && Skirmish::RefuseSave("loading a saved game") )
+            li.State = TLevelInfo::STATE_PLAYING;
+    }
+    // a co-op campaign guest never completes a campaign mission of its own (only the host's campaign counts; a
+    // developer aid can ask for a completion): it ends as left (src/coop_page.h)
+    if ( CoopPage::IsGuest() && ypaworld->_levelInfo.State == TLevelInfo::STATE_COMPLETED )
+    {
+        printf("[COOP] a completion on the guest: the mission ends as left (only the host's campaign counts)\n");
+        fflush(stdout);
+        ypaworld->_levelInfo.State = TLevelInfo::STATE_ABORTED;
+    }
 
     const TLevelInfo &levelInfo = ypaworld->GetLevelInfo();
 
@@ -707,6 +882,8 @@ int ProcessGameplayFrame()
                levelInfo.State == TLevelInfo::STATE_COMPLETED ? "won" : "left",
                GameClock::DisplaySeconds((uint32_t)ypaworld->_timeStamp, 1024));
         fflush(stdout);
+        Skirmish::MissionEnded(ypaworld); // a skirmish's result, for the SKIRMISH page (skirmish.h)
+        CoopPage::MissionEnded(ypaworld); // a co-op campaign mission's outcome (src/coop_page.h)
         LookSwitch::MissionEnded();
         Newcomer::MissionEnded(ypaworld);
         if ( levelInfo.State == TLevelInfo::STATE_COMPLETED )
@@ -719,11 +896,14 @@ int ProcessGameplayFrame()
         }
 
         ypaworld->DeleteLevel();
+        if ( SkirmishDefinitionsFatal() )
+            return 0;
 
         // 1998: an aborted / lost mission (and a network game) goes back to the state taken
         // before it; a practice replay of a won mission always does (save_safety.h)
         if ( SaveSafety::EndRules(ypaworld->_practiceReplay, levelInfo.State == TLevelInfo::STATE_COMPLETED,
-                                  levelInfo.State == TLevelInfo::STATE_ABORTED, dword_513638 != 0).restorePreMission )
+                                  levelInfo.State == TLevelInfo::STATE_ABORTED, dword_513638 != 0).restorePreMission &&
+             !CoopPage::OwnsRestore() )
         {
             if ( ypaworld->_practiceReplay )
                 printf("UA: practice replay of level %d ended: campaign progress back to before it\n", levelInfo.LevelID);
@@ -735,6 +915,8 @@ int ProcessGameplayFrame()
 
             dword_513638 = 0;
         }
+        Skirmish::AfterMission(ypaworld); // after a skirmish: windows and callsign as before it (skirmish.h)
+        CoopPage::AfterTeardown(ypaworld); // a co-op mission: the host's win saved once, else the campaign state back
 
         int v0 = 1;
 
@@ -764,6 +946,7 @@ int ProcessGameplayFrame()
         {
             GameScreenMode = GAME_SCREEN_MODE_MENU;
             Input::Engine.QueryInput(&input_states);
+            CoopPage::AfterMission(ypaworld); // after a co-op campaign mission: the host's mark, the next session
 
             // menu fix: a level started
             // straight from the title screen (UA_AUTOSTART_LEVEL, which the Quest
@@ -779,6 +962,7 @@ int ProcessGameplayFrame()
             {
                 ypaworld->_levelInfo.State = TLevelInfo::STATE_MENU;
                 printf("UA: back to the title after a level: state -> MENU (title buttons enabled)\n");
+                SkirmishPage::OpenAfterMission(ypaworld); // after a skirmish: its page, with the result
             }
 
             if (!v0)
@@ -795,6 +979,11 @@ int ProcessGameplayFrame()
 
     case TLevelInfo::STATE_RESTART:
     {
+        if ( Skirmish::RefuseSave("restart") )
+        {
+            ypaworld->_levelInfo.State = TLevelInfo::STATE_PLAYING;
+            break;
+        }
         const int restartLevel = levelInfo.LevelID;
         // a restart file the game cannot load is refused before the mission is taken down: the mission goes on
         if ( !ypaworld->_replayFreshRequested &&
@@ -843,6 +1032,11 @@ int ProcessGameplayFrame()
 
     case TLevelInfo::STATE_SAVE:
     {
+        if ( Skirmish::RefuseSave("saving") )
+        {
+            ypaworld->_levelInfo.State = TLevelInfo::STATE_PLAYING;
+            break;
+        }
         if ( !ypaworld->SaveGame( fmt::sprintf("save:%s/%d.sgm", userdata.UserName, 0) ) )
         {
             ypa_log_out("Warning, Save error\n");
@@ -863,6 +1057,15 @@ int ProcessGameplayFrame()
             ypa_log_out("Load refused: the mission save cannot be loaded; the mission goes on\n");
             ypaworld->_levelInfo.State = TLevelInfo::STATE_PLAYING;
             MissionMessage(Locale::Text::Advanced(Locale::ADV_SAVE_DAMAGED));
+            break;
+        }
+        // a saved co-op game is never loaded in single player (src/coop_save.h): refused before the mission is taken
+        // down, with its reason
+        if ( !CoopSaveNet::SingleMayLoad( fmt::sprintf("save:%s/%d.sgm", userdata.UserName, 0) ) )
+        {
+            ypa_log_out("Load refused: the mission save is a saved co-op game; the mission goes on\n");
+            ypaworld->_levelInfo.State = TLevelInfo::STATE_PLAYING;
+            MissionMessage(CoopSaveNet::RefusedSingleText());
             break;
         }
         LookSwitch::MissionEnded();
@@ -1018,6 +1221,17 @@ int ProcessReplayFrame()
     return 1;
 }
 
+// test builds: the Options page buttons (SOUND, GAME, their Back) in UA_SHOW_OPTIONS code lists
+static bool yw_TestPageCode(int code)
+{
+#ifdef UA_TEST_HOOKS
+    return code >= 1310 && code <= 1313;
+#else
+    (void)code;
+    return false;
+#endif
+}
+
 int ProcessMenuFrame()
 {
     // Reforge tool modes (UA_EXPORT_VISPROTO / UA_VIEWER): run once the shell
@@ -1065,6 +1279,28 @@ int ProcessMenuFrame()
     }
 
 #ifdef UA_TEST_HOOKS
+    // test aid (test builds only): UA_TEST_CALLSIGN=<frames>:<name> sets the multiplayer callsign after that many menu
+    // frames, as the network page's name entry does (netPlayerName; written with the profile)
+    {
+        static int csWait = -1;
+        static std::string csName;
+        if ( csWait < 0 )
+        {
+            csWait = 0;
+            if ( const char *v = getenv("UA_TEST_CALLSIGN") )
+                if ( const char *c = strchr(v, ':') )
+                {
+                    csWait = atoi(v);
+                    csName = c + 1;
+                }
+        }
+        if ( csWait > 0 && --csWait == 0 )
+        {
+            userdata.netPlayerName = csName;
+            printf("[SEQ] test aid: callsign set to %s\n", csName.c_str());
+        }
+    }
+
     // test aid (test builds only): UA_TEST_LANG_SWITCH=<frames>:<language> switches the language after that many
     // menu frames the way the Language page does (ReloadLanguage), e.g. to a catalogue that is missing
     {
@@ -1147,7 +1383,7 @@ int ProcessMenuFrame()
 
 #ifndef __ANDROID__
     // TV mode's pad pointer in the menus (the Cinema page has its own controller keys)
-    NC_STACK_winp::SetPadPointer(!CinemaPage::IsOpen());
+    NC_STACK_winp::SetPadPointer(!CinemaPage::IsOpen() && !SkirmishPage::IsOpen() && !CoopPage::IsOpen());
 
     // Dev aid (screen fit): UA_CLICK_AT=<frame>:<x>:<y>[,...] pushes a real SDL left click
     // (button down, then up the next frame) at window-unit position x,y on that menu frame,
@@ -1284,8 +1520,8 @@ int ProcessMenuFrame()
     // Dev aid (menu tests): UA_CLICK_ID=<frame>:<button id>[,...] pushes a real SDL left click (down, then up
     // the next frame) on the centre of that button of the open menu page (Options, its ADVANCED and Display
     // pages, Input, the confirm box), through the normal event path, wherever the page puts it. Ids 1 / 2 / 3
-    // press Esc / Enter / Down arrow instead (key down, then up). Frames count from the first menu frame. Logs
-    // where it clicked. Inert unless set.
+    // press Esc / Enter / Down arrow instead (key down, then up); test builds have more (below). Frames count from
+    // the first menu frame. Logs where it clicked. Inert unless set.
     {
         static int idInit = 0;
         static std::vector<std::array<int, 2>> idClicks;
@@ -1317,6 +1553,61 @@ int ProcessMenuFrame()
                 }
             for (const auto &k : idClicks)
             {
+#ifdef UA_TEST_HOOKS
+                // test builds: 4 / 5 / 6 the Up / Left / Right arrows, 7 / 8 Enter / Right held for 40 frames (the
+                // system's key repeats every 2 frames, then up), 9 / 10 the window losing / getting the focus
+                if ( k[1] >= 4 && k[1] <= 6 )
+                {
+                    if ( idFrame == k[0] || idFrame == k[0] + 1 )
+                    {
+                        static const SDL_Keycode keys[3] = {SDLK_UP, SDLK_LEFT, SDLK_RIGHT};
+                        static const SDL_Scancode scans[3] = {SDL_SCANCODE_UP, SDL_SCANCODE_LEFT, SDL_SCANCODE_RIGHT};
+                        SDL_Event e;
+                        memset(&e, 0, sizeof(e));
+                        e.type = idFrame == k[0] ? SDL_KEYDOWN : SDL_KEYUP;
+                        e.key.state = idFrame == k[0] ? SDL_PRESSED : SDL_RELEASED;
+                        e.key.keysym.sym = keys[k[1] - 4];
+                        e.key.keysym.scancode = scans[k[1] - 4];
+                        SDL_PushEvent(&e);
+                        if ( idFrame == k[0] )
+                            printf("[CLICKID] frame %d test aid arrow %s\n", idFrame, k[1] == 4 ? "Up" : k[1] == 5 ? "Left" : "Right");
+                    }
+                    continue;
+                }
+                if ( k[1] == 7 || k[1] == 8 )
+                {
+                    const int d = idFrame - k[0];
+                    if ( d >= 0 && d <= 42 && (d % 2 == 0 || d == 42) )
+                    {
+                        SDL_Event e;
+                        memset(&e, 0, sizeof(e));
+                        e.type = d == 42 ? SDL_KEYUP : SDL_KEYDOWN;
+                        e.key.state = d == 42 ? SDL_RELEASED : SDL_PRESSED;
+                        e.key.repeat = (d > 0 && d < 42) ? 1 : 0;
+                        e.key.keysym.sym = k[1] == 7 ? SDLK_RETURN : SDLK_RIGHT;
+                        e.key.keysym.scancode = k[1] == 7 ? SDL_SCANCODE_RETURN : SDL_SCANCODE_RIGHT;
+                        SDL_PushEvent(&e);
+                        if ( d == 0 || d == 42 )
+                            printf("[CLICKID] frame %d test aid hold %s %s\n", idFrame, k[1] == 7 ? "Enter" : "Right", d ? "let go" : "down");
+                    }
+                    continue;
+                }
+                if ( k[1] == 9 || k[1] == 10 )
+                {
+                    if ( idFrame == k[0] )
+                        if ( SDL_Window *fw = SDL_GL_GetCurrentWindow() )
+                        {
+                            SDL_Event e;
+                            memset(&e, 0, sizeof(e));
+                            e.type = SDL_WINDOWEVENT;
+                            e.window.windowID = SDL_GetWindowID(fw);
+                            e.window.event = k[1] == 9 ? SDL_WINDOWEVENT_FOCUS_LOST : SDL_WINDOWEVENT_FOCUS_GAINED;
+                            SDL_PushEvent(&e);
+                            printf("[CLICKID] frame %d test aid window focus %s\n", idFrame, k[1] == 9 ? "lost" : "back");
+                        }
+                    continue;
+                }
+#endif
                 if ( k[1] >= 1 && k[1] <= 3 )
                 {
                     if ( idFrame == k[0] || idFrame == k[0] + 1 )
@@ -1393,6 +1684,47 @@ int ProcessMenuFrame()
                     SDL_PushEvent(&e);
                 }
             }
+        }
+    }
+#endif
+
+#ifdef UA_TEST_HOOKS
+    // Test aid (CONTINUE, a fresh press only): UA_TITLE_KEYS=<frame>:<d|r|u>[,...] pushes the Enter key as real SDL
+    // events on that menu frame: d = pressed, r = an auto-repeat of it (held), u = let go. Logs each. Inert unless set.
+    {
+        static int tkInit = 0, tkFrame = 0;
+        static std::vector<std::pair<int, char>> tk;
+        if ( !tkInit )
+        {
+            tkInit = 1;
+            if ( const char *v = getenv("UA_TITLE_KEYS") )
+                for (const char *c = v; c && *c; )
+                {
+                    int f = 0;
+                    char op = 0;
+                    if ( sscanf(c, "%d:%c", &f, &op) == 2 )
+                        tk.push_back({f, op});
+                    c = strchr(c, ',');
+                    if ( c ) c++;
+                }
+        }
+        if ( !tk.empty() )
+        {
+            tkFrame++;
+            for (const auto &k : tk)
+                if ( k.first == tkFrame )
+                {
+                    SDL_Event e;
+                    SDL_zero(e);
+                    e.type = k.second == 'u' ? SDL_KEYUP : SDL_KEYDOWN;
+                    e.key.state = k.second == 'u' ? SDL_RELEASED : SDL_PRESSED;
+                    e.key.repeat = k.second == 'r' ? 1 : 0;
+                    e.key.keysym.scancode = SDL_SCANCODE_RETURN;
+                    e.key.keysym.sym = SDLK_RETURN;
+                    SDL_PushEvent(&e);
+                    printf("[TITLEKEYS] menu frame %d: Enter %s (env mode %d, box %d)\n", tkFrame,
+                           k.second == 'd' ? "down" : k.second == 'r' ? "repeat" : "up", (int)userdata.EnvMode, userdata.confirmMode);
+                }
         }
     }
 #endif
@@ -1710,7 +2042,7 @@ int ProcessMenuFrame()
                 int code = optCodes[optNext++];
                 printf("[SEQ] options code %d\n", code);
                 fflush(stdout);
-                if ( (code >= 1142 && code <= 1149) || code == 1245 || code == 1246 || code == 1247 || code == 1290 || code == 1295 || code == 1296 || code == 1297 || code == 1298 || (code >= 1401 && code <= 1455) )
+                if ( (code >= 1142 && code <= 1149) || code == 1245 || code == 1246 || code == 1247 || code == 1290 || code == 1295 || code == 1296 || code == 1297 || code == 1298 || yw_TestPageCode(code) || (code >= 1401 && code <= 1455) )
                     userdata.GfxMenuCode(code);
                 else if ( code == 1124 )
                     userdata.sb_0x46aa8c();
@@ -1747,6 +2079,11 @@ int ProcessMenuFrame()
             {
                 int id = ids[autostartNext++];
                 printf("[SEQ] autostart level %d (%d of %d)\n", id, (int)autostartNext, (int)ids.size());
+#ifdef UA_TEST_HOOKS
+                const size_t skirmishAt = getenv("UA_SKIRMISH_BEFORE") ? 2 : 1;   // its place in the list (1-based)
+                if ( !getenv("UA_AUTOSTART_LEVEL") && autostartNext == skirmishAt && id == Skirmish::MapToStart(ypaworld) )
+                    Skirmish::Arm(); // this start, and only this one, is the skirmish (skirmish.h)
+#endif
                 fflush(stdout);
                 userdata.envAction.action = EnvAction::ACTION_PLAY;
                 userdata.envAction.params[0] = id;
@@ -1834,10 +2171,15 @@ int ProcessMenuFrame()
 
     if ( userdata.envAction.action == EnvAction::ACTION_QUIT )
     {
+        CoopSaveNet::Shutdown();      // a co-op save being written is finished first (src/coop_save_net.h)
+        CoopPage::Shutdown(ypaworld); // a co-op session is left first: its campaign state back before the profile is saved
 #ifndef __ANDROID__
         // save while the menu is still up: if it fails the player sees why and can fix it
         // and Quit again (saving again) or Quit again within the notice to leave without it
-        const bool saved = userdata.SaveSettings();
+        // (a guest quitting from a co-op session saves nothing: src/coop_page.h SkipsQuitSave)
+        const bool saved = CoopPage::SkipsQuitSave() || userdata.SaveSettings();
+        if ( saved && AppRestart::Requested() )
+            yw_JoinLinkNoteRestart();   // a join link answered in this run is not asked again (src/join_link.h)
         if ( !saved && AppRestart::Requested() )
         {
             // RESTART NOW, but the profile could not be saved: no restart (it would start from the old profile); the
@@ -1860,6 +2202,8 @@ int ProcessMenuFrame()
     }
     else if ( userdata.envAction.action == EnvAction::ACTION_PLAY )
     {
+        SkirmishPage::Close(ypaworld); // a level starting from the title (any start): the SKIRMISH page is not left open
+        CoopPage::Close(ypaworld);     // nor the CO-OP CAMPAIGN page (a session it had is left)
         StatsLevelRequested();
         userdata.SaveSettings();
         ypaworld->CloseGameShell();
@@ -1874,8 +2218,23 @@ int ProcessMenuFrame()
         v22.lvlID = userdata.envAction.params[0];
         v22.field_4 = 0;
 
+#ifdef UA_TEST_HOOKS
+        TestLineUpMission();
+#endif
         if ( !ypaworld->ypaworld_func183(&v22) )
         {
+            // a skirmish that could not start (its stations, or any loader error: a missing or damaged map, script, set or
+            // picture) (skirmish.h): the title and the SKIRMISH page come back, saying so
+            if ( const int failure = Skirmish::TakeStartFailure() )
+            {
+                userdata.envAction.action = EnvAction::ACTION_NONE;
+                const bool stations = failure == Skirmish::FAIL_STATIONS;
+                const int back = BackToMenuAfterFailedLoad("Skirmish", stations ? "its stations could not be created"
+                                                                                : "its map could not be loaded", false);
+                if ( back && userdata.EnvMode == ENVMODE_TITLE )
+                    SkirmishPage::OpenFailed(ypaworld, stations);   // the page again, saying so
+                return back;
+            }
             ypa_log_out("Sorry, unable to init this level!\n");
             UsageStats::Error("level_load_failed", -1, StatsPreset(), v22.lvlID);
 
@@ -1885,6 +2244,15 @@ int ProcessMenuFrame()
         StatsLevelBegin(v22.lvlID);
         GameScreenMode = GAME_SCREEN_MODE_GAME;
         Input::Engine.QueryInput(&input_states);
+    }
+    else if ( userdata.envAction.action == EnvAction::ACTION_LOAD && !resumeLoad &&
+              !CoopSaveNet::SingleMayLoad( fmt::sprintf("save:%s/%d.sgm", userdata.UserName, 0) ) )
+    {
+        // a saved co-op game is never loaded in single player (src/coop_save.h): the menu stays and says why
+        userdata.envAction.action = EnvAction::ACTION_NONE;
+        yw_NoteLoadRefused(Locale::ADV_SAVE_V_COOP);
+        printf("UA: Load Mission: the mission save is a saved co-op game: refused in single player\n");
+        fflush(stdout);
     }
     else if ( userdata.envAction.action == EnvAction::ACTION_LOAD )
     {
@@ -1923,12 +2291,19 @@ int ProcessMenuFrame()
     else if ( userdata.envAction.action == EnvAction::ACTION_NETPLAY )
     {
         StatsLevelRequested();
+        // a co-op campaign mission writes nothing at its start: its page keeps the campaign state in memory and puts it
+        // back after the mission (src/coop_page.h)
+        if ( CoopPage::OwnsRestore() )
+            dword_513638 = 0;
+        else
+        {
         userdata.SaveSettings();
 
         if ( !userdata.SaveBuildProtoState() )
             return 0;
 
         dword_513638 = 1;
+        }
 
         ypaworld->CloseGameShell();
 
@@ -1938,8 +2313,26 @@ int ProcessMenuFrame()
 
         GameScreenMode = GAME_SCREEN_MODE_UNKNOWN;
 
-        if ( !ypaworld->ypaworld_func179(&v22) )
+        bool built = false;
+        // which kind of start this is, taken before the loader runs (a failing shared load can end the session itself)
+        const bool coopStart = CoopPage::OwnsRestore();
+        const bool sharedStart = g_netShared.Active();
+#ifdef UA_TEST_HOOKS
+        // test aid UA_COOP_FAIL_LOAD=1: a co-op mission's build fails on this computer (the failure path below)
+        if ( CoopPage::OwnsRestore() && getenv("UA_COOP_FAIL_LOAD") )
+            printf("[COOP-TEST] the mission's build fails here (test aid)\n");
+        else
+#endif
+        built = ypaworld->ypaworld_func179(&v22) != 0;
+        if ( !built )
         {
+            if ( coopStart || sharedStart )
+            {
+                // a shared station's mission that could not be built here: back to the menu, the session left (a co-op
+                // campaign's: back to its page, which says so)
+                userdata.envAction.action = EnvAction::ACTION_NONE;
+                return BackToMenuAfterFailedLoad("Shared station", "its mission could not be built", false, coopStart);
+            }
             ypa_log_out("Sorry, unable to init this level for network!\n");
             UsageStats::Error("level_load_failed", -1, StatsPreset(), v22.lvlID);
             ypaworld->DeinitGameShell();
@@ -2015,7 +2408,12 @@ int ProcessNextFrame()
     VR::FrameStart(); // backend pacing + timing; no-op when VR is off
 #endif
     StatsTick(); // usage stats: session clock + preset changes (O(1))
+#ifdef UA_TEST_HOOKS
+    SoakAid::LoopBeat((int)GameScreenMode); // test aid UA_SOAK_BEAT: the heartbeat of the main loop
+#endif
 
+    // the Options pages take or give back the controller's D-pad / A / B before this frame's input is polled
+    userdata.OptionsPadFrame(GameScreenMode == GAME_SCREEN_MODE_MENU);
     input_states = TInputState();
     Input::Engine.QueryInput(&input_states);
 
@@ -2063,6 +2461,12 @@ int ProcessNextFrame()
     // Send Feedback (src/report_box.h): its key opens it; while it is open the frame's input is the box's
     ReportBox::Frame(ypaworld, &input_states, GameScreenMode == GAME_SCREEN_MODE_MENU, GameScreenMode == GAME_SCREEN_MODE_GAME);
 #endif
+    // the ally's chat line and request keys (src/teammate_link.h): nothing outside a mission with an allied station
+    Teammate::InputFrame(ypaworld, &input_states, GameScreenMode == GAME_SCREEN_MODE_GAME);
+    // the co-op chat line inside a shared mission (src/coop_chat.h): nothing outside a shared co-op session
+    CoopChat::MissionInput(ypaworld, &input_states, GameScreenMode == GAME_SCREEN_MODE_GAME);
+    // the ping key inside a shared mission (src/coop_ping.h): nothing outside a shared co-op session
+    CoopPing::MissionInput(ypaworld, &input_states, GameScreenMode == GAME_SCREEN_MODE_GAME);
 
     // If mouse captured, enable releative mouse control (not while the report box is open: the pointer is needed)
     if (ypaworld->_mouseGrabbed && !ReportBox::IsOpen())
@@ -2218,44 +2622,11 @@ int WinMain__sub0__sub0()
     return 1;
 }
 
-int yw_initGameWithSettings()
+// One profile at start-up: true when it loaded.
+static bool LoadStartProfile(const std::string &name, const std::string &settingsFileName)
 {
-    FSMgr::FileHandle *user_def = uaOpenFileAlloc("env:user.def", "r");
-
-    std::string settingsFileName;
-
-    if ( user_def )
-    {
-        std::string line;
-        user_def->ReadLine(&line);
-
-        settingsFileName = fmt::sprintf("save:%s/user.txt", line);
-
-        FSMgr::FileHandle *user_txt = uaOpenFileAlloc(settingsFileName, "r");
-
-        if ( user_txt )
-        {
-            delete user_txt;
-
-            userdata.UserName = line;
-            settingsFileName = fmt::sprintf("%s/user.txt", line);
-        }
-        else
-        {
-            ypa_log_out("Warning: default user file doesn't exist (%s)\n", settingsFileName.c_str());
-            settingsFileName = fmt::sprintf("sdu7/user.txt");
-            userdata.UserName = "SDU7";
-        }
-
-        delete user_def;
-    }
-    else
-    {
-        settingsFileName = fmt::sprintf("sdu7/user.txt");
-        userdata.UserName = "SDU7";
-        ypa_log_out("Warning: No default user set\n");
-    }
-
+    userdata.UserName = name;
+    userdata.IgnoreScoreSaving = true; // (as at start-up: a retry never writes a half-read profile over another one)
     userdata.diskListActiveElement = -1;
 
     int v8 = 1;
@@ -2274,6 +2645,127 @@ int yw_initGameWithSettings()
                                   userdata.UserName,
                                   World::SDF_ALL,
                                   true, true) != 0;
+}
+
+static bool ProfileFolderExists(const std::string &name)
+{
+    FSMgr::DirIter dir = uaOpenDir(fmt::sprintf("save:%s", name));
+    return (bool)dir;
+}
+
+// Nothing readable: a recovery profile in a new folder (start_profile.h). Always returns with the game able to reach
+// the title: if the folder or the settings cannot be written (a read-only folder, a full disk, a co-op session's
+// guard) it goes on with the clean settings in memory, and the save-failure notice says so.
+static void RecoverProfile(const std::string &cleanState, bool defaultNamed, bool defaultFolderExists)
+{
+    const std::string name = StartProfile::RecoveryName(ProfileFolderExists);
+    const std::string file = fmt::sprintf("%s/user.txt", name);
+    ypa_log_out("Warning: no profile could be read, making a new profile %s\n", name.c_str());
+
+    bool created = false, saved = false, loaded = false;
+    if ( !name.empty() && CoopPage::ProfileWriteAllowed(file) )
+        created = uaCreateDir(fmt::sprintf("save:%s", name)) && ProfileFolderExists(name);
+    if ( !created )
+    {
+        ypa_log_out("Unable to create the profile folder %s\n", name.c_str());
+        SaveSafety::NoteFailure(file, SDL_GetTicks());
+    }
+
+    userdata.UserName = name;
+    if ( created )
+        saved = ypaworld->SaveSettings(&userdata, file, World::SDF_ALL); // (a failure is noted for the notice)
+    if ( saved )
+    {
+        bool listed = false;
+        for (const ProfilesNode &p : userdata.profiles)
+            listed = listed || !StriCmp(p.name, name);
+        if ( !listed )
+        {
+            userdata.profiles.emplace_back();
+            userdata.profiles.back().name = name;
+        }
+        loaded = LoadStartProfile(name, file);
+    }
+    if ( !loaded )
+    {
+        ypa_log_out("The new profile %s could not be %s: going on with the starting settings\n", name.c_str(),
+                    saved ? "loaded" : "saved");
+        ypaworld->RestoreSettingsText(cleanState);
+        userdata.UserName = name;
+        userdata.diskListActiveElement = -1;
+    }
+
+    const StartProfile::Outcome o = StartProfile::AfterRecovery(defaultNamed, defaultFolderExists, created, saved, loaded);
+    userdata.KeepStartDefault = o.pinDefault;
+    if ( o.publishDefault && !uaReplaceFile("env:user.def", name) )
+        SaveSafety::NoteFailure("env:user.def", SDL_GetTicks());
+}
+
+int yw_initGameWithSettings()
+{
+    // the settings before any profile is read: put back before every further attempt (a profile that failed half
+    // way leaves nothing behind), and what a recovery profile starts with
+    std::string cleanState;
+    ypaworld->SettingsText(&userdata, World::SDF_ALL, &cleanState, "start-up settings");
+
+    std::string defName;
+    if ( FSMgr::FileHandle *user_def = uaOpenFileAlloc("env:user.def", "r") )
+    {
+        user_def->ReadLine(&defName);
+        delete user_def;
+    }
+    else
+        ypa_log_out("Warning: No default user set\n");
+
+    const bool defNamed = !defName.empty();
+    const bool defFolder = defNamed && ProfileFolderExists(defName);
+
+    // the default profile, when its settings file can be opened (as before)
+    if ( defNamed )
+    {
+        if ( FSMgr::FileHandle *user_txt = uaOpenFileAlloc(fmt::sprintf("save:%s/user.txt", defName), "r") )
+        {
+            delete user_txt;
+            if ( LoadStartProfile(defName, fmt::sprintf("%s/user.txt", defName)) )
+                return 1;
+            ypa_log_out("Warning: profile %s could not be read; it is kept as it is\n", defName.c_str());
+            ypaworld->RestoreSettingsText(cleanState);
+        }
+        else
+            ypa_log_out("Warning: default user file doesn't exist or cannot be read (save:%s/user.txt)\n", defName.c_str());
+    }
+
+    // then SDU7, then any other profile that can be read (none of them becomes the default because of this)
+    std::vector<std::string> others;
+    others.push_back("SDU7");
+    for (const ProfilesNode &p : userdata.profiles)
+        others.push_back(p.name);
+    for (size_t i = 0; i < others.size(); i++)
+    {
+        const std::string &name = others[i];
+        bool seen = (defNamed && !StriCmp(name, defName));
+        for (size_t k = 0; k < i && !seen; k++)
+            seen = !StriCmp(name, others[k]);
+        if ( seen )
+            continue;
+        FSMgr::FileHandle *f = uaOpenFileAlloc(fmt::sprintf("save:%s/user.txt", name), "r");
+        if ( !f )
+            continue;
+        delete f;
+        if ( LoadStartProfile(name, (name == "SDU7") ? std::string("sdu7/user.txt") : fmt::sprintf("%s/user.txt", name)) )
+        {
+            const StartProfile::Outcome o = StartProfile::AfterFallback(defNamed, defFolder);
+            userdata.KeepStartDefault = o.pinDefault;
+            if ( defNamed && StriCmp(name, defName) )
+                ypa_log_out("Started with profile %s; the default stays %s\n", name.c_str(), defFolder ? defName.c_str() : "(none)");
+            return 1;
+        }
+        ypa_log_out("Warning: profile %s could not be read; it is kept as it is\n", name.c_str());
+        ypaworld->RestoreSettingsText(cleanState);
+    }
+
+    RecoverProfile(cleanState, defNamed, defFolder);
+    return 1;
 }
 
 void ReadSnapsDir()
@@ -2295,6 +2787,7 @@ void sub_4113E8()
 {
     if ( ypaworld )
     {
+        CoopSaveNet::Shutdown();          // a co-op save being written is finished first, in a mission too (src/coop_save_net.h)
         if ( GameScreenMode == GAME_SCREEN_MODE_GAME )
         {
             ypaworld->DeleteLevel();
@@ -2302,7 +2795,8 @@ void sub_4113E8()
         }
         else if ( GameScreenMode == GAME_SCREEN_MODE_MENU )
         {
-            if ( !g_quitSaved )
+            CoopPage::Shutdown(ypaworld); // the window closed or the system quits: a co-op session left first (coop_page.h)
+            if ( !g_quitSaved && !CoopPage::SkipsQuitSave() )
                 userdata.SaveSettings();
             ypaworld->CloseGameShell();
             ypaworld->DeinitGameShell();
@@ -2311,6 +2805,7 @@ void sub_4113E8()
         ypaworld->Delete();
     }
 
+    NetHelpGame::AtQuit();   // a co-op host's router forwarding removed, a bounded wait (src/net_helper_game.h)
     deinit_globl_engines();
 }
 
@@ -2491,9 +2986,13 @@ int main(int argc, char *argv[])
     setvbuf(stderr, NULL, _IOLBF, 0);
 #endif
 
-    for(int i = 0; i < argc; ++i)
+    // a join link (src/join_link.h) is hostile input: nothing from its marker on is read as an option or restarted with
+    const int optArgs = JoinLink::Capture(argc, argv);
+    for(int i = 0; i < optArgs; ++i)
         System::AddCmdLine( std::string(argv[i]) );
-    AppRestart::SaveArgs(argc, argv);
+    AppRestart::SaveArgs(optArgs, argv);
+    if ( JoinLink::Last() != JoinLink::NONE )
+        printf("[JOINLINK] started with a join link: %s\n", JoinLink::LogText(JoinLink::Last()));
 
     System::IniConf::Init();
 
@@ -2741,7 +3240,7 @@ int main(int argc, char *argv[])
     }
     
     // quitting: a mission in progress keeps its perf summary for the next start; unsent events too
-    StatsLevelEnd(StatsResult(TLevelInfo::STATE_ABORTED), true);
+    StatsLevelEnd(StatsResult(TLevelInfo::STATE_ABORTED, false), true);
     if ( GfxSettings::BenchRunning() )
     {
         GfxSettings::BenchSkip();       // closed during the benchmark: left early, whatever it measured
@@ -2749,6 +3248,8 @@ int main(int argc, char *argv[])
     }
     LookSwitch::Shutdown(); // a compare PNG still being written is finished before SDL goes
     ReportBox::Shutdown();  // a report still being sent is cancelled (300 ms at most)
+    CoopDiag::Shutdown();   // a co-op diagnostics file being written is finished first (src/coop_diag.h)
+    Teammate::Shutdown();   // a teammate helper is stopped and reaped (before SDL goes and before a restart's exec)
     GFX::Engine.PanelRelease(); // the hint panel's GL objects, while the context is still current
     UsageStats::Shutdown();
 

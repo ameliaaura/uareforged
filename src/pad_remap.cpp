@@ -62,6 +62,7 @@ static const Action kActions[] =
     { "zoomout",      "Map: zoom out",                   KIND_HOTKEY,    17,   BTN_NONE },
     { "analyzer",     "Situation analyzer",              KIND_HOTKEY,    46,   BTN_NONE },
     { "help",         "Help",                            KIND_HOTKEY,    43,   BTN_NONE },
+    { "ping",         "Co-op: ping",                     KIND_HOTKEY,    52,   BTN_NONE },   // src/coop_ping.h (no game hotkey)
 };
 
 static const int kActionCount = (int)(sizeof(kActions) / sizeof(kActions[0]));

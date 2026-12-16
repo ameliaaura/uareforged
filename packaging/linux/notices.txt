@@ -1,0 +1,39 @@
+# Every licence and notice file the Linux package must hold, relative to the tar.gz's top folder
+# (UA-Reforged-<version>-Linux-x86_64/). The usr/ lines are also checked in the AppDir the AppImage is made from.
+# Checked by packaging/check-notices.sh; a missing one stops the build. Change it with the bundled libraries.
+LICENSE-engine-GPL-2.0.txt
+README.txt
+SOURCE.txt
+usr/share/ua-reforged/README-linux.txt
+usr/share/ua-reforged/SOURCE.txt
+usr/share/ua-reforged/engine/fonts/LICENSE-IPA-Textar.txt
+usr/share/ua-reforged/engine/fonts/LICENSE-OFL-Liberation.txt
+usr/share/ua-reforged/engine/fonts/LICENSE-OFL-PressStart2P.txt
+usr/share/ua-reforged/engine/fonts/LICENSE-OFL-Rajdhani.txt
+usr/share/ua-reforged/engine/fonts/LICENSE-OFL-Xolonium.txt
+usr/share/ua-reforged/licenses/CREDITS.md
+usr/share/ua-reforged/licenses/SDL2-2.32.10.txt
+usr/share/ua-reforged/licenses/SDL2_image-2.8.8.txt
+usr/share/ua-reforged/licenses/SDL2_net-2.2.0.txt
+usr/share/ua-reforged/licenses/SDL2_ttf-2.24.0.txt
+usr/share/ua-reforged/licenses/UA-Reforged-engine-GPL-2.0.txt
+usr/share/ua-reforged/licenses/appimage-runtime-libfuse-3.15.0-LGPL-2.1.txt
+usr/share/ua-reforged/licenses/appimage-runtime-mimalloc-2.1.7.txt
+usr/share/ua-reforged/licenses/appimage-runtime-musl-1.2.5.txt
+usr/share/ua-reforged/licenses/appimage-runtime-squashfuse-0.5.2.txt
+usr/share/ua-reforged/licenses/appimage-runtime-zlib-1.3.1.txt
+usr/share/ua-reforged/licenses/appimage-runtime-zstd-1.5.6.txt
+usr/share/ua-reforged/licenses/appimage-runtime.txt
+usr/share/ua-reforged/licenses/curl-8.21.0-libssh2-1.11.1.txt
+usr/share/ua-reforged/licenses/curl-8.21.0-musl-1.2.6.txt
+usr/share/ua-reforged/licenses/curl-8.21.0-nghttp2-1.69.0.txt
+usr/share/ua-reforged/licenses/curl-8.21.0-openssl-3.5.7-Apache-2.0.txt
+usr/share/ua-reforged/licenses/curl-8.21.0-zlib-1.3.2.txt
+usr/share/ua-reforged/licenses/curl-8.21.0.txt
+usr/share/ua-reforged/licenses/ffmpeg-8.1.2-LGPL-2.1.txt
+usr/share/ua-reforged/licenses/libogg-1.3.6.txt
+usr/share/ua-reforged/licenses/libvorbis-1.3.7.txt
+usr/share/ua-reforged/licenses/lua-5.5.0.txt
+usr/share/ua-reforged/licenses/miniupnpc-2.3.3.txt
+usr/share/ua-reforged/licenses/openal-soft-1.24.3-LGPL-2.0.txt
+usr/share/ua-reforged/licenses/third-party-sources.sha256

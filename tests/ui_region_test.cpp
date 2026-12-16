@@ -876,14 +876,15 @@ struct OverSim
     {
         if ( x == forceBlendX && y == forceBlendY ) return 2;
         if ( x == forcePassX && y == forcePassY ) return 1;
-        const uint32_t h = (uint32_t)(k * 2654435761u) ^ (uint32_t)(x * 73856093) ^ (uint32_t)(y * 19349663);
+        // unsigned arithmetic: the same bits as before, without signed overflow (x * 73856093 overflows int from x = 30)
+        const uint32_t h = (uint32_t)(k * 2654435761u) ^ ((uint32_t)x * 73856093u) ^ ((uint32_t)y * 19349663u);
         if ( blends && (h % 97) == 0 )
             return 2;
         return ((x / 5 + y / 3 + (int)k) % 4 == 0) ? 1 : 0;
     }
     static uint32_t Val(uint64_t k, int x, int y)
     {
-        const uint32_t h = (uint32_t)(k * 40503u) + (uint32_t)(x * 977 + y * 31);
+        const uint32_t h = (uint32_t)(k * 40503u) + ((uint32_t)x * 977u + (uint32_t)y * 31u);
         if ( h % 53 == 0 ) return 0;        // sets a pixel to 0
         if ( h % 59 == 0 ) return kProbe;   // sets exactly the probe colour
         return h | 1;

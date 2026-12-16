@@ -79,6 +79,47 @@ for os in ${1:-macos linux}; do
     # launcher.sh calls the function (not its own copy of the loop)
     if grep -q 'engine_run_loop "${ENVARGS\[@\]}" "\$@"; else engine_run_loop "\$@"' "$ROOT/packaging/$os/launcher.sh"; then ok "$os: launcher.sh runs the engine through engine_run_loop"
     else bad "$os: launcher.sh does not call engine_run_loop"; fi
+
+    # the log cap: an engine writing 3000 lines with a 20 KB cap; the log keeps at most the cap and one line that says
+    # so, the engine runs to its end (its exit code reaches the launcher), a second start appends nothing more
+    d="$T/$os-logcap"; mkdir -p "$d"; printf '85\n7\n' > "$d/codes"
+    printf '#!/bin/bash\nn=$(( $(cat "$STUBDIR/n" 2>/dev/null || echo 0) + 1 )); echo $n > "$STUBDIR/n"\nfor i in $(seq 1 3000); do echo "engine line $i of start $n with some words"; done\nexit $(sed -n "${n}p" "$STUBDIR/codes")\n' > "$d/engine"
+    chmod +x "$d/engine"
+    env -i PATH=/usr/bin:/bin HOME="$T" STUBDIR="$d" ENGINE="$d/engine" LOG="$d/launcher.log" UA_LOG_CAP=20000 UA_NOTICE_AUTO=later \
+        /bin/bash -c '. "$1"; exec >>"$LOG" 2>&1; engine_run_loop; echo "rc=$rc"' _ "$ROOT/packaging/$os/downloads.sh"
+    sz=$(wc -c < "$d/launcher.log" | tr -d ' ')
+    if grep -q "rc=7" "$d/launcher.log" && [ "$(cat "$d/n")" = 2 ] && [ "$sz" -le 20000 ] \
+       && [ "$(grep -c "this log reached its size limit" "$d/launcher.log")" -eq 1 ] && grep -q "engine line 1 of start 1 " "$d/launcher.log" \
+       && ! grep -q "of start 2" "$d/launcher.log"; then
+        ok "$os: the game's output stops at the log cap ($sz bytes for a 20000-byte cap, the line that says so inside it, once over two starts), the game runs to its end"
+    else bad "$os: log cap ($sz bytes)" "$d/launcher.log"; fi
+
+    # the cap is sticky: once a long line did not fit, no later shorter line is written
+    d="$T/$os-sticky"; mkdir -p "$d"; printf '0\n' > "$d/codes"
+    printf '#!/bin/bash\nfor i in $(seq 1 30); do echo "short line $i of the start, about fifty bytes long...."; done\nhead -c 1500 /dev/zero | tr "\\0" x; echo\nfor i in $(seq 1 10); do echo "tail $i"; done\n' > "$d/engine"
+    chmod +x "$d/engine"
+    env -i PATH=/usr/bin:/bin HOME="$T" STUBDIR="$d" ENGINE="$d/engine" LOG="$d/launcher.log" UA_LOG_CAP=2500 UA_NOTICE_AUTO=later \
+        /bin/bash -c '. "$1"; exec >>"$LOG" 2>&1; engine_run_loop' _ "$ROOT/packaging/$os/downloads.sh"
+    sz=$(wc -c < "$d/launcher.log" | tr -d ' ')
+    if grep -q "short line 30 " "$d/launcher.log" && ! grep -q "^tail" "$d/launcher.log" && ! grep -q "xxxx" "$d/launcher.log" \
+       && [ "$(grep -c "this log reached its size limit" "$d/launcher.log")" -eq 1 ] && [ "$sz" -le 2500 ]; then
+        ok "$os: the log cap is sticky: no shorter line after the one that did not fit ($sz bytes for a 2500-byte cap)"
+    else bad "$os: sticky log cap ($sz bytes)" "$d/launcher.log"; fi
+
+    # the launcher's rotation, performed: a launcher.log past half the cap is moved aside, one at half or below is kept
+    L="$ROOT/packaging/$os/launcher.sh"
+    if [ "$(grep -n 'mv -f "$LOG" "$SUPPORT/launcher.old.log"' "$L" | cut -d: -f1)" -lt "$(grep -n '^exec >>"$LOG" 2>&1$' "$L" | cut -d: -f1)" ]; then
+        ok "$os: the launcher.log rotation comes before the launch writes to it"
+    else bad "$os: no launcher.log rotation before the launch"; fi
+    rot=$(grep 'mv -f "$LOG" "$SUPPORT/launcher.old.log"' "$L")
+    for size in 500 501 999 1001; do
+        d="$T/$os-rotate-$size"; mkdir -p "$d"; head -c $size /dev/zero > "$d/launcher.log"
+        SUPPORT="$d" LOG="$d/launcher.log" UA_LOG_CAP=1000 /bin/bash -c "$rot" 2>/dev/null
+        if [ $size -gt 500 ]; then [ -f "$d/launcher.old.log" ] && [ ! -f "$d/launcher.log" ] && r=ok || r=bad
+        else [ ! -f "$d/launcher.old.log" ] && [ -f "$d/launcher.log" ] && r=ok || r=bad; fi
+        if [ $r = ok ]; then ok "$os: a $size-byte launcher.log with a 1000-byte cap is $([ $size -gt 500 ] && echo moved aside || echo kept)"
+        else bad "$os: rotation of a $size-byte log"; fi
+    done
 done
 echo "relaunch_test: $PASS passed, $FAIL failed"
 [ $FAIL -eq 0 ]

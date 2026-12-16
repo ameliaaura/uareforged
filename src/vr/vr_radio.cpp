@@ -278,6 +278,12 @@ void VoiceStarted(NC_STACK_ypaworld *yw, NC_STACK_ypabact *unit)
     Ping(yw, g_voice);
 }
 
+void VoiceDetach()
+{
+    g_voiceOk = false;
+    g_voiceLogged = false;
+}
+
 bool VoicePosition(NC_STACK_ypaworld *yw, NC_STACK_ypabact *unit, vec3d *carrierPos)
 {
     if (!g_voiceOk || !yw || !carrierPos || !On())

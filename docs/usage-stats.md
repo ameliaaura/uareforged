@@ -1,12 +1,16 @@
-# Anonymous usage stats: what is sent, wire format v3
+# Anonymous usage stats: what is sent, wire format v4
 
 UA Reforged can send **anonymous usage stats**: a crash report if the game crashes, a short performance
 summary after each mission, how missions end and how long they took to load, how long the app was open, which
 kind of controls were used, a coarse description of the computer or headset, a few error codes, and a count of
-how many people play. It is **off unless you
+how many people play, how far a new install got on its first days (title screen, first mission), whether a training
+lesson was finished, and for games played together how hosting and joining went (fixed values only: never an invite
+code, an address or a name). It is **off unless you
 say yes**. The first start asks once; Options has the switch **"Send anonymous usage stats"** on the desktop
 and in VR. Turning it off stops sending at once and deletes everything the app kept for it (the random
-install number, the unsent queue, any crash file).
+install number, the unsent queue, any crash file). Nothing done while it is off is ever sent: turning it on starts
+counting from that moment (the session's time, levels, controls and look changes from zero; a mission or a co-op
+game already under way is not reported at all), and turning it off resets those counts too.
 
 This file is the exact contract between the apps and the site's endpoint. A field that is not listed here
 is never sent; a body that breaks a rule here is refused by the server (`400`).
@@ -36,12 +40,12 @@ headers beyond what it needs to answer).
 
 | Field | Type | Rule |
 |---|---|---|
-| `v` | integer | `3` (the server still accepts `2` from older builds, with the v2 events and fields only) |
+| `v` | integer | `4` on a body that uses something new in v4 (the events `coop_host`, `coop_join`, `setup`, and `level_end` with `result` `done`), else `3`, so a server that only knows v3 keeps taking everything else. The server accepts `4` with every event and field below, `3` with the v3 ones only, and still `2` from older builds with the v2 events and fields only |
 | `install` | string | 32 lowercase hex digits (`^[0-9a-f]{32}$`): 128 random bits from the OS's secure random source, made when stats are turned on, deleted when they are turned off (a new one each time they are turned on again). Never derived from the hardware. |
 | `app` | string | `desktop` or `vr` |
 | `platform` | string | `mac`, `windows`, `linux` or `quest` |
 | `version` | string | app version, `^[0-9A-Za-z.+-]{1,32}$` (e.g. `0.8.1`, `0.9.1`) |
-| `event` | string | `launch`, `level_start`, `level_end`, `perf`, `session_end`, `crash`, `error` or `bug_report` |
+| `event` | string | `launch`, `level_start`, `level_end`, `perf`, `session_end`, `crash`, `error`, `bug_report`; v4: `setup`, `coop_host`, `coop_join` |
 
 Key order in the apps' bodies is the order of the tables (common fields first); the server must not depend on
 it. Unknown keys: `400`. Missing required keys: `400`.
@@ -92,7 +96,7 @@ Sent when a mission ends; when the app is closed during a mission it is kept for
 |---|---|---|---|
 | `preset` | string | yes | at the end of the mission |
 | `level` | integer | yes | 0–9999 |
-| `result` | string | yes | `won` (the host station went through the gate), `lost` (the host station was destroyed), `quit` (Exit Mission, or the app was closed during the mission), `restart` (Restart, or a saved game was loaded during the mission) |
+| `result` | string | yes | `won` (the host station went through the gate), `lost` (the host station was destroyed), `quit` (Exit Mission, or the app was closed during the mission), `restart` (Restart, or a saved game was loaded during the mission), v4: `done` (see below) |
 | `duration_s` | integer | yes | seconds from the first playable frame to the end, pauses included, `0`–`86400` (capped) |
 | `input` | string | no | see the shared rules: what was pressed during this mission |
 | `vr_table_s` | integer | Quest only | seconds the war table (the miniature command view) was open, `0`–`86400` |
@@ -105,6 +109,18 @@ Sent when a mission ends; when the app is closed during a mission it is kept for
 
 ```json
 {"v":3,"install":"3f9c2a7d0b5e4c18a6d2f0e9b7c41a55","app":"vr","platform":"quest","version":"0.9.1","event":"level_end","preset":"high","level":1,"result":"lost","duration_s":640,"input":"vr_controllers","vr_table_s":402,"vr_unit_s":198,"vr_jumps":6}
+```
+
+**`done` (v4): a training lesson finished.** Training Mission 1 and 2 (levels `25` and `26`) can never be won: their
+lesson ends (every enemy Host Station destroyed) and then asks the player to leave. A single-player run of one of them
+that would end as `quit` is sent as `done` when the lesson asked to leave (`res/lessons.lua`, `World.ExitTutorialWindow`)
+or, when the mission was left from the game (not by closing the app), no enemy Host Station was left (the rule the
+title card uses for "Training Mission 1 finished"). Both lessons end the same way, so level 26 uses the same rule.
+Nothing else changes: `restart` and `lost` stay as they are, and every other level is never `done`. A body with `done`
+says `"v":4`.
+
+```json
+{"v":4,"install":"3f9c2a7d0b5e4c18a6d2f0e9b7c41a55","app":"desktop","platform":"windows","version":"0.9.3","event":"level_end","preset":"high","level":25,"result":"done","duration_s":512,"input":"keyboard_mouse"}
 ```
 
 ## `perf`: when a mission ends or the game is quit during one
@@ -243,6 +259,63 @@ At most 5 per app start.
 {"v":3,"install":"3f9c2a7d0b5e4c18a6d2f0e9b7c41a55","app":"desktop","platform":"mac","version":"0.8.1","event":"bug_report","ref":"k7m2q9xa","preset":"high","level":7,"minutes":32,"input":"keyboard_mouse","errors":["shader_load_failed"],"crash_signal":"SIGSEGV","crash_frames":["UA_source+0x1a2f40","UA_source+0x1a3b18"],"fps_avg":58.2,"fps_p1low":31.0}
 ```
 
+## `setup` (v4): how far a new install got
+
+Each stage at most **once per install**, when it is first reached: three bodies per install at the very most. Only an
+install whose number was made by the **first-start answer** (the launcher's question on the desktop, the start screen
+on the Quest) follows its setup; a number from before v4 (an existing player) or one made by turning stats on in
+Options sends no `setup`. The furthest stage sent is kept as `setup = <stage>` in `usage-stats.txt` (with the
+install number; it goes when stats are turned off). A later stage reached first (an app killed before the title)
+covers the earlier ones: a stage is sent only when it is further than the one kept.
+
+| Field | Type | Req. | Rule |
+|---|---|---|---|
+| `stage` | string | yes | `title` (the title screen was reached), `mission_started` (a mission's first playable frame; not the first start's graphics benchmark), `mission_ended` (a mission that reached a playable frame ended, any result) |
+
+The earlier stages of a first start can **never** be seen, because they happen before the question is answered: on
+the desktop the launchers ask after "Set up UA Reforged" (the game files and the Reforge pack, or the choice to skip
+it); on the Quest the start screen asks after the downloads. Nothing is ever counted, kept or sent before the answer,
+so "game files ready" and "Reforge pack ready or skipped" have no value here; everyone who answers has passed them.
+
+```json
+{"v":4,"install":"3f9c2a7d0b5e4c18a6d2f0e9b7c41a55","app":"vr","platform":"quest","version":"0.9.3","event":"setup","stage":"mission_started"}
+```
+
+## `coop_host` (v4): one hosted co-op session
+
+Sent once per hosted session, when it ends: the host leaves the lobby or the session (back to the menu), or the app
+closes (then it waits in the queue for the next start). A session runs from **Invite a friend** / the host page's
+start to that end, over every shared mission in between. Only fixed values: no invite code, no address, no callsign,
+nothing about a guest, and no time other than the bucket below.
+
+| Field | Type | Req. | Rule |
+|---|---|---|---|
+| `reach` | string | no | who can come in, as the lobby's line under the player list worked it out (its last settled value): `direct` (the router forwards the game's port and its address is public), `reply` (friends outside need one reply message), `blocked` (may not get in), `off` (the player turned both outside options off), `home_only` (no internet seen: no STUN server answered and the router forwarded nothing). Absent when the automatic set-up never finished |
+| `invite_copied` | string | yes | `yes` / `no`: the invite (the message or the code) was copied |
+| `guest_joined` | string | yes | `yes` / `no`: a guest sat in the lobby (its data checked) |
+| `first_guest` | string | yes | from the first copy to the first guest in the lobby: `<1m`, `1-3m`, `3-10m`, `>10m`; `none` when there was no copy, no guest, or the guest came before any copy |
+| `mission_started` | string | yes | `yes` / `no`: a shared mission (two players or more) started |
+| `second_mission` | string | yes | `yes` / `no`: a second shared mission started in the same session |
+| `max_players` | integer | no | `2`, `3` or `4`: the most players at a shared mission's start (absent without one) |
+
+```json
+{"v":4,"install":"3f9c2a7d0b5e4c18a6d2f0e9b7c41a55","app":"desktop","platform":"mac","version":"0.9.3","event":"coop_host","reach":"reply","invite_copied":"yes","guest_joined":"yes","first_guest":"1-3m","mission_started":"yes","second_mission":"no","max_players":2}
+```
+
+## `coop_join` (v4): one join the player started
+
+Sent once per join attempt the player started on the join page (Connect / Enter), when it ends. A join the game makes
+by itself (back into the host's next session after a mission) sends nothing.
+
+| Field | Type | Req. | Rule |
+|---|---|---|---|
+| `route` | string | yes | `link` (a join link from the site started the game with the code, not edited since), `paste` (an invite pasted on the join page: the message, its link or a code), `typed` (a code typed, or edited after a paste), `address` (Network page: Join with Address), `home_list` (a game chosen in Join a friend's list "Games on your home network") |
+| `outcome` | string | yes | as the status line tells it: `joined` (in the host's lobby), `no_answer` (nothing came back), `stale_invite` (the invite is from an earlier session), `full`, `started` (the mission had started), `version` (another version or build), `bad_code` (the code was refused before any connect: a typo, a newer kind, no usable address, another port), `cancelled` (the player stopped it, or the app closed), `other` (anything else: another kind of session, a data mismatch, nothing could be sent) |
+
+```json
+{"v":4,"install":"3f9c2a7d0b5e4c18a6d2f0e9b7c41a55","app":"desktop","platform":"windows","version":"0.9.3","event":"coop_join","route":"paste","outcome":"joined"}
+```
+
 ## Files on the player's device
 
 All in the app's own settings folder (macOS `~/Library/Application Support/UA Reforged/`, Windows
@@ -250,7 +323,7 @@ All in the app's own settings folder (macOS `~/Library/Application Support/UA Re
 
 | File | Holds | Removed |
 |---|---|---|
-| `usage-stats.txt` | the answer (`yes` / `no`) and, while on, the install number | the install number when stats are turned off |
+| `usage-stats.txt` | the answer (`yes` / `no`) and, while on, the install number and (v4, a new install only) the furthest `setup` stage sent | the install number and the stage when stats are turned off |
 | `usage-stats-queue.txt` | up to 20 events that could not be sent yet (the fields above, never more) | when sent, and all of it when stats are turned off |
 | `usage-stats-crash.txt` | the last crash (fields of `crash`) | after sending, or at start when stats are off |
 | `usage-stats-session.txt` | this session so far (fields of `session_end`), rewritten once a minute | when the app closes normally, at the next start after it was sent or queued, and when stats are turned off |
@@ -264,8 +337,9 @@ The site's own privacy page is the authority: <https://uareforged.pages.dev/priv
 day and the country (from Cloudflare) are noted with each message; the IP address and the user agent are never
 stored; the install number is kept only as a salted SHA-256 hash; crash reports, performance summaries, mission
 results, loading times, session summaries and error codes are kept as totals (one example report per crash type);
-bug reports are kept one per reference without the install number; usage counts (app and mission starts) are
-deleted after 400 days, mission results, loading times, session summaries and bug reports after 90 days.
+bug reports are kept one per reference without the install number; the v4 setup stages, training lessons finished,
+hosting and joining results are kept as daily totals only; usage counts (app and mission starts) are
+deleted after 400 days, mission results, loading times, session summaries and bug reports after 90 days, the v4 daily totals after 90 days.
 
 ## Libraries
 
@@ -276,6 +350,10 @@ Random bytes: `getentropy` (macOS), `BCryptGenRandom` (Windows), `arc4random_buf
 
 ## Version history
 
+- **v4** (the releases after UA Reforged 0.8.7 / 0.9.2): `level_end` result `done` (Training Mission 1 / 2 finished); new events `setup`,
+  `coop_host`, `coop_join`. Only bodies that use one of these say `"v":4`; the rest stay `"v":3`. A server without v4
+  refuses those bodies with `400` (unknown event or value); the app drops them (no retry, not queued, nothing logged
+  except the `UA_STATS_DEBUG` console line).
 - **v3** (UA Reforged 0.8.1 / 0.9.1): first public version. Adds `level_end`, `session_end`, `bug_report`;
   `load_ms` on `level_start`; `ram_gb`, `cpu_cores`, `refresh_hz`, `display` on `launch`. `level_start` moves to the
   first playable frame.

@@ -12,6 +12,7 @@
 # Environment (all optional):
 #   UA_OUT          output dir                    (default: <repo>/build/macos)
 #   UA_DEPS_PREFIX  an already built deps prefix  (default: $UA_OUT/deps/prefix, built here)
+#   UA_DEPS_SRC     the deps' unpacked sources    (default: src/ next to the prefix; the licence texts come from it)
 #   JOBS            parallel build jobs           (default: all cores)
 #   UA_RELEASE_DATE the one timestamp every zip entry carries (default: the release date below)
 #
@@ -24,9 +25,14 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+. "$ROOT/packaging/release-id.sh"   # one build identity for every platform of a release
 OUT="${UA_OUT:-$ROOT/build/macos}"
 PREFIX="${UA_DEPS_PREFIX:-$OUT/deps/prefix}"
-SRCDIR="$OUT/deps/src"
+# the deps' sources (licence texts, fetched.sha256) sit next to the prefix they were built into, also when
+# UA_DEPS_PREFIX points at a prefix built earlier (through a link or not); UA_DEPS_SRC names them outright
+if [ -n "${UA_DEPS_SRC:-}" ]; then SRCDIR="$UA_DEPS_SRC"
+elif [ -f "$PREFIX/.done" ] && [ "${FORCE:-0}" != 1 ]; then SRCDIR="$(cd -P "$PREFIX/.." && pwd)/src"   # a built prefix; a (re)build fetches into its own src
+else SRCDIR="$(dirname "$PREFIX")/src"; fi
 EBUILD="$OUT/engine-build"
 APPNAME="UA Reforged"
 APP="$OUT/$APPNAME.app"
@@ -48,25 +54,25 @@ command -v cmake >/dev/null || die "need cmake"
 command -v pkg-config >/dev/null || die "need pkg-config"
 
 # ---------------------------------------------------------------- deps
-# name|url|sha256 (SKIP = record the hash in licenses/third-party-sources.sha256 only)
+. "$ROOT/packaging/fetch-verified.sh"
+# name|url|sha256
 DEPS="
-SDL2-2.32.10|https://github.com/libsdl-org/SDL/releases/download/release-2.32.10/SDL2-2.32.10.tar.gz|SKIP
-SDL2_image-2.8.8|https://github.com/libsdl-org/SDL_image/releases/download/release-2.8.8/SDL2_image-2.8.8.tar.gz|SKIP
-SDL2_ttf-2.24.0|https://github.com/libsdl-org/SDL_ttf/releases/download/release-2.24.0/SDL2_ttf-2.24.0.tar.gz|SKIP
-SDL2_net-2.2.0|https://github.com/libsdl-org/SDL_net/releases/download/release-2.2.0/SDL2_net-2.2.0.tar.gz|SKIP
-libogg-1.3.6|https://downloads.xiph.org/releases/ogg/libogg-1.3.6.tar.gz|SKIP
-libvorbis-1.3.7|https://downloads.xiph.org/releases/vorbis/libvorbis-1.3.7.tar.gz|SKIP
-lua-5.5.0|https://www.lua.org/ftp/lua-5.5.0.tar.gz|SKIP
-ffmpeg-8.1.2|https://ffmpeg.org/releases/ffmpeg-8.1.2.tar.xz|SKIP
+SDL2-2.32.10|https://github.com/libsdl-org/SDL/releases/download/release-2.32.10/SDL2-2.32.10.tar.gz|5f5993c530f084535c65a6879e9b26ad441169b3e25d789d83287040a9ca5165
+SDL2_image-2.8.8|https://github.com/libsdl-org/SDL_image/releases/download/release-2.8.8/SDL2_image-2.8.8.tar.gz|2213b56fdaff2220d0e38c8e420cbe1a83c87374190cba8c70af2156097ce30a
+SDL2_ttf-2.24.0|https://github.com/libsdl-org/SDL_ttf/releases/download/release-2.24.0/SDL2_ttf-2.24.0.tar.gz|0b2bf1e7b6568adbdbc9bb924643f79d9dedafe061fa1ed687d1d9ac4e453bfd
+SDL2_net-2.2.0|https://github.com/libsdl-org/SDL_net/releases/download/release-2.2.0/SDL2_net-2.2.0.tar.gz|4e4a891988316271974ff4e9585ed1ef729a123d22c08bd473129179dc857feb
+libogg-1.3.6|https://downloads.xiph.org/releases/ogg/libogg-1.3.6.tar.gz|83e6704730683d004d20e21b8f7f55dcb3383cdf84c0daedf30bde175f774638
+libvorbis-1.3.7|https://downloads.xiph.org/releases/vorbis/libvorbis-1.3.7.tar.gz|0e982409a9c3fc82ee06e08205b1355e5c6aa4c36bca58146ef399621b0ce5ab
+lua-5.5.0|https://www.lua.org/ftp/lua-5.5.0.tar.gz|57ccc32bbbd005cab75bcc52444052535af691789dba2b9016d5c50640d68b3d
+ffmpeg-8.1.2|https://ffmpeg.org/releases/ffmpeg-8.1.2.tar.xz|464beb5e7bf0c311e68b45ae2f04e9cc2af88851abb4082231742a74d97b524c
 "
 
 fetch() { # name url sha -> extracted dir $SRCDIR/name
-    local name="$1" url="$2" sha="$3" file="$SRCDIR/${url##*/}"
+    local name="$1" url="$2" sha="$3"
+    local file="$SRCDIR/${url##*/}"
     mkdir -p "$SRCDIR"
-    [ -f "$file" ] || curl -fsSL --retry 6 --retry-delay 10 --retry-all-errors --connect-timeout 20 -o "$file" "$url"
-    local got; got="$(shasum -a 256 "$file" | awk '{print $1}')"
-    if [ "$sha" != SKIP ] && [ "$got" != "$sha" ]; then die "sha256 mismatch for $file: $got"; fi
-    echo "$got  ${url##*/}" >> "$SRCDIR/fetched.sha256"
+    fetch_verified "$url" "$file" "$sha" || die "could not verify $name"
+    echo "$sha  ${file##*/}" >> "$SRCDIR/fetched.sha256"
     rm -rf "${SRCDIR:?}/$name"; tar -xf "$file" -C "$SRCDIR"
 }
 
@@ -136,7 +142,7 @@ build_engine() {
         -DCMAKE_SKIP_RPATH=ON -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath,@executable_path/../Frameworks" \
         -DCMAKE_C_FLAGS="$PMAP" \
         -DCMAKE_CXX_FLAGS="$PMAP" \
-        -DUA_BUILD_ID="${UA_BUILD_ID:-dev}" -DUA_TEST_HOOKS="${UA_TEST_HOOKS:-OFF}" \
+        -DUA_BUILD_ID="$UA_BUILD_ID" -DUA_RELEASE_LABEL="$UA_RELEASE_LABEL" -DUA_TEST_HOOKS="${UA_TEST_HOOKS:-OFF}" \
         >"$OUT/engine-configure.log" 2>&1 || { tail -30 "$OUT/engine-configure.log"; die "engine configure"; }
     cmake --build "$EBUILD" -j"$JOBS" >"$OUT/engine-build.log" 2>&1 \
         || { grep -m20 -E "error" "$OUT/engine-build.log"; die "engine build"; }
@@ -189,22 +195,53 @@ build_app() {
         printf '# TEST BUILD: updates signed with the test key are accepted too\nupdate_key_test\t%s\n' "$(tr -d '\n' < "$ROOT/tests/launcher/update-key-test.txt")" >> "$R/downloads.txt"
     elif grep -q '^update_key_test' "$R/downloads.txt"; then die "a release build must not accept the test update key"; fi
     sed -e "s/@VERSION@/$VERSION/" -e "s/@BUILD@/$VERSION/" -e "s/@MINOS@/$MINOS/" "$PKGDIR/Info.plist.in" > "$C/Info.plist"
+    # join links: the small helper app that owns the uareforged scheme and starts the game with the link (link-helper.m)
+    local H="$C/Helpers/UA Reforged Link.app"
+    mkdir -p "$H/Contents/MacOS"
+    clang -arch arm64 -mmacosx-version-min=$MINOS -O2 -fobjc-arc -Wall -I"$PKGDIR" -framework Cocoa "$PKGDIR/link-helper.m" \
+        -o "$H/Contents/MacOS/UA Reforged Link" || die "link helper"
+    strip -S "$H/Contents/MacOS/UA Reforged Link"
+    sed -e "s/@VERSION@/$VERSION/" -e "s/@BUILD@/$VERSION/" -e "s/@MINOS@/$MINOS/" -e "s/@SCHEME@/uareforged/" \
+        -e "s/@BUNDLE_ID@/io.github.ameliaaura.uareforged.link/" "$PKGDIR/LinkHelper.plist.in" > "$H/Contents/Info.plist"
     cp "$PKGDIR/AppIcon.icns" "$R/AppIcon.icns"
     mkdir -p "$R/licenses"
     cp "$ROOT/LICENSE" "$R/licenses/UA-Reforged-engine-GPL-2.0.txt"
     cp "$ROOT/CREDITS.md" "$R/licenses/CREDITS.md"
-    if [ -f "$SRCDIR/fetched.sha256" ]; then cp "$SRCDIR/fetched.sha256" "$R/licenses/third-party-sources.sha256"; fi
+    # each library's own licence text and the source checksums, from the deps' sources (no stand-in line: a missing
+    # text stops the build; with a reused prefix the sources are found next to it, or set UA_DEPS_SRC)
+    [ -f "$SRCDIR/fetched.sha256" ] || die "no $SRCDIR/fetched.sha256 (the deps' sources; set UA_DEPS_SRC)"
+    cp "$SRCDIR/fetched.sha256" "$R/licenses/third-party-sources.sha256"
     for d in SDL2-2.32.10 SDL2_image-2.8.8 SDL2_ttf-2.24.0 SDL2_net-2.2.0 libogg-1.3.6 libvorbis-1.3.7; do
-        cp "$SRCDIR/$d/"LICENSE.txt "$R/licenses/$d.txt" 2>/dev/null || cp "$SRCDIR/$d/COPYING" "$R/licenses/$d.txt" 2>/dev/null \
-            || echo "$d: zlib/BSD licence, see the project's source release" > "$R/licenses/$d.txt"
+        if [ -f "$SRCDIR/$d/LICENSE.txt" ]; then cp "$SRCDIR/$d/LICENSE.txt" "$R/licenses/$d.txt"
+        elif [ -f "$SRCDIR/$d/COPYING" ]; then cp "$SRCDIR/$d/COPYING" "$R/licenses/$d.txt"
+        else die "no licence text in $SRCDIR/$d (LICENSE.txt or COPYING; set UA_DEPS_SRC)"; fi
     done
-    cp "$SRCDIR/ffmpeg-8.1.2/COPYING.LGPLv2.1" "$R/licenses/ffmpeg-8.1.2-LGPL-2.1.txt" 2>/dev/null \
-        || echo "FFmpeg 8.1.2, LGPL 2.1 or later: https://ffmpeg.org/legal.html" > "$R/licenses/ffmpeg-8.1.2-LGPL-2.1.txt"
-    printf 'Lua 5.5.0 - MIT licence, see https://www.lua.org/license.html\n' > "$R/licenses/lua-5.5.0.txt"
+    [ -f "$SRCDIR/ffmpeg-8.1.2/COPYING.LGPLv2.1" ] || die "no FFmpeg licence text in $SRCDIR/ffmpeg-8.1.2 (set UA_DEPS_SRC)"
+    cp "$SRCDIR/ffmpeg-8.1.2/COPYING.LGPLv2.1" "$R/licenses/ffmpeg-8.1.2-LGPL-2.1.txt"
+    # Lua's licence is the notice at the end of src/lua.h (the source tarball has no separate licence file)
+    lua_licence "$SRCDIR/lua-5.5.0/src/lua.h" > "$R/licenses/lua-5.5.0.txt" || die "no Lua licence text in $SRCDIR/lua-5.5.0/src/lua.h (set UA_DEPS_SRC)"
+    # built into the engine from src/third_party (the co-op host's router port forwarding)
+    cp "$ROOT/src/third_party/miniupnpc/LICENSE" "$R/licenses/miniupnpc-2.3.3.txt"
     cp "$PKGDIR/README-mac.txt" "$R/README-mac.txt"
+    # every licence and notice inside the app (the zip's own top-level files are checked in build_zip)
+    sed -n "s|^$APPNAME.app/||p" "$PKGDIR/notices.txt" > "$OUT/notices-app.txt"
+    ( cd "$APP" && find . -type f | sed 's|^\./||' ) > "$OUT/app-files.txt"
+    bash "$ROOT/packaging/check-notices.sh" "$OUT/notices-app.txt" "$OUT/app-files.txt" "app" "$APP" || die "licence check failed (app)"
 
     sign_app "$APP"
     du -sh "$APP"
+}
+
+# lua_licence <lua.h>: the copyright and permission notice at the end of Lua's lua.h, without the comment frame
+lua_licence() {
+    [ -f "$1" ] || return 1
+    local t
+    t="$(awk '/^\* Copyright \(C\) [0-9]+-[0-9]+ Lua\.org, PUC-Rio\.$/ { on = 1 }
+              on && /^\*+\/$/ { exit }
+              on { sub(/^\* ?/, ""); print }' "$1")"
+    case "$t" in *"Permission is hereby granted, free of charge"*"SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.") ;;
+        *) return 1 ;; esac
+    printf '%s\n' "$t"
 }
 
 # ad-hoc signature (required for arm64 code to run at all); NOT Developer ID. Extended attributes go first.
@@ -213,6 +250,7 @@ sign_app() {
     xattr -cr "$app"
     for f in "$c/Frameworks/"*.dylib; do codesign --force -s - "$f"; done
     codesign --force -s - "$c/MacOS/UA_source"
+    [ -d "$c/Helpers/UA Reforged Link.app" ] && codesign --force -s - "$c/Helpers/UA Reforged Link.app"
     codesign --force -s - "$app"
     codesign --verify --strict "$app" && echo "codesign: ad-hoc signature verifies"
 }
@@ -234,6 +272,9 @@ build_zip() {
     # one fixed timestamp, normalised modes, no owner ids / extra fields / AppleDouble entries (mkzip.py)
     python3 "$PKGDIR/mkzip.py" --date "$RELEASE_DATE" --first "READ ME FIRST - how to open on a Mac.txt" "$ZIP" "$st/UA Reforged"
     rm -rf "$st"
+    zipinfo -1 "$ZIP" > "$OUT/zip-files.txt" || die "cannot list $ZIP"
+    sed -n 's|^UA Reforged/||p' "$OUT/zip-files.txt" > "$OUT/zip-files-rel.txt"
+    bash "$ROOT/packaging/check-notices.sh" "$PKGDIR/notices.txt" "$OUT/zip-files-rel.txt" "zip" || { rm -f "$ZIP"; die "licence check failed (zip)"; }
     ls -l "$ZIP"; ( cd "$OUT" && shasum -a 256 "$(basename "$ZIP")" | tee "$(basename "$ZIP").sha256" )
 }
 

@@ -1,12 +1,15 @@
 #ifndef ZNDNET_NETUSER_H_INCLUDED
 #define ZNDNET_NETUSER_H_INCLUDED
 
+#include <atomic>
+#include <cctype>
 #include <deque>
 #include <list>
 #include <string>
 #include <vector>
 
 #include "utils.h"
+#include "rxseen.h"
 
 namespace ZNDNet
 {
@@ -20,11 +23,12 @@ struct NetUser
         STATUS_CONNECTED        = 2
     };
 
-    uint64_t ID;
+    // written by the update thread, read by the game thread too (a client's own connection: its id, session and status)
+    std::atomic<uint64_t> ID;
     std::string name;
-    IPaddress addr;
-    uint64_t sesID;
-    uint8_t status;
+    NetAddr addr;
+    std::atomic<uint64_t> sesID;
+    std::atomic<uint8_t> status;
 
     uint64_t pingTime;
     uint32_t pingSeq;
@@ -33,6 +37,12 @@ struct NetUser
 
     int32_t latence;
     uint32_t seqid;
+
+    uint64_t token;        // the host: this connection's session token (its later packets carry it)
+    uint64_t reanswerAt;   // the host: a repeated handshake is answered again no sooner than this
+    uint64_t relayBytes;   // the host: what it may still pass on from this player to the others (bytes)
+    uint64_t relayAt;      // ... as of this time
+    RecvSeen rxSeen;       // the host: the guaranteed messages this connection already delivered
 
     int32_t __idx;
 
@@ -43,8 +53,7 @@ struct NetUser
     {
         ID = 0;
         name = "";
-        addr.host = 0;
-        addr.port = 0;
+        addr = NetAddr();
         sesID = 0;
         status = STATUS_DISCONNECTED;
 
@@ -55,6 +64,10 @@ struct NetUser
 
         latence = 0;
         seqid = 0;
+        token = 0;
+        reanswerAt = 0;
+        relayBytes = 0;
+        relayAt = 0;
 
         __idx = -1;
         __master = NULL;
@@ -116,7 +129,7 @@ public:
         usr->status = NetUser::STATUS_DISCONNECTED;
     }
 
-    NetUser *FindByIP(const IPaddress &addr)
+    NetUser *FindByIP(const NetAddr &addr)
     {
         for(NetUserList::iterator it = activeUsers.begin() ; it != activeUsers.end(); it++)
         {
@@ -144,7 +157,11 @@ public:
         {
             if ( (*it)->name.size() == name.size() )
             {
-                if ( strcmp((*it)->name.c_str(), name.c_str()) == 0 )
+                // without regard to case: the game tells players apart that way
+                bool same = true;
+                for (size_t i = 0; i < name.size() && same; i++)
+                    same = tolower((unsigned char)(*it)->name[i]) == tolower((unsigned char)name[i]);
+                if ( same )
                     return (*it);
             }
         }

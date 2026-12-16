@@ -10,6 +10,16 @@
 // Header only, no game headers, so tests/controller_settings_test.cpp can check it.
 namespace InputAim
 {
+// Keyboard only, before combining the mouse, pad or joystick. W is positive
+// on the speed axis but nose down is negative. Keep the arrow keys as well.
+// Combining matching keys must never double the pitch rate.
+inline void HelicopterKeys(float &pitch, float &thrust, float lift)
+{
+    const float tilt = pitch - thrust;
+    pitch = tilt < -1.0f ? -1.0f : (tilt > 1.0f ? 1.0f : tilt);
+    thrust = lift;
+}
+
 // tank / car, stick layout AIM: stick Y -> gun pitch
 inline float StickToGun(float stickY, bool invert)
 {

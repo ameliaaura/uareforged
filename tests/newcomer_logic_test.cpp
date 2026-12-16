@@ -322,6 +322,200 @@ int main()
     // show / gap timing stays short and non-blocking
     CHECK(kShowMs >= 8000 && kShowMs <= 20000 && kGraceMs < 3000 && kGapMs >= 1000);
 
+    // ---------------------------------------------------------------- the co-op card: once per profile
+    {
+        Store s = NewStore();
+        const Facts f = Player();
+        CHECK(CoopCardDue(s, f, true));
+        CHECK(!CoopCardDue(s, f, false));                   // a solo mission: never
+        Facts vr = f;
+        vr.desktop = false;
+        CHECK(!CoopCardDue(s, vr, true));                   // VR / the Quest: never
+        Facts scripted = f;
+        scripted.scripted = true;
+        CHECK(!CoopCardDue(s, scripted, true));
+        Store off = s;
+        off.tipsOn = false;
+        CHECK(!CoopCardDue(off, f, true));                  // Beginner tips off: never
+        CHECK(!CoopCardDue(Store(), f, true));              // a returning player's profile (no tips file): as its tips
+        // seen: kept in the file with the other cards, read back, never due again
+        s.coopSeen = true;
+        MarkSeen(&s, CARD_HOST);
+        Store r;
+        Parse(Serialize(s), &r);
+        CHECK(r.coopSeen && Seen(r, CARD_HOST) && SeenCount(r) == 1 && !CoopCardDue(r, f, true));
+        Store alone = NewStore();
+        alone.coopSeen = true;
+        Store r2;
+        Parse(Serialize(alone), &r2);
+        CHECK(r2.coopSeen && SeenCount(r2) == 0);
+        CHECK(Serialize(alone).find("seen = coop\n") != std::string::npos);
+        // an older file without it: not seen; an unknown item next to it is ignored
+        Store r3;
+        Parse("tips = on\nseen = host,zzz\n", &r3);
+        CHECK(!r3.coopSeen && Seen(r3, CARD_HOST));
+        // a solo card never comes from the co-op flag, the co-op flag changes no solo card
+        State st;
+        st.levelId = kTraining1;
+        CHECK(DueAt(r, st, 600000) != CARD_HOST);
+        // Reset tips brings it back
+        ResetTips(&r);
+        CHECK(!r.coopSeen && CoopCardDue(r, f, true));
+        CHECK(kCoopShowMs > kShowMs && kCoopDelayMs >= 1000);
+
+        // the close key: the first candidate no binding uses
+        const int cand[] = {11, 12, 13};
+        const int none[] = {0};
+        const int b1[] = {11, 40};
+        const int all[] = {13, 12, 11};
+        CHECK(FreeKey(cand, 3, none, 1) == 11);
+        CHECK(FreeKey(cand, 3, b1, 2) == 12);
+        CHECK(FreeKey(cand, 3, all, 3) == 0);
+    }
+
+    // ---------------------------------------------------------------- the look card: once per profile
+    {
+        Store s = NewStore();
+        const Facts f = Player();
+        CHECK(LookCardDue(s, f, 2, true));                  // a real mission, the switch works here
+        CHECK(LookCardDue(s, f, 40, true));
+        CHECK(!LookCardDue(s, f, kTraining1, true));        // the Training Missions: their own lesson cards only
+        CHECK(!LookCardDue(s, f, kTraining2, true));
+        CHECK(!LookCardDue(s, f, kTraining3, true));
+        CHECK(!LookCardDue(s, f, 0, true));
+        CHECK(!LookCardDue(s, f, 2, false));                // no Reforge pack, a skirmish, the benchmark: never
+        Facts net = f;
+        net.netGame = true;
+        CHECK(!LookCardDue(s, net, 2, true));               // multiplayer and co-op: never
+        Facts vr = f;
+        vr.desktop = false;
+        CHECK(!LookCardDue(s, vr, 2, true));                // VR / the Quest: never
+        Facts scripted = f;
+        scripted.scripted = true;
+        CHECK(!LookCardDue(s, scripted, 2, true));
+        Store off = s;
+        off.tipsOn = false;
+        CHECK(!LookCardDue(off, f, 2, true));               // Beginner tips off: never
+        CHECK(!LookCardDue(Store(), f, 2, true));           // a profile without a tips file: as its tips (none)
+        // seen: kept with the other cards, read back, never due again; the other cards and the co-op card unchanged
+        s.lookSeen = true;
+        Store r;
+        Parse(Serialize(s), &r);
+        CHECK(r.lookSeen && !r.coopSeen && SeenCount(r) == 0 && !LookCardDue(r, f, 2, true));
+        CHECK(Serialize(s).find("seen = look\n") != std::string::npos);
+        Store both = NewStore();
+        both.coopSeen = true;
+        both.lookSeen = true;
+        MarkSeen(&both, CARD_GATE);
+        CHECK(Serialize(both).find("seen = gate,coop,look\n") != std::string::npos);
+        Store rb;
+        Parse(Serialize(both), &rb);
+        CHECK(rb.coopSeen && rb.lookSeen && Seen(rb, CARD_GATE) && SeenCount(rb) == 1);
+        Store old;
+        Parse("tips = on\nseen = host,coop\n", &old);   // a file from before the look card: not seen
+        CHECK(!old.lookSeen && old.coopSeen && LookCardDue(old, f, 2, true));
+        // the look card changes no solo card's timing
+        State st;
+        st.levelId = kTraining1;
+        CHECK(DueAt(r, st, 4500) == DueAt(NewStore(), st, 4500));
+        // Reset tips brings it back
+        ResetTips(&r);
+        CHECK(!r.lookSeen && LookCardDue(r, f, 2, true));
+        CHECK(kLookDelayMs >= 120000 && kLookShowMs >= kShowMs && kLookShowMs <= 20000);
+        CHECK(TrainingLevel(kTraining1) && TrainingLevel(kTraining2) && TrainingLevel(kTraining3) && !TrainingLevel(2));
+    }
+
+    // the first squad step by step (Training 1 / 2, Reforged look)
+    {
+        StepState ss;
+        State st;
+        st.levelId = kTraining1;
+        st.now = 1000;
+        CHECK(FirstSquadStep(&ss, st, false) == STEP_NONE);        // not before the Host Station card is over
+        st.now = 9000;
+        CHECK(FirstSquadStep(&ss, st, true) == STEP_CREATE);
+        st.now = 70000;                                            // a minute later: still there (no time-out)
+        CHECK(FirstSquadStep(&ss, st, true) == STEP_CREATE);
+        st.createListOpen = true;
+        CHECK(FirstSquadStep(&ss, st, true) == STEP_PLACE);
+        st.createListOpen = false;                                 // closed without a squad (cancel, bad ground): back
+        CHECK(FirstSquadStep(&ss, st, true) == STEP_CREATE);
+        st.createListOpen = true;
+        CHECK(FirstSquadStep(&ss, st, true) == STEP_PLACE);
+        st.squads = 1;
+        st.now = 80000;
+        CHECK(FirstSquadStep(&ss, st, true) == STEP_DONE);
+        st.now = 80000 + kStepDoneMs - 1;
+        CHECK(FirstSquadStep(&ss, st, true) == STEP_DONE);
+        st.now = 80000 + kStepDoneMs;
+        CHECK(FirstSquadStep(&ss, st, true) == STEP_NONE);
+        st.squads = 0;                                             // the squad lost later: the steps do not come back
+        CHECK(FirstSquadStep(&ss, st, true) == STEP_NONE);
+        // hidden with its key: gone for the mission, whatever happens
+        StepState h;
+        State t;
+        t.now = 9000;
+        CHECK(FirstSquadStep(&h, t, true) == STEP_CREATE);
+        h.dismissed = true;
+        CHECK(FirstSquadStep(&h, t, true) == STEP_NONE);
+        t.createListOpen = true;
+        CHECK(FirstSquadStep(&h, t, true) == STEP_NONE);
+        // a squad before the steps began (the player skipped ahead): never shown
+        StepState k;
+        State u;
+        u.now = 3000;
+        u.squads = 2;
+        CHECK(FirstSquadStep(&k, u, false) == STEP_NONE);
+        u.now = 9000;
+        CHECK(FirstSquadStep(&k, u, true) == STEP_NONE);
+        CHECK(StepsReplace(CARD_CREATE) && StepsReplace(CARD_CREATE_LIST) && !StepsReplace(CARD_JUMP) && !StepsReplace(CARD_HOST));
+    }
+
+    // the step line and the other cards (src/newcomer.cpp Frame: the card chosen for the place, as it picks it)
+    {
+        auto pick = [](const Store &s, const State &st, const StepState &ss, bool steps) {
+            int c = NextCard(s, st, steps);
+            if ( c != CARD_NONE && steps && !UrgentCard(c) && StepHoldsPlace(ss, st) )
+                c = CARD_NONE;
+            return c;
+        };
+        // Training 2, no squad yet (the Host Station card was seen in Training 1): the steps start at once and hold
+        // the place; the map card (due early in Training 2) waits for them
+        Store s = NewStore();
+        MarkSeen(&s, CARD_HOST);
+        StepState ss;
+        State st;
+        st.levelId = kTraining2;
+        st.now = kTraining2MapMs + 1000;
+        CHECK(FirstSquadStep(&ss, st, true) == STEP_CREATE);
+        CHECK(NextCard(s, st, true) == CARD_MAP);                  // due ...
+        CHECK(pick(s, st, ss, true) == CARD_NONE);                 // ... but the step line keeps its place
+        st.attacked = true;
+        CHECK(pick(s, st, ss, true) == CARD_ATTACK);               // an urgent card still comes
+        st.attacked = false;
+        st.squads = 1;                                             // the first squad: "Squad created" for a moment
+        CHECK(FirstSquadStep(&ss, st, true) == STEP_DONE);
+        CHECK(pick(s, st, ss, true) == CARD_NONE);
+        st.now += kStepDoneMs;
+        CHECK(FirstSquadStep(&ss, st, true) == STEP_NONE);
+        CHECK(pick(s, st, ss, true) == CARD_MAP);                  // the line is over: the map card now
+        // hidden with its key before the squad: the place is free again, and the create card (due, never shown while
+        // the steps run) does not stand in front of the later cards
+        Store h = NewStore();
+        MarkSeen(&h, CARD_HOST);
+        StepState hs;
+        State t;
+        t.levelId = kTraining2;
+        t.now = kIdleCreateMs + 1000;                              // the create card is due as well
+        CHECK(FirstSquadStep(&hs, t, true) == STEP_CREATE);
+        hs.dismissed = true;
+        CHECK(StepsReplace(NextCard(h, t)));                       // the plain ranking picks the create card first ...
+        CHECK(pick(h, t, hs, true) == CARD_MAP);                   // ... with the steps it is passed over: the map card
+        CHECK(!StepHoldsPlace(hs, t));
+        // the 1998 look (no steps): the create card as before
+        CHECK(pick(h, t, hs, false) == CARD_CREATE);
+    }
+
     std::printf("newcomer_logic_test: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

@@ -13,6 +13,14 @@ SetCompressor /SOLID lzma
 !define STUB "UA Reforged.exe"
 !define UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\UAReforged"
 !define DATADIR "$LOCALAPPDATA\UA Reforged"
+; join links (uareforged://join/<code>, from the site's join page) for this user only; the starter checks the link
+; (stub/join_arg.h) and the game checks it again (src/join_link.h)
+!define LINKKEY "Software\Classes\uareforged"
+!define LINKCMD '"$INSTDIR\${STUB}" -joinlink "%1"'
+; Windows Firewall for co-op hosting (launcher\firewall.ps1): the player's choice on the "Playing together" page; the
+; rule itself needs one Windows permission prompt (UAC). Unticked or declined: nothing changes, the install goes on.
+!define PS '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass'
+!define ENGINE "$INSTDIR\engine\UA-Reforged-engine.exe"
 
 Name "${APPNAME}"
 OutFile "${OUTFILE}"
@@ -35,6 +43,7 @@ VIAddVersionKey "Comments" "Installer for UA Reforged, an open-source game engin
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
+!include "nsDialogs.nsh"
 
 !define MUI_ICON "${ICON}"
 !define MUI_UNICON "${ICON}"
@@ -48,6 +57,7 @@ VIAddVersionKey "Comments" "Installer for UA Reforged, an open-source game engin
 !define MUI_FINISHPAGE_SHOWREADME_NOTCHECKED
 
 !insertmacro MUI_PAGE_WELCOME
+Page custom FirewallPage FirewallLeave
 ; no components page: the desktop shortcut is always made on a new install (the uninstaller removes it); an update
 ; keeps the desktop as the player left it (SecDesktop)
 ; no folder page and no file list: both would show the player's account folder (it shows when they stream or share
@@ -65,6 +75,37 @@ VIAddVersionKey "Comments" "Installer for UA Reforged, an open-source game engin
 Var WASINSTALLED
 Function .onInit
   ReadRegStr $WASINSTALLED HKCU "${UNINSTKEY}" "InstallLocation"
+FunctionEnd
+
+; "Playing together": one tick box, ticked; the page is left out when the rule is already there
+Var FWBOX
+Var FWWANT
+Function FirewallPage
+  StrCpy $FWWANT 0
+  ${If} ${FileExists} "$INSTDIR\launcher\firewall.ps1"
+    nsExec::ExecToStack '${PS} -File "$INSTDIR\launcher\firewall.ps1" check "${ENGINE}"'
+    Pop $0
+    Pop $1
+    StrCpy $1 $1 7
+    ${If} $1 == "allowed"
+      Abort
+    ${EndIf}
+  ${EndIf}
+  !insertmacro MUI_HEADER_TEXT "Playing together" "Co-op games with friends"
+  nsDialogs::Create 1018
+  Pop $0
+  ${NSD_CreateLabel} 0 0 100% 36u "You can host co-op games and your friends join them over the internet or your home network. For that, Windows Firewall must let UA Reforged receive their game traffic."
+  Pop $0
+  ${NSD_CreateCheckbox} 0 44u 100% 12u "Let friends join games I host. Windows will ask for permission once."
+  Pop $FWBOX
+  ${NSD_Check} $FWBOX
+  ${NSD_CreateLabel} 0 62u 100% 48u "This adds one rule for UA Reforged's game file only, and only for the kind of traffic the game uses (UDP), on home and public networks. Nothing else changes. Untick it, or say No when Windows asks, and the game still installs; friends may then not be able to join games you host. Uninstalling UA Reforged removes the rule."
+  Pop $0
+  nsDialogs::Show
+FunctionEnd
+
+Function FirewallLeave
+  ${NSD_GetState} $FWBOX $FWWANT
 FunctionEnd
 
 Function LaunchGame
@@ -97,6 +138,25 @@ Section "${APPNAME} (required)" SecMain
   WriteRegDWORD HKCU "${UNINSTKEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTKEY}" "NoRepair" 1
   WriteRegDWORD HKCU "${UNINSTKEY}" "EstimatedSize" ${EST_KB}
+
+  WriteRegStr HKCU "${LINKKEY}" "" "URL:UA Reforged join link"
+  WriteRegStr HKCU "${LINKKEY}" "URL Protocol" ""
+  WriteRegStr HKCU "${LINKKEY}\DefaultIcon" "" '"$INSTDIR\${STUB}",0'
+  WriteRegStr HKCU "${LINKKEY}\shell\open\command" "" '${LINKCMD}'
+
+  ; the firewall rule the player asked for on "Playing together" (never in a silent run)
+  ${IfNot} ${Silent}
+  ${AndIf} $FWWANT == ${BST_CHECKED}
+    ClearErrors
+    ExecShellWait "runas" "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "$INSTDIR\launcher\firewall.ps1" add "${ENGINE}"' SW_HIDE
+    nsExec::ExecToStack '${PS} -File "$INSTDIR\launcher\firewall.ps1" check "${ENGINE}"'
+    Pop $0
+    Pop $1
+    StrCpy $1 $1 7
+    ${If} $1 != "allowed"
+      MessageBox MB_OK|MB_ICONINFORMATION "Windows did not add the permission, so friends may not be able to join games you host. UA Reforged is installed and works as usual. To add it later, see How to play together on the UA Reforged website."
+    ${EndIf}
+  ${EndIf}
 SectionEnd
 
 ; the desktop shortcut: made by every install the player runs; a silent update over an existing install makes it only
@@ -132,9 +192,27 @@ Section "Uninstall"
     Pop $3
   ${EndIf}
 
+  ; our firewall rule (one Windows permission prompt; not in a silent run). Declined: the rule stays and does nothing
+  ; (its game file is gone); Windows Security > Firewall > Advanced settings lists it as "UA Reforged co-op hosting".
+  ${IfNot} ${Silent}
+  ${AndIf} ${FileExists} "$INSTDIR\launcher\firewall.ps1"
+    nsExec::ExecToStack '${PS} -File "$INSTDIR\launcher\firewall.ps1" ours "${ENGINE}"'
+    Pop $0
+    Pop $1
+    StrCpy $1 $1 3
+    ${If} $1 == "yes"
+      ExecShellWait "runas" "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "$INSTDIR\launcher\firewall.ps1" remove' SW_HIDE
+    ${EndIf}
+  ${EndIf}
+
   Delete "$DESKTOP\${APPNAME}.lnk"
   RMDir /r "$SMPROGRAMS\${APPNAME}"
   DeleteRegKey HKCU "${UNINSTKEY}"
+  ; the join link registration, only while it is still this install's
+  ReadRegStr $4 HKCU "${LINKKEY}\shell\open\command" ""
+  ${If} $4 == '${LINKCMD}'
+    DeleteRegKey HKCU "${LINKKEY}"
+  ${EndIf}
   ; only the named items the installer put down (generated list), never a blind delete of the folder
   !insertmacro UA_UNINSTALL_LIST
   Delete "$INSTDIR\Uninstall.exe"

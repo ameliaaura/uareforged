@@ -195,6 +195,23 @@ P() { echo "$T/sup-$1/reforge-pack"; }
 
 clean() { grep -q 'left= *$' <(grep 'RESULT' "$T/$1.log" | tail -1) && [ ! -e "$T/sup-$1/pack-patch-download/$Z1" ]; }   # no work folders left
 # holder <lock file> sh|ex: a background process holding that lock (as another launcher or its game would); prints its pid
+# kill_tree <pid> [pattern]: a launcher killed half way. Every process under <pid> (and any matching <pattern>) is
+# listed before any of them is killed, then all are killed together, and this returns only once none of them runs any
+# more. The pack download is curl | head >> .part: head is not under the launcher's name, and after curl dies it can
+# still write what is left in the pipe, so the size must not be read while it runs.
+kill_tree() {
+    local all="$1" new="$1" i
+    while [ -n "$new" ]; do
+        new="$(ps -A -o pid= -o ppid= | awk -v s=" $new " 'index(s, " " $2 " ") { printf "%s ", $1 }')"; all="$all $new"
+    done
+    [ -n "${2:-}" ] && all="$all $(pgrep -f "$2" | tr '\n' ' ')"
+    kill -TERM $all 2>/dev/null
+    for i in $(seq 50); do
+        ps -A -o pid= -o stat= | awk -v s=" $all " 'index(s, " " $1 " ") && $2 !~ /^Z/ { f = 1 } END { exit !f }' || return 0
+        [ "$i" = 20 ] && kill -KILL $all 2>/dev/null; sleep 0.1
+    done
+    echo "kill_tree: still running after 5 s:$all"; return 1
+}
 holder() { /usr/bin/perl -MFcntl=:flock -e 'open(F, ">>", $ARGV[0]) or die; flock(F, $ARGV[1] eq "sh" ? LOCK_SH : LOCK_EX) or die; sleep 120' "$1" "$2" </dev/null >/dev/null 2>&1 & local hp=$!; sleep 0.3; echo $hp; }
 
 # --- 1. installed 0.8.0, patch 0.8.0 -> 0.8.1: built next to the live pack, every file checked, switched
@@ -231,11 +248,11 @@ same "$(P drop)" p090 >/dev/null && [ "$(grep -c "^drop $Z9 range=[1-9]" "$T/ser
 CASE=cut; links "$(sign $Z9 0.8.0 0.9.0 slow)"
 ( run cut p080 ) & rp=$!
 for i in $(seq 100); do [ "$( (wc -c < "$T/sup-cut/partial-downloads/$Z9.part") 2>/dev/null || echo 0)" -gt 300000 ] && break; sleep 0.1; done
-pkill -P $rp 2>/dev/null; kill $rp 2>/dev/null; sleep 0.5; pkill -f "sup-cut" 2>/dev/null; wait $rp 2>/dev/null
+kill_tree $rp sup-cut; wait $rp 2>/dev/null
 have=$(wc -c < "$T/sup-cut/partial-downloads/$Z9.part" 2>/dev/null | tr -d ' '); same "$(P cut)" p080 >/dev/null && pack_ok=1 || pack_ok=0
 links "$(sign $Z9 0.8.0 0.9.0 ok)"; run cut -
 r="$(grep "^ok $Z9 range=[0-9]" "$T/server.log" | tail -1 | awk '{print $3}')"
-[ "$pack_ok" = 1 ] && [ "${have:-0}" -gt 0 ] && [ "$r" = "range=$have" ] && same "$(P cut)" p090 >/dev/null && ok "killed at $have bytes: pack untouched, next start carried on from that byte and installed" || bad "cut + resume ($have, $r)" "$T/cut.log"
+[ "$pack_ok" = 1 ] && [ "${have:-0}" -gt 0 ] && [ "$r" = "range=$have" ] && same "$(P cut)" p090 >/dev/null && ok "killed at $have bytes: pack untouched, next start carried on from that byte and installed" || bad "cut + resume (size after the kill $have, resumed from $r, pack untouched $pack_ok; requests: $(grep " $Z9 " "$T/server.log" | tr '\n' ';'))" "$T/cut.log"
 # --- 6. a killed launcher at every point of build, check and switch; the next start finishes or undoes it
 CASE=crash; links "$E1"; cbad=""; n=0
 for pt in download copy clone apply verify marker prev switch switched cleanup; do

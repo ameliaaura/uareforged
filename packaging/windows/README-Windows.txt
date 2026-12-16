@@ -136,14 +136,28 @@ The launcher writes %LOCALAPPDATA%\UA Reforged\launcher.log, the engine
 %LOCALAPPDATA%\UA Reforged\game\ENV\ypa_log.txt.
 
 
+PLAYING TOGETHER (WINDOWS FIREWALL)
+-----------------------------------
+To let friends join co-op games you host, Windows Firewall must let UA
+Reforged in. The installer offers this on its "Playing together" page: it
+adds one rule, "UA Reforged co-op hosting (UDP in)", for UA Reforged's game
+file only and only for UDP, on home and public networks. Windows asks for
+permission once. Uninstalling UA Reforged removes the rule.
+If you said no, or if the Windows question was hidden behind the game and
+Windows blocked the game, the launcher notices the block when you start
+UA Reforged and offers "Fix it" (Windows asks for permission once).
+
+
 PRIVACY
 -------
 Anonymous usage stats are optional and off unless you say yes (the first start
 asks once; Options > SEND ANONYMOUS USAGE STATS changes it). When on: crash
 reports, a performance summary after each mission, how missions end and how
 long they load, how long the app is open, the kind of controls used, coarse
-hardware steps (memory, cores, refresh rate, screen size), error codes and a
-usage count. No name, no IP, no files, no personal data. Options > REPORT A
+hardware steps (memory, cores, refresh rate, screen size), error codes, a
+usage count, how far a new install got (title screen, first mission), whether
+a training lesson was finished, and how hosting and joining co-op games went
+(never a code, an address or a name). No name, no IP, no files, no personal data. Options > REPORT A
 BUG opens the feedback form on the website in your browser. Details:
 https://github.com/ameliaaura/uareforged/blob/main/docs/usage-stats.md
 

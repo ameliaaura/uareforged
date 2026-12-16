@@ -17,6 +17,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+. "$ROOT/packaging/release-id.sh"   # one build identity for every platform of a release
 OUT="${UA_OUT:-/out}"
 WORK="${UA_WORK:-/work}"
 PREFIX="$WORK/deps/prefix"
@@ -37,17 +38,18 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 [ "$(uname -m)" = x86_64 ] || die "run this in an x86_64 (amd64) Linux environment"
 
 # ---------------------------------------------------------------- deps
-# name|url|sha256 (SKIP = record the hash in licenses/third-party-sources.sha256 only)
+. "$ROOT/packaging/fetch-verified.sh"
+# name|url|sha256
 DEPS="
-SDL2-2.32.10|https://github.com/libsdl-org/SDL/releases/download/release-2.32.10/SDL2-2.32.10.tar.gz|SKIP
-SDL2_image-2.8.8|https://github.com/libsdl-org/SDL_image/releases/download/release-2.8.8/SDL2_image-2.8.8.tar.gz|SKIP
-SDL2_ttf-2.24.0|https://github.com/libsdl-org/SDL_ttf/releases/download/release-2.24.0/SDL2_ttf-2.24.0.tar.gz|SKIP
-SDL2_net-2.2.0|https://github.com/libsdl-org/SDL_net/releases/download/release-2.2.0/SDL2_net-2.2.0.tar.gz|SKIP
-libogg-1.3.6|https://downloads.xiph.org/releases/ogg/libogg-1.3.6.tar.gz|SKIP
-libvorbis-1.3.7|https://downloads.xiph.org/releases/vorbis/libvorbis-1.3.7.tar.gz|SKIP
-openal-soft-1.24.3|https://github.com/kcat/openal-soft/archive/refs/tags/1.24.3.tar.gz|SKIP
-lua-5.5.0|https://www.lua.org/ftp/lua-5.5.0.tar.gz|SKIP
-ffmpeg-8.1.2|https://ffmpeg.org/releases/ffmpeg-8.1.2.tar.xz|SKIP
+SDL2-2.32.10|https://github.com/libsdl-org/SDL/releases/download/release-2.32.10/SDL2-2.32.10.tar.gz|5f5993c530f084535c65a6879e9b26ad441169b3e25d789d83287040a9ca5165
+SDL2_image-2.8.8|https://github.com/libsdl-org/SDL_image/releases/download/release-2.8.8/SDL2_image-2.8.8.tar.gz|2213b56fdaff2220d0e38c8e420cbe1a83c87374190cba8c70af2156097ce30a
+SDL2_ttf-2.24.0|https://github.com/libsdl-org/SDL_ttf/releases/download/release-2.24.0/SDL2_ttf-2.24.0.tar.gz|0b2bf1e7b6568adbdbc9bb924643f79d9dedafe061fa1ed687d1d9ac4e453bfd
+SDL2_net-2.2.0|https://github.com/libsdl-org/SDL_net/releases/download/release-2.2.0/SDL2_net-2.2.0.tar.gz|4e4a891988316271974ff4e9585ed1ef729a123d22c08bd473129179dc857feb
+libogg-1.3.6|https://downloads.xiph.org/releases/ogg/libogg-1.3.6.tar.gz|83e6704730683d004d20e21b8f7f55dcb3383cdf84c0daedf30bde175f774638
+libvorbis-1.3.7|https://downloads.xiph.org/releases/vorbis/libvorbis-1.3.7.tar.gz|0e982409a9c3fc82ee06e08205b1355e5c6aa4c36bca58146ef399621b0ce5ab
+openal-soft-1.24.3|https://github.com/kcat/openal-soft/archive/refs/tags/1.24.3.tar.gz|7e1fecdeb45e7f78722b776c5cf30bd33934b961d7fd2a11e0494e064cc631ce
+lua-5.5.0|https://www.lua.org/ftp/lua-5.5.0.tar.gz|57ccc32bbbd005cab75bcc52444052535af691789dba2b9016d5c50640d68b3d
+ffmpeg-8.1.2|https://ffmpeg.org/releases/ffmpeg-8.1.2.tar.xz|464beb5e7bf0c311e68b45ae2f04e9cc2af88851abb4082231742a74d97b524c
 "
 # shipped as they are (pinned by SHA-256): the AppImage start-up code and a self-contained curl for the
 # downloads on systems without one (Ubuntu's desktop install has no curl)
@@ -55,13 +57,12 @@ RUNTIME_URL="https://github.com/AppImage/type2-runtime/releases/download/2025110
 CURL_URL="https://github.com/moparisthebest/static-curl/releases/download/v8.21.0/curl-amd64"
 
 fetch() { # name url sha -> extracted dir $SRCDIR/name
-    local name="$1" url="$2" sha="$3" file="$SRCDIR/${url##*/}"
+    local name="$1" url="$2" sha="$3"
+    local file="$SRCDIR/${url##*/}"
     case "$name" in openal-soft-*) file="$SRCDIR/$name.tar.gz" ;; esac
     mkdir -p "$SRCDIR"
-    [ -f "$file" ] || curl -fsSL --retry 6 --retry-delay 10 --retry-all-errors --connect-timeout 20 -o "$file" "$url"
-    local got; got="$(sha256sum "$file" | awk '{print $1}')"
-    if [ "$sha" != SKIP ] && [ "$got" != "$sha" ]; then die "sha256 mismatch for $file: $got"; fi
-    echo "$got  ${file##*/}" >> "$SRCDIR/fetched.sha256"
+    fetch_verified "$url" "$file" "$sha" || die "could not verify $name"
+    echo "$sha  ${file##*/}" >> "$SRCDIR/fetched.sha256"
     rm -rf "${SRCDIR:?}/$name"; tar -xf "$file" -C "$SRCDIR"
 }
 
@@ -131,8 +132,8 @@ build_deps() {
       || { tail -30 "$SRCDIR/ffmpeg-8.1.2/_build.log"; die "ffmpeg"; }
 
     echo "fetch the AppImage runtime + curl"
-    curl -fsSL --retry 6 --retry-delay 10 --retry-all-errors -o "$SRCDIR/runtime-x86_64" "$RUNTIME_URL"
-    curl -fsSL --retry 6 --retry-delay 10 --retry-all-errors -o "$SRCDIR/curl-amd64" "$CURL_URL"
+    fetch_verified "$RUNTIME_URL" "$SRCDIR/runtime-x86_64" 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d || die "could not verify runtime-x86_64"
+    fetch_verified "$CURL_URL" "$SRCDIR/curl-amd64" e45ae1805ceb3f816e9768fbbaba05d98a2dc9c5577f66395f37660941d88e19 || die "could not verify curl-amd64"
     ( cd "$SRCDIR" && sha256sum runtime-x86_64 curl-amd64 >> fetched.sha256 )
     touch "$PREFIX/.done"
 }
@@ -150,7 +151,7 @@ build_engine() {
         -DOPENAL_INCLUDE_DIR="$PREFIX/include" -DOPENAL_LIBRARY="$PREFIX/lib/libopenal.so" \
         -DOpenGL_GL_PREFERENCE=LEGACY -DCMAKE_SKIP_RPATH=ON \
         -DCMAKE_C_FLAGS="$PMAP" -DCMAKE_CXX_FLAGS="$PMAP" \
-        -DUA_BUILD_ID="${UA_BUILD_ID:-dev}" -DUA_TEST_HOOKS="${UA_TEST_HOOKS:-OFF}" \
+        -DUA_BUILD_ID="$UA_BUILD_ID" -DUA_RELEASE_LABEL="$UA_RELEASE_LABEL" -DUA_TEST_HOOKS="${UA_TEST_HOOKS:-OFF}" \
         >"$OUT/engine-configure.log" 2>&1 || { tail -30 "$OUT/engine-configure.log"; die "engine configure"; }
     again cmake --build "$EBUILD" -j"$JOBS" >"$OUT/engine-build.log" 2>&1 \
         || { grep -m20 -E "error" "$OUT/engine-build.log"; die "engine build"; }
@@ -207,7 +208,7 @@ build_appdir() {
     cp "$ROOT/docs/ai-tuning.example.txt" "$S/"
     # launcher: "Get the game", the Reforge pack download, the usage stats question (packaging/linux/README-linux.txt)
     install -m 755 "$PKGDIR/launcher.sh" "$APPDIR/AppRun"
-    cp "$PKGDIR/downloads.sh" "$PKGDIR/links.py" "$S/"
+    cp "$PKGDIR/downloads.sh" "$PKGDIR/links.py" "$PKGDIR/menu-entry.sh" "$S/"
     cp "$ROOT/packaging/macos/downloads.txt" "$S/downloads.txt"   # the same addresses and pack checksums as the Mac app
     # this build's version, for the new-version notice (compared with links.json "latest")
     printf '# this build (written by build-linux.sh; the new-version notice compares it with links.json "latest")\napp_version\t%s\n' "$VERSION" >> "$S/downloads.txt"
@@ -225,20 +226,43 @@ build_appdir() {
     cp "$ROOT/LICENSE" "$S/licenses/UA-Reforged-engine-GPL-2.0.txt"
     cp "$ROOT/CREDITS.md" "$S/licenses/CREDITS.md"
     cp "$SRCDIR/fetched.sha256" "$S/licenses/third-party-sources.sha256"
+    # each library's own licence text from its source (no stand-in line: a missing text stops the build)
     for d in SDL2-2.32.10 SDL2_image-2.8.8 SDL2_ttf-2.24.0 SDL2_net-2.2.0 libogg-1.3.6 libvorbis-1.3.7; do
-        cp "$SRCDIR/$d/"LICENSE.txt "$S/licenses/$d.txt" 2>/dev/null || cp "$SRCDIR/$d/COPYING" "$S/licenses/$d.txt" 2>/dev/null \
-            || echo "$d: zlib/BSD licence, see the project's source release" > "$S/licenses/$d.txt"
+        if [ -f "$SRCDIR/$d/LICENSE.txt" ]; then cp "$SRCDIR/$d/LICENSE.txt" "$S/licenses/$d.txt"
+        elif [ -f "$SRCDIR/$d/COPYING" ]; then cp "$SRCDIR/$d/COPYING" "$S/licenses/$d.txt"
+        else die "no licence text in $SRCDIR/$d (LICENSE.txt or COPYING)"; fi
     done
     cp "$SRCDIR/openal-soft-1.24.3/COPYING" "$S/licenses/openal-soft-1.24.3-LGPL-2.0.txt"
     cp "$SRCDIR/ffmpeg-8.1.2/COPYING.LGPLv2.1" "$S/licenses/ffmpeg-8.1.2-LGPL-2.1.txt"
-    printf 'Lua 5.5.0 - MIT licence, see https://www.lua.org/license.html\n' > "$S/licenses/lua-5.5.0.txt"
-    printf 'curl 8.21.0 (static build by moparisthebest/static-curl) - curl licence (MIT style), see https://curl.se/docs/copyright.html\n' > "$S/licenses/curl-8.21.0.txt"
-    printf 'AppImage type2 runtime (20251108) - MIT licence, see https://github.com/AppImage/type2-runtime\n' > "$S/licenses/appimage-runtime.txt"
+    # Lua's licence is the notice at the end of src/lua.h (the source tarball has no separate licence file)
+    lua_licence "$SRCDIR/lua-5.5.0/src/lua.h" > "$S/licenses/lua-5.5.0.txt" || die "no Lua licence text in $SRCDIR/lua-5.5.0/src/lua.h"
+    cp "$ROOT/src/third_party/miniupnpc/LICENSE" "$S/licenses/miniupnpc-2.3.3.txt"   # built into the engine (src/third_party)
+    # the static curl and the AppImage runtime are downloaded ready-made, without their licence texts: curl's and
+    # those of the libraries linked into each (OpenSSL, zlib, libssh2, nghttp2, musl; libfuse, squashfuse, zstd, zlib,
+    # musl, mimalloc) are kept in packaging/linux/licenses (where each came from: its README.md)
+    ( cd "$PKGDIR/licenses" && sha256sum --quiet --strict -c SHA256SUMS ) || die "packaging/linux/licenses: a licence text does not match SHA256SUMS"
+    awk '{ print $2 }' "$PKGDIR/licenses/SHA256SUMS" | while read -r f; do cp "$PKGDIR/licenses/$f" "$S/licenses/$f"; done
     cp "$PKGDIR/README-linux.txt" "$S/README-linux.txt"
     printf 'Source code (GNU GPL version 2) of this build of the UA Reforged engine, version %s:\n    %s\n' \
         "$VERSION" "$SOURCE_URL" > "$S/SOURCE.txt"
     find "$APPDIR" -exec touch -h -d "@$EPOCH" {} +
+    # the AppImage is this folder: every usr/ licence and notice must be in it
+    grep '^usr/' "$PKGDIR/notices.txt" > "$WORK/notices-appdir.txt"
+    ( cd "$APPDIR" && find . \( -type f -o -type l \) | sed 's|^\./||' ) > "$WORK/appdir-files.txt"
+    bash "$ROOT/packaging/check-notices.sh" "$WORK/notices-appdir.txt" "$WORK/appdir-files.txt" "AppDir" "$APPDIR" || die "licence check failed (AppDir)"
     du -sh "$APPDIR"
+}
+
+# lua_licence <lua.h>: the copyright and permission notice at the end of Lua's lua.h, without the comment frame
+lua_licence() {
+    [ -f "$1" ] || return 1
+    local t
+    t="$(awk '/^\* Copyright \(C\) [0-9]+-[0-9]+ Lua\.org, PUC-Rio\.$/ { on = 1 }
+              on && /^\*+\/$/ { exit }
+              on { sub(/^\* ?/, ""); print }' "$1")"
+    case "$t" in *"Permission is hereby granted, free of charge"*"SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.") ;;
+        *) return 1 ;; esac
+    printf '%s\n' "$t"
 }
 
 # ---------------------------------------------------------------- AppImage + tar.gz
@@ -260,6 +284,10 @@ build_package() {
     find "$st" -exec touch -h -d "@$EPOCH" {} +
     ( cd "$st" && tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$EPOCH" -cf - "$NAME" | gzip -9n > "$tgz" )
     rm -rf "$st"
+    # the finished tar.gz, listed into a file first (no "tar | grep -q": a reader that stops early fails the writer)
+    tar -tzf "$tgz" > "$WORK/tgz-files.txt" || die "cannot list $tgz"
+    sed -n "s|^$NAME/||p" "$WORK/tgz-files.txt" > "$WORK/tgz-files-rel.txt"
+    bash "$ROOT/packaging/check-notices.sh" "$PKGDIR/notices.txt" "$WORK/tgz-files-rel.txt" "tar.gz" || { rm -f "$tgz" "$img"; die "licence check failed (tar.gz)"; }
     ( cd "$OUT" && sha256sum "$NAME.AppImage" "$NAME.tar.gz" | tee "$NAME.sha256" )
     # the read-me as plain text next to the AppImage (the one inside it can't be read before it runs): how to make it
     # executable and start it, for the release page next to the AppImage

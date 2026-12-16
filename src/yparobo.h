@@ -89,6 +89,9 @@ public:
     virtual size_t yparobo_func132(setTarget_msg *arg);
     virtual bool MakeSquad(const std::vector<int> &VhclIDS, vec3d pos, bool usable);
     virtual int placeMessage(robo_arg134 *arg);
+    // the message shown and spoken, without the repetition filter (placeMessage after its filter; a shared guest with
+    // the host's message: src/coop_tactical.cpp)
+    int ShowStationMessage(robo_arg134 *arg, bool logOnly = false);   // logOnly: into the message log, no voice, no line
 
     NC_STACK_yparobo();
     virtual ~NC_STACK_yparobo() {};
@@ -226,6 +229,18 @@ public:
     
 public:
     void HandleUserCommands(update_msg *arg);
+    // an order from the order queue (src/order_queue.h) for this station, through the click path below; for a
+    // station that is not the player's, nothing of the player's selection, sounds or messages changes
+    void QueuedCommand(update_msg *arg) { doUserCommands(arg); }
+    // a shared station's guest turns its own view with the station's turret controls (src/shared_play.h)
+    void TurnViewByInput(update_msg *arg) { yparobo_func71__sub0(arg); }
+    // the shared station's flight turns it (src/station_flight_game.h): the heading and the guns, as the 1998 turn
+    void FlightTurn(float angle) { sub_4A10E8(angle); }
+    // the player turns the station (src/station_turn_game.h): about its own axis with its guns, as AI stations turn
+    void HelmTurn(float angle) { sub_4A1014(angle); }
+    int _queuedMoveRouted = 1;  // the last squad move of the click path found its route (set for queued orders)
+    // the building this station's commander would choose for a power, flak or radar site (-1: none)
+    int BestBuilding(int kind); // 0 power, 1 flak, 2 radar
     
 protected:
 
@@ -376,6 +391,17 @@ public:
     int _roboConqCellID;  //For AI
     int _roboConqCellIndex;
     float _roboScanAcc[6] = {};
+    // a co-op host's enemy (src/coop_difficulty_game.h): the waits' remainders, the last look past the defence wait, the
+    // group its defence value came from, and its last group scan (kept between scans); all reset by Renew
+    int _coopWaitCarry[2] = {0, 0};
+    int64_t _coopDefenceClock = -100000;
+    uint32_t _coopGroupCmd = 0;
+    uint32_t _coopDutyCmd = 0;   // the pending defence duty's target when it came from the group choice
+    int64_t _coopScanAt = -100000;
+    int _coopPickScore = -1;
+    uint32_t _coopPickCmd = 0;
+    int _coopPickX = 0, _coopPickY = 0;
+    bool _coopPickAdj = false;
     float _roboEnemyDivAcc = 0.0f; // the enemy sweep (_roboEnemyDiv), likewise   // AI map scans: cells carried to the next frame (frame_rate.h)
     int _roboConqTime;
     int _roboConqDelay; //??

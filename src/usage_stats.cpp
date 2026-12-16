@@ -1,5 +1,5 @@
 // Anonymous usage stats: state, records, body builder, perf maths and the background sender.
-// Wire format: docs/usage-stats.md (v3). Platform parts: usage_stats_platform.cpp,
+// Wire format: docs/usage-stats.md (v4). Platform parts: usage_stats_platform.cpp,
 // usage_stats_net_apple.mm, usage_stats_crash.cpp.
 #include "usage_stats.h"
 
@@ -165,7 +165,15 @@ const char *const kRamOpts[] = {"2", "4", "8", "16", "32", "64", nullptr};
 const char *const kCoreOpts[] = {"1", "2", "4", "6", "8", "12", "16", "24", "32", nullptr};
 const char *const kDisplayOpts[] = {"sd", "720p", "1080p", "1440p", "4k", "5k+", nullptr};
 const char *const kInputOpts[] = {"keyboard_mouse", "controller", "mixed", "vr_controllers", nullptr};
-const char *const kResultOpts[] = {"won", "lost", "quit", "restart", nullptr};
+const char *const kResultOpts[] = {"won", "lost", "quit", "restart", "done", nullptr}; // done: v4
+// v4
+const char *const kYesNo[] = {"yes", "no", nullptr};
+const char *const kReachOpts[] = {"direct", "reply", "blocked", "off", "home_only", nullptr};
+const char *const kWaitOpts[] = {"<1m", "1-3m", "3-10m", ">10m", "none", nullptr};
+const char *const kPlayersOpts[] = {"2", "3", "4", nullptr};
+const char *const kRouteOpts[] = {"link", "paste", "typed", "address", "home_list", nullptr};
+const char *const kOutcomeOpts[] = {"joined", "no_answer", "stale_invite", "full", "started", "version", "bad_code", "cancelled", "other", nullptr};
+const char *const kStageOpts[] = {"title", "mission_started", "mission_ended", nullptr};
 const char *const kEndedOpts[] = {"quit", "killed", "crash", nullptr};
 
 const Spec kLaunch[] = {
@@ -200,6 +208,14 @@ const Spec kCrash[] = {
     {"preset", K_PRESET, true, 0, 0},  {"level", K_LEVEL, false, 0, 9999}, {"build", K_BUILD, true, 0, 0},
     {"signal", K_SIGNAL, true, 0, 0},  {"module", K_MODULE, true, 0, 0},  {"offset", K_OFFSET, true, 0, 0},
     {"frames", K_FRAMES, true, 0, 0},  {"minutes", K_INT, true, 0, 100000}};
+const Spec kCoopHost[] = {
+    {"reach", K_ENUM, false, 0, 0, kReachOpts},      {"invite_copied", K_ENUM, true, 0, 0, kYesNo},
+    {"guest_joined", K_ENUM, true, 0, 0, kYesNo},    {"first_guest", K_ENUM, true, 0, 0, kWaitOpts},
+    {"mission_started", K_ENUM, true, 0, 0, kYesNo}, {"second_mission", K_ENUM, true, 0, 0, kYesNo},
+    {"max_players", K_INTSET, false, 0, 0, kPlayersOpts}};
+const Spec kCoopJoin[] = {
+    {"route", K_ENUM, true, 0, 0, kRouteOpts}, {"outcome", K_ENUM, true, 0, 0, kOutcomeOpts}};
+const Spec kSetup[] = {{"stage", K_ENUM, true, 0, 0, kStageOpts}};
 const Spec kError[] = {
     {"code", K_CODE, true, 0, 0}, {"detail", K_INT, false, 0, 1000000000},
     {"preset", K_PRESET, false, 0, 0}, {"level", K_LEVEL, false, 0, 9999}};
@@ -220,6 +236,9 @@ bool SpecFor(const std::string &ev, const Spec **s, size_t *n)
     UAS_SPEC("crash", kCrash)
     UAS_SPEC("error", kError)
     UAS_SPEC("bug_report", kBugReport)
+    UAS_SPEC("coop_host", kCoopHost)
+    UAS_SPEC("coop_join", kCoopJoin)
+    UAS_SPEC("setup", kSetup)
 #undef UAS_SPEC
     return false;
 }
@@ -320,6 +339,7 @@ State ParseState(const std::string &text)
 {
     State s;
     std::string install;
+    int setup = SETUP_OFF;
     size_t a = 0;
     while ( a < text.size() )
     {
@@ -336,9 +356,17 @@ State ParseState(const std::string &text)
             s.answer = v == "yes" ? ANSWER_YES : (v == "no" ? ANSWER_NO : ANSWER_UNASKED);
         else if ( k == "install" && ValidInstallId(v) )
             install = v;
+        else if ( k == "setup" )
+            for (int st = SETUP_NONE; st <= SETUP_MISSION_ENDED; st++)
+                if ( v == (st == SETUP_NONE ? "none" : SetupStageName(st)) )
+                    setup = st;
     }
     if ( s.answer == ANSWER_YES )
+    {
         s.install = install;
+        if ( ValidInstallId(install) )
+            s.setup = setup; // an install number without a setup line (from before v4): not followed
+    }
     return s;
 }
 
@@ -349,7 +377,11 @@ std::string FormatState(const State &s)
         return t;
     t += std::string("answer = ") + (s.answer == ANSWER_YES ? "yes" : "no") + "\n";
     if ( s.answer == ANSWER_YES && ValidInstallId(s.install) )
+    {
         t += "install = " + s.install + "\n";
+        if ( s.setup >= SETUP_NONE && s.setup <= SETUP_MISSION_ENDED )
+            t += std::string("setup = ") + (s.setup == SETUP_NONE ? "none" : SetupStageName(s.setup)) + "\n";
+    }
     return t;
 }
 
@@ -364,7 +396,10 @@ static bool NewId(State &s, RandomFn rnd)
 
 bool ApplyAnswer(State &s, bool yes, RandomFn rnd)
 {
-    return SetEnabled(s, yes, rnd);
+    const bool changed = SetEnabled(s, yes, rnd);
+    if ( changed && Sending(s) )
+        s.setup = SETUP_NONE; // the first-start question: a new install whose setup is followed
+    return changed;
 }
 
 bool SetEnabled(State &s, bool on, RandomFn rnd)
@@ -382,12 +417,14 @@ bool SetEnabled(State &s, bool on, RandomFn rnd)
         {
             s.answer = ANSWER_NO;
             s.install.clear();
+            s.setup = SETUP_OFF;
         }
     }
     else
     {
         s.answer = ANSWER_NO;
         s.install.clear();
+        s.setup = SETUP_OFF;
     }
     return s.answer != before.answer || s.install != before.install;
 }
@@ -400,7 +437,10 @@ bool EnsureInstallId(State &s, RandomFn rnd)
     {
         s.answer = ANSWER_NO; // can't make a number: off
         s.install.clear();
+        s.setup = SETUP_OFF;
     }
+    else
+        s.setup = SETUP_NONE; // the launcher wrote the first-start answer: a new install whose setup is followed
     return true;
 }
 
@@ -465,7 +505,7 @@ std::string BuildBody(const std::string &install, const Common &c, const Record 
         if ( !known )
             return "";
     }
-    std::string body = "{\"v\":3,\"install\":\"" + install + "\",\"app\":\"" + c.app + "\",\"platform\":\"" + c.platform +
+    std::string body = "{\"v\":" + Int(WireVersion(r)) + ",\"install\":\"" + install + "\",\"app\":\"" + c.app + "\",\"platform\":\"" + c.platform +
                        "\",\"version\":\"" + version + "\",\"event\":\"" + ev + "\"";
     for (size_t i = 0; i < n; i++)
     {
@@ -548,6 +588,67 @@ std::string FormatQueue(const std::vector<Record> &q, size_t max)
     for (size_t i = from; i < q.size(); i++)
         t += FormatRecordLine(q[i]) + "\n";
     return t;
+}
+
+// ------------------------------------------------------------------ v4 helpers
+const char *SetupStageName(int stage)
+{
+    switch ( stage )
+    {
+    case SETUP_TITLE: return "title";
+    case SETUP_MISSION_STARTED: return "mission_started";
+    case SETUP_MISSION_ENDED: return "mission_ended";
+    default: return "";
+    }
+}
+
+int WireVersion(const Record &r)
+{
+    const std::string ev = r.Get("event");
+    if ( ev == "coop_host" || ev == "coop_join" || ev == "setup" || (ev == "level_end" && r.Get("result") == "done") )
+        return 4;
+    return 3;
+}
+
+bool LessonLevel(int level) { return level == 25 || level == 26; }
+
+const char *LessonResult(const char *result, int level, bool netGame, bool exitShown, bool worldLive, bool noEnemyStation)
+{
+    if ( result && !strcmp(result, "quit") && LessonLevel(level) && !netGame && (exitShown || (worldLive && noEnemyStation)) )
+        return "done";
+    return result;
+}
+
+const char *WaitBucket(long ms)
+{
+    if ( ms < 0 ) return "none";
+    if ( ms < 60000L ) return "<1m";
+    if ( ms < 180000L ) return "1-3m";
+    if ( ms < 600000L ) return "3-10m";
+    return ">10m";
+}
+
+Record CoopHostRecord(const CoopHostFacts &f)
+{
+    Record r;
+    r.Set("event", "coop_host");
+    if ( !f.reach.empty() ) r.Set("reach", f.reach);
+    r.Set("invite_copied", f.copied ? "yes" : "no");
+    r.Set("guest_joined", f.guest ? "yes" : "no");
+    r.Set("first_guest", WaitBucket(f.copied && f.guest ? f.waitMs : -1));
+    r.Set("mission_started", f.missions > 0 ? "yes" : "no");
+    r.Set("second_mission", f.missions > 1 ? "yes" : "no");
+    if ( f.missions > 0 && f.maxPlayers >= 2 ) r.Set("max_players", Int(std::min(4, f.maxPlayers)));
+    return r;
+}
+
+Record CoopJoinRecord(const char *route, const char *outcome)
+{
+    Record r;
+    r.Set("event", "coop_join");
+    r.Set("route", route ? route : "");
+    r.Set("outcome", outcome ? outcome : "");
+    return r;
 }
 
 // ------------------------------------------------------------------ v3 helpers
@@ -780,8 +881,9 @@ struct Runtime
     std::condition_variable cv;
     std::deque<Item> pending;
     bool worker = false, inFlight = false;
-    Item flight;
-    uint32_t gen = 0;
+    Item flight;            // the item being sent (owned by the worker until its answer is known)
+    bool flightKept = false; // Shutdown wrote the item in flight to the queue file (no answer within its wait)
+    uint32_t gen = 0, flightGen = 0; // flightGen: gen when the item in flight was taken (off / on since: not kept)
     bool inited = false, debug = false, shutdown = false;
     State st;
     std::string dir, statePath, queuePath, crashPath, sessionPath, url;
@@ -802,9 +904,11 @@ struct Runtime
     // ---- main thread only (no lock)
     PerfHist perf;
     bool perfOn = false;
+    bool perfCounted = false; // begun while on and in this interval (FreshInterval)
     int perfLevel = -1;
     // mission
     bool missionOn = false, missionStarted = false;
+    bool missionCounted = false; // begun while on and in this interval (FreshInterval): only then is it reported
     int missionLevel = -1;
     char missionPreset[16] = "original";
     bool reqValid = false;
@@ -821,10 +925,46 @@ struct Runtime
     uint32_t sessionLevels = 0, lookSwitches = 0, presetChanges = 0;
     char sessionPreset[16] = "";
     int bugReports = 0;
+    // v4: the training lesson asked to leave (this mission); co-op hosting and joining (only while on)
+    bool lessonExit = false;
+    bool missionSetup = true; // this mission counts for the setup stages (not the graphics benchmark)
+    bool hostOn = false;
+    CoopHostFacts host;
+    bool copiedAt = false;
+    Clock::time_point copyT;
+    bool joinOn = false, joinLink = false;
+    std::string joinRoute;
 
     // ---- any thread
     std::atomic<uint32_t> inKbm{0}, inPad{0};
 };
+
+// The switch was turned on or off (or a new install number made): nothing from before it may be sent. Counters and
+// flags start from zero, the session clock from now, and a mission or co-op record already open is never reported.
+// Main thread (Options / the VR pause menu / the Quest start screen), with r.m held.
+void FreshIntervalLocked(Runtime &r)
+{
+    const Clock::time_point now = Clock::now();
+    r.sessionT0 = now;
+    r.nextCheckpoint = now; // the next SessionTick writes the new interval's session file
+    r.sessionLevels = r.lookSwitches = r.presetChanges = 0;
+    r.inKbm.store(0, std::memory_order_relaxed);
+    r.inPad.store(0, std::memory_order_relaxed);
+    r.missionCounted = r.perfCounted = false;
+    r.reqValid = false;
+    r.lessonExit = false;
+    r.hostOn = r.joinOn = r.joinLink = false;
+    r.copiedAt = false;
+    r.errorsSent.clear();
+    r.errorList.clear();
+    r.lastCrashSignal.clear();
+    r.lastCrashFrames.clear();
+    r.lastFpsAvg.clear();
+    r.lastFpsLow.clear();
+    r.lastLevel = -1;
+    r.sessionText.clear();
+    r.sessionDirty = false;
+}
 
 // never destroyed: the detached worker may still run while the process exits
 Runtime &R()
@@ -865,6 +1005,26 @@ void QueueAppendLocked(Runtime &r, const std::vector<Record> &add)
     FileWriteAtomic(r.queuePath, FormatQueue(q, kQueueMax));
 }
 
+// Takes one copy of rec out of the queue file again (an event kept at quit whose request then went through).
+void QueueRemoveLocked(Runtime &r, const Record &rec)
+{
+    if ( r.queuePath.empty() || !Sending(r.st) )
+        return;
+    std::string text;
+    if ( !FileRead(r.queuePath, &text, 1 << 20) )
+        return;
+    std::vector<Record> q = ParseQueue(text, kQueueMax);
+    const std::string line = FormatRecordLine(rec);
+    for (size_t i = 0; i < q.size(); i++)
+        if ( FormatRecordLine(q[i]) == line )
+        {
+            q.erase(q.begin() + i);
+            if ( q.empty() ) FileRemove(r.queuePath);
+            else FileWriteAtomic(r.queuePath, FormatQueue(q, kQueueMax));
+            return;
+        }
+}
+
 // the session file: "" = remove it. Serialised with Shutdown / turning off by sessionFileM.
 void WriteSessionFile(Runtime &r, const std::string &text)
 {
@@ -903,6 +1063,7 @@ void Worker()
         r.inFlight = true;
         r.flight = it;
         const uint32_t gen = r.gen;
+        r.flightGen = gen;
         const std::string body = BuildBody(r.st.install, r.c, it.r), url = r.url;
         const std::string ev = it.r.Get("event");
         SendFn send = r.send;
@@ -917,13 +1078,22 @@ void Worker()
                 if ( (status >= 200 && status < 300) || (status >= 400 && status < 500 && status != 408 && status != 429) )
                     break;
                 std::lock_guard<std::mutex> g(r.m);
-                if ( r.gen != gen ) break; // turned off meanwhile: no retry
+                if ( r.gen != gen || r.shutdown ) break; // turned off or closing meanwhile: no retry
             }
         }
 
         lk.lock();
         r.inFlight = false;
-        if ( r.gen == gen && !r.shutdown )
+        if ( r.flightKept )
+        {
+            // the app is closing and Shutdown already kept this one in the queue file: if it went through after all,
+            // take it out again (each event once); a failure leaves the one copy for the next start
+            r.flightKept = false;
+            if ( r.gen == gen && status >= 200 && status < 300 )
+                QueueRemoveLocked(r, it.r);
+            Debug(ev, status >= 200 && status < 300 ? "sent while closing, taken out of the queue" : "not sent, kept for the next start");
+        }
+        else if ( r.gen == gen && !r.shutdown )
         {
             const bool ok = status >= 200 && status < 300;
             const bool refused = body.empty() || (status >= 400 && status < 500 && status != 408 && status != 429);
@@ -1146,12 +1316,16 @@ static void Apply(bool on, bool answer)
         std::lock_guard<std::mutex> g(r.m);
         if ( r.dir.empty() )
             return;
+        const bool wasOn = Sending(r.st);
+        const std::string wasInstall = r.st.install;
         if ( answer ) ApplyAnswer(r.st, on, r.rnd);
         else SetEnabled(r.st, on, r.rnd);
         r.gen++;
+        if ( wasOn != Sending(r.st) || wasInstall != r.st.install )
+            FreshIntervalLocked(r); // turned on or off: a new accounting interval (nothing from before it is sent)
         if ( !Sending(r.st) )
         {
-            // off: nothing unsent stays behind, on the device or in memory
+            // off: nothing unsent stays behind, on the device or in memory (nor a co-op session being followed)
             r.pending.clear();
             r.sessionDirty = false;
             FileRemove(r.queuePath);
@@ -1226,6 +1400,7 @@ void PerfBegin(int level)
     Runtime &r = R();
     r.perf.Reset();
     r.perfOn = true;
+    r.perfCounted = Enabled(); // begun while off: never reported
     r.perfLevel = level;
 }
 
@@ -1245,8 +1420,8 @@ void PerfEnd(const char *preset, int resW, int resH, int vrHz, bool quitting)
         return;
     r.perfOn = false;
     Record rec;
-    if ( !PerfRecord(r.perf, r.perfLevel, preset ? preset : "original", resW, resH, vrHz, &rec) )
-        return;
+    if ( !r.perfCounted || !PerfRecord(r.perf, r.perfLevel, preset ? preset : "original", resW, resH, vrHz, &rec) )
+        return; // a mission begun before the switch was turned on (or off and on again) is not reported
     r.lastFpsAvg = rec.Get("fps_avg");
     r.lastFpsLow = rec.Get("fps_p1low");
     if ( Enabled() )
@@ -1267,14 +1442,17 @@ void MissionBegin(int level, const char *preset)
     PerfBegin(level);
     r.missionOn = true;
     r.missionStarted = false;
+    r.missionCounted = Enabled(); // begun while off: never reported, not even its end
     r.missionLevel = level;
-    r.lastLevel = level;
+    if ( r.missionCounted ) r.lastLevel = level;
     CopyPreset(r.missionPreset, preset);
     r.mKbm0 = r.inKbm.load(std::memory_order_relaxed);
     r.mPad0 = r.inPad.load(std::memory_order_relaxed);
     r.mTableMs = r.mUnitMs = 0;
     r.mJumps = 0;
     r.mUnit = 0;
+    r.lessonExit = false;
+    r.missionSetup = true;
     SetCrashContext(r.missionPreset, level);
 }
 
@@ -1288,13 +1466,18 @@ void MissionFrame(double ms, int vrView, uintptr_t unit)
         // the first playable frame: level_start with the loading time (once per mission)
         r.missionStarted = true;
         r.missionT0 = Clock::now();
-        if ( r.sessionLevels < 100000 ) r.sessionLevels++;
         long loadMs = -1;
         if ( r.reqValid )
             loadMs = (long)std::chrono::duration_cast<std::chrono::milliseconds>(r.missionT0 - r.reqT).count();
         r.reqValid = false;
-        LevelStart(r.missionLevel, r.missionPreset, loadMs);
-        Checkpoint(); // the session file counts this mission even if the app is killed during it
+        if ( r.missionCounted )
+        {
+            if ( r.sessionLevels < 100000 ) r.sessionLevels++;
+            LevelStart(r.missionLevel, r.missionPreset, loadMs);
+            if ( r.missionSetup )
+                SetupReached(SETUP_MISSION_STARTED);
+            Checkpoint(); // the session file counts this mission even if the app is killed during it
+        }
     }
     if ( ms >= 0 )
     {
@@ -1322,8 +1505,8 @@ void MissionEnd(const char *result, const char *preset, int resW, int resH, int 
     const char *p = preset ? preset : "original";
     PerfEnd(p, resW, resH, vrHz, quitting);
     SetCrashContext(p, -1);
-    if ( !r.missionStarted || !result )
-        return; // never reached a playable frame: no level_end (level_load_failed covers that)
+    if ( !r.missionStarted || !result || !r.missionCounted )
+        return; // never reached a playable frame (level_load_failed covers that), or begun before the switch was on
     Record rec;
     rec.Set("event", "level_end");
     rec.Set("preset", p);
@@ -1341,6 +1524,8 @@ void MissionEnd(const char *result, const char *preset, int resW, int resH, int 
     }
     if ( Enabled() )
         SendOrKeep(rec, quitting);
+    if ( r.missionSetup )
+        SetupReached(SETUP_MISSION_ENDED);
     if ( !quitting )
         Checkpoint();
 }
@@ -1477,6 +1662,128 @@ bool OpenBoardPage(const std::string &url)
     return open && open(url);
 }
 
+// ------------------------------------------------------------------ v4 runtime
+void SetupReached(int stage)
+{
+    Runtime &r = R();
+    if ( stage < SETUP_TITLE || stage > SETUP_MISSION_ENDED )
+        return;
+    std::lock_guard<std::mutex> g(r.m);
+    // only an install that follows its setup, each stage once (a later stage reached first covers the earlier ones)
+    if ( !Sending(r.st) || r.shutdown || r.st.setup < SETUP_NONE || r.st.setup >= stage )
+        return;
+    r.st.setup = stage;
+    SaveStateLocked(r);
+    Record rec;
+    rec.Set("event", "setup");
+    rec.Set("stage", SetupStageName(stage));
+    Item it;
+    it.r = rec;
+    EnqueueLocked(r, it);
+}
+
+void NoteLessonExit()
+{
+    if ( Enabled() ) // only while on: a lesson left while off is never reported
+        R().lessonExit = true;
+}
+void MissionNotForSetup() { R().missionSetup = false; }
+bool LessonExitShown() { return R().lessonExit; }
+
+void CoopHostBegin()
+{
+    Runtime &r = R();
+    r.hostOn = Enabled();
+    r.host = CoopHostFacts();
+    r.copiedAt = false;
+}
+
+void CoopInviteCopied()
+{
+    Runtime &r = R();
+    if ( !r.hostOn )
+        return;
+    r.host.copied = true;
+    if ( !r.copiedAt && !r.host.guest )
+    {
+        r.copiedAt = true; // the time to the first guest runs from the first copy before any guest came
+        r.copyT = Clock::now();
+    }
+}
+
+void CoopHostFrame(const char *reach, int guestsSeated)
+{
+    Runtime &r = R();
+    if ( !r.hostOn )
+        return;
+    if ( reach && reach[0] && r.host.reach != reach )
+        r.host.reach = reach; // the line's latest settled value
+    if ( guestsSeated > 0 && !r.host.guest )
+    {
+        r.host.guest = true;
+        if ( r.copiedAt )
+            r.host.waitMs = (long)std::min<long long>(86400000LL, std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - r.copyT).count());
+    }
+}
+
+void CoopHostMission(int players)
+{
+    Runtime &r = R();
+    if ( !r.hostOn || players < 2 )
+        return;
+    if ( r.host.missions < 1000 ) r.host.missions++;
+    r.host.maxPlayers = std::max(r.host.maxPlayers, std::min(4, players));
+    r.host.guest = true; // a guest started a mission with the host, so one sat in the lobby
+}
+
+void CoopHostEnd()
+{
+    Runtime &r = R();
+    if ( !r.hostOn )
+        return;
+    r.hostOn = false;
+    if ( Enabled() )
+        Enqueue(CoopHostRecord(r.host));
+}
+
+void CoopJoinLink(bool on) { R().joinLink = on && Enabled(); } // only while on (a link taken while off is forgotten)
+bool CoopJoinLinked() { return R().joinLink; }
+
+void CoopJoinBegin(const char *route)
+{
+    Runtime &r = R();
+    CoopJoinEnd("other"); // one still open (it never ended): counted as other
+    if ( !Enabled() || !route )
+        return;
+    r.joinOn = true;
+    r.joinRoute = route;
+}
+
+void CoopJoinEnd(const char *outcome)
+{
+    Runtime &r = R();
+    if ( !r.joinOn )
+        return;
+    r.joinOn = false;
+    if ( Enabled() )
+        Enqueue(CoopJoinRecord(r.joinRoute.c_str(), outcome));
+}
+
+const char *BoardUrl()
+{
+    return "https://uareforged.pages.dev/feedback/";
+}
+
+bool OpenBoard()
+{
+    UrlOpenFn open;
+    {
+        std::lock_guard<std::mutex> g(R().m);
+        open = R().openUrl;
+    }
+    return open && open(BoardUrl());
+}
+
 void SetCrashContext(const char *preset, int level)
 {
     CrashHandlerContext(preset, level);
@@ -1485,6 +1792,9 @@ void SetCrashContext(const char *preset, int level)
 void Shutdown()
 {
     Runtime &r = R();
+    // a hosted co-op session or a join still open: it ends with the app (sent now or kept in the queue below)
+    CoopHostEnd();
+    CoopJoinEnd("cancelled");
     // this session, closed normally: sent now or kept in the queue below; the session file goes
     const Record sess = SessionRecord(r);
     if ( r.inited && Enabled() )
@@ -1500,6 +1810,14 @@ void Shutdown()
     r.cv.wait_for(lk, std::chrono::milliseconds(1000), [&r] { return r.pending.empty() && !r.inFlight; });
     std::vector<Record> left;
     bool crash = false;
+    // a request still without an answer (a slow network): kept too, once; the worker takes it out again if it then
+    // goes through before the app is gone (an answer that never comes can mean it arrived: then it counts twice)
+    if ( r.inFlight && r.flightGen == r.gen && Sending(r.st) && !BuildBody(r.st.install, r.c, r.flight.r).empty() )
+    {
+        left.push_back(r.flight.r);
+        crash = r.flight.crashFile;
+        r.flightKept = true;
+    }
     for (const Item &it : r.pending)
     {
         left.push_back(it.r);

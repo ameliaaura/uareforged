@@ -168,6 +168,8 @@ public:
     // Called every world frame; returns true when passthrough is running and the eye
     // images are composited with their alpha (then clear to alpha 0).
     virtual bool SetPassthrough(bool on) { (void)on; return false; }
+    // Test builds: capture both eyes at the next presented frame (the simulator's UA_VR_SHOT_DIR; others: nothing)
+    virtual void RequestShot() {}
 };
 
 // ---------------------------------------------------------------------------
@@ -226,6 +228,16 @@ void GameplayFrameHook(NC_STACK_ypaworld *yw);
 // Controllers (polled once per frame in FrameStart). False when VR is off or the
 // backend has no controllers; the game input (winp.cpp) then ignores them.
 bool GetControllers(ControllerState out[2]);
+
+// Test builds (UA_TEST_HOOKS; no-ops elsewhere): the right hand's laser aimed at a point of the 2D screen (logical
+// pixels, as the game's mouse has them) and its trigger, or B for a right click, pressed and let go there, as a
+// player's hand does. For scripted runs of 2D pages without a headset (src/coop_page.cpp key script). The aim
+// converges on the point by reading back where the pointer lands; the button goes down only once it is there (or
+// after 40 polls, logged). Queued, one at a time; TestLaserBusy() while any is left.
+void TestLaserClick(int x, int y, bool right);
+bool TestLaserBusy();
+// Test builds: both eyes captured at the next presented frame (the simulator, UA_VR_SHOT_DIR), as the headset shows it
+void TestEyeShot();
 
 // Pad rumble from the engine's force-feedback mixer -> controller haptics
 // (0..1 per motor; both hands get the stronger one).

@@ -26,6 +26,10 @@ public:
     std::string SetPrefix(const std::string &name, const std::string &value);
     
     std::string ApplyPrefix(const std::string &src);
+
+    // every prefix as it is now, and all of them put back exactly (a campaign's folders are switched and undone)
+    std::list<TKVPair> Pairs() const { return _kvPairs; }
+    void SetPairs(const std::list<TKVPair> &pairs) { _kvPairs = pairs; }
     
 private:
     TEnv() {};

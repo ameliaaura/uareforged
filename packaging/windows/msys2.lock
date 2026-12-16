@@ -1,0 +1,56 @@
+# SHA-256 of every MSYS2 ucrt64 package the Windows build bundles (mirror.msys2.org).
+# fetch-deps.py installs exactly these files and stops on any other content.
+# Regenerate on purpose only: python3 packaging/windows/fetch-deps.py --update-lock <dir>
+# then review the diff (new versions, new or dropped packages) before committing.
+9e77124b14bedaafbfb44ac26e5fb43890184db23292cebf2251b2178fad6693  mingw-w64-ucrt-x86_64-SDL2-2.32.10-1-any.pkg.tar.zst
+b22b6e7534081346c1cbbdb76e48872839722b3f30ea77726859273263baf48c  mingw-w64-ucrt-x86_64-SDL2_image-2.8.12-1-any.pkg.tar.zst
+618d42672c565769a77bed6a934cd9943fcd88dad89f90d9b777bb9e94041547  mingw-w64-ucrt-x86_64-SDL2_net-2.4.0-1-any.pkg.tar.zst
+90517a71ac79c87f48039a8e48cd261452c41e224b68835bdf511ebe4fc6fd2a  mingw-w64-ucrt-x86_64-SDL2_ttf-2.24.0-1-any.pkg.tar.zst
+b0a3489bdb62585becedee834884c03eef2e23d07406d91b98888b49c1787d27  mingw-w64-ucrt-x86_64-aom-3.15.1-1-any.pkg.tar.zst
+9cc89665496ea504751476eafba15c71c554aaf3004babc2004f7c07ffd60514  mingw-w64-ucrt-x86_64-brotli-1.2.0-1-any.pkg.tar.zst
+f03a2174034ddd2d96cecd34f617c5f8e2ef86c812b8d2bb3b8875257f2c8bfa  mingw-w64-ucrt-x86_64-bzip2-1.0.8-4-any.pkg.tar.zst
+b05218ea8b8f2142d2042cd01843810f4cf9345af6e5e7fe39395590cd55b2dc  mingw-w64-ucrt-x86_64-cc-libs-16.2.0-4-any.pkg.tar.zst
+ccf26c6f29fd36f5692d57fd5e0fe3becec492e0b875fd5e04f47a9582eb8b37  mingw-w64-ucrt-x86_64-dav1d-1.5.4-1-any.pkg.tar.zst
+f502bdf9ed07aa95e223e1aba17ce8cb2d975aab5066eec17a2d7dc4fb8a1c20  mingw-w64-ucrt-x86_64-freetype-2.14.3-1-any.pkg.tar.zst
+e82d3a60a8d227632d1ddf713cb2c426cf2cb7f9ba19e6cc8f6ca99ede0547b6  mingw-w64-ucrt-x86_64-gcc-libs-16.2.0-4-any.pkg.tar.zst
+ba693dda4ac375af76ce481ff3a6e7481286546cc7dc6d56c7021dae34084157  mingw-w64-ucrt-x86_64-gettext-runtime-1.0-1-any.pkg.tar.zst
+9e7ac8feb0e2af6e0fce3c8ead1bd7bcaf018661d08033858c1e2657a04f6f1a  mingw-w64-ucrt-x86_64-giflib-6.1.3-1-any.pkg.tar.zst
+877259a47d98b73473c5ea0729ad8297ca31a545c41de2b372e726ebed314b1c  mingw-w64-ucrt-x86_64-glib2-2.90.0-1-any.pkg.tar.zst
+34ca1f88bff10ef182a6b1c8e5622d5029f13b05748e361af13b552b422ea849  mingw-w64-ucrt-x86_64-graphite2-1.3.15-1-any.pkg.tar.zst
+e011726c446ad91c28eb8e6d4c456498bf9eae59408c15377d1d4165eb60aa52  mingw-w64-ucrt-x86_64-harfbuzz-14.5.0-1-any.pkg.tar.zst
+4d2ed7c528c2323e1bf05921963181412b7a33eee1cde798fdd7e613f59b2ab3  mingw-w64-ucrt-x86_64-highway-1.4.0-3-any.pkg.tar.zst
+7a2e2175d5bd126c277e1eb0a059004f8750918e7dbbd447554c7b46dca34d60  mingw-w64-ucrt-x86_64-imath-3.2.3-3-any.pkg.tar.zst
+9e237d1041350e7436294cfa13d4bd3d1606d1f2a32ade2eb2958b4d4e79b7ad  mingw-w64-ucrt-x86_64-jbigkit-2.1-6-any.pkg.tar.zst
+144518cc80679f7bcc1d31b5dd7ec92e8737a1d8162014e30c8c1c181f47a156  mingw-w64-ucrt-x86_64-lcms2-2.19.1-1-any.pkg.tar.zst
+c0afbf4832488d67030c6f313349cd814946c9a7bc3ae9fd54524825c9ca055d  mingw-w64-ucrt-x86_64-lerc-4.1.1-1-any.pkg.tar.zst
+81d960422f47c9cff742aa5a6dd6c587ba39e5da64738d903730e79577479582  mingw-w64-ucrt-x86_64-libatomic-16.2.0-4-any.pkg.tar.zst
+9dea354b257d2e593c82c88390a178be547faaaa06f366070b4f8abc784277e6  mingw-w64-ucrt-x86_64-libavif-1.4.2-1-any.pkg.tar.zst
+17720c77bd01641a3554801cafd71d96fb7fff7427f4cc20ac9f36efb8cb3da0  mingw-w64-ucrt-x86_64-libdeflate-1.26-1-any.pkg.tar.zst
+99ad12f4ecfa00a889ef9c5c0188592368a5bac109d0c508ce4e04f29ea95a76  mingw-w64-ucrt-x86_64-libffi-3.8.0-1-any.pkg.tar.zst
+de65b4adae899d9278427402e29d03860bacba481794460f3a1d078610cbb783  mingw-w64-ucrt-x86_64-libgcc-16.2.0-4-any.pkg.tar.zst
+f34d39ab72a0a202dc18504db82aee4ab2a7cec9bc5c10daffdb9c22d87a1f90  mingw-w64-ucrt-x86_64-libgomp-16.2.0-4-any.pkg.tar.zst
+9a500f38c2b91808741c62fae746b3e9110b33a1ecf5c30fa0c66dbedddf7e16  mingw-w64-ucrt-x86_64-libiconv-1.19-1-any.pkg.tar.zst
+7c001d00df557cfee969ad43d37b9c31ae22869e8aac4091a89dc3ae6d95e11d  mingw-w64-ucrt-x86_64-libjpeg-turbo-3.2.0-1-any.pkg.tar.zst
+5d6b5df6ca54db27a8d946da0aa560d25ae99b7d879d794e45dbe4aab7f0c8d0  mingw-w64-ucrt-x86_64-libjxl-0.12.0-1-any.pkg.tar.zst
+ff8ff472d14376194fcf57d51adb56033c30d6d0b81824e193b03b8a4b105bdd  mingw-w64-ucrt-x86_64-libmysofa-1.3.5-1-any.pkg.tar.zst
+110a34239e8f122da15e041b2601e2f3c6d4c909d738bdf978700601e0f64449  mingw-w64-ucrt-x86_64-libogg-1.3.6-1-any.pkg.tar.zst
+bbfb6eb6246b01df90d82d6cff84f0a4e98dad029a4a2753898c96fcaadb66c7  mingw-w64-ucrt-x86_64-libpng-1.6.58-1-any.pkg.tar.zst
+75960aa837a7fc6dc8313afb11014bf7f42548ab6067498d0b561cc3c490b5b2  mingw-w64-ucrt-x86_64-libquadmath-16.2.0-4-any.pkg.tar.zst
+2211dbbf1220287e49f5d66bb6cb09ee5a157901a485197553c9a940cc902d5b  mingw-w64-ucrt-x86_64-libstdc++-16.2.0-4-any.pkg.tar.zst
+76904b28133fc3cc0a0e518846c98d3d2166fac70ed9c6184dfe5ef145e5f279  mingw-w64-ucrt-x86_64-libtiff-4.7.2-1-any.pkg.tar.zst
+d013d2c7489b175299f9ea8bd9b70cf456337943b0f13e6eb470beb6c3fc251f  mingw-w64-ucrt-x86_64-libvorbis-1.3.7-3-any.pkg.tar.zst
+34ff8396c403d484c8777ad49ad0fc06dfb94fadf6f14bcf84d50c45bc6fd17e  mingw-w64-ucrt-x86_64-libwebp-1.6.0-1-any.pkg.tar.zst
+f8de8153bbc0e47ba244a423c12c426fa1d9f56395117ecaa34c6ad6ebed6ca3  mingw-w64-ucrt-x86_64-libwinpthread-14.0.0.r426.g4564ee4b5-1-any.pkg.tar.zst
+ea6b8e7ee24d8674e719f1f0a1b3747a72158ab786dfc5392ccb9f8edd09582a  mingw-w64-ucrt-x86_64-libxml2-2.15.4-1-any.pkg.tar.zst
+3016e0f97bf38313bb336447739f636c8622fc0ca2236fe48e3f6cd662ef56cb  mingw-w64-ucrt-x86_64-libyuv-1924.r2921.644251f25-2-any.pkg.tar.zst
+0365515318bd4c2027a8e86970d3b2bba8b4257254d1041d960bca165a43843e  mingw-w64-ucrt-x86_64-lua-5.5.1-1-any.pkg.tar.zst
+fc08e781610b08503b17fbb60c24a64a801938b4a28ba6838164b6e9fe2db0e3  mingw-w64-ucrt-x86_64-openal-1.25.2-1-any.pkg.tar.zst
+a5c6162be11c027715af81d4c182409451154f0f93d5f91c342dcf2c471479b8  mingw-w64-ucrt-x86_64-openexr-3.4.15-2-any.pkg.tar.zst
+5ef96678170cf69ebb553723cf9209e61ce21f85b7afe084da7797d686e98b5c  mingw-w64-ucrt-x86_64-openjph-0.32.0-1-any.pkg.tar.zst
+f1aae310be1c65ec0e2265d283ba01fcf322208bc19c96cfa52801fcc1c11746  mingw-w64-ucrt-x86_64-pcre2-10.48-3-any.pkg.tar.zst
+00a03a734f96f66405ad79bae2ffb1c5cf2b050ef90a4ffa508ddbfdb64c0fb1  mingw-w64-ucrt-x86_64-rav1e-0.8.1-1-any.pkg.tar.zst
+87c97a68bab7dd67413ea0cae024c3d2e4bdc2f96fccf38365304642b1b44ee5  mingw-w64-ucrt-x86_64-svt-av1-4.2.0-1-any.pkg.tar.zst
+4d34983aea34116582700b285279df21cd0ee8519025330e7ac0650bb02f138f  mingw-w64-ucrt-x86_64-vulkan-loader-1~1.4.357.0-1-any.pkg.tar.zst
+a9d771f816d8c0c5bde152ffb27a687ede91079b8e77e5b8297efa3b5a835934  mingw-w64-ucrt-x86_64-xz-5.8.4-1-any.pkg.tar.zst
+841401182976d2f9e17e5c0ebaac51f2a8014140ea53d67625e91c8fb3c85ea0  mingw-w64-ucrt-x86_64-zlib-1.3.2-2-any.pkg.tar.zst
+dbdb8427280046a2b41697780aa4c52983b708082b0da4755951dc3bea96ca89  mingw-w64-ucrt-x86_64-zstd-1.5.7-2-any.pkg.tar.zst

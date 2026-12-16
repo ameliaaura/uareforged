@@ -516,6 +516,12 @@ void NC_STACK_ypaflyer::AI_layer3(update_msg *arg)
         if ( _status_flg & (BACT_STFLAG_DODGE_LEFT | BACT_STFLAG_DODGE_RIGHT) )
             _target_dir.y = -0.2;
 
+        if ( UnstickClimb() )
+        {   // a stuck unit climbs clear (NC_STACK_ypabact::FlyerUnstick): towards its objective, no dodging
+            _status_flg &= ~(BACT_STFLAG_DODGE_LEFT | BACT_STFLAG_DODGE_RIGHT);
+            _target_dir.y = -2.0;
+        }
+
         if ( arg136_3.isect && arg136_3.tVal * _height < _radius && _fly_dir.y > 0.0 )
         {
             arg88.pos1 = arg136_3.skel->polygons[arg136_3.polyID].Normal();

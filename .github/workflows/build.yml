@@ -68,6 +68,8 @@ jobs:
           "$RUNNER_TEMP/gl_texture_init_test" src
           c++ -std=c++14 -Wall -Isrc tests/game_clock_test.cpp src/game_clock.cpp -o "$RUNNER_TEMP/game_clock_test"
           "$RUNNER_TEMP/game_clock_test"
+          c++ -std=c++14 -Wall -Isrc tests/flyer_stuck_test.cpp src/flyer_recovery.cpp -o "$RUNNER_TEMP/flyer_stuck_test"
+          "$RUNNER_TEMP/flyer_stuck_test"
           c++ -std=c++14 -Wall -Isrc tests/frame_rate_test.cpp src/game_clock.cpp -o "$RUNNER_TEMP/frame_rate_test"
           "$RUNNER_TEMP/frame_rate_test" -v
           c++ -std=c++14 -Wall -Isrc tests/ui_font_cover_test.cpp -o "$RUNNER_TEMP/ui_font_cover_test"
@@ -83,6 +85,16 @@ jobs:
           "$RUNNER_TEMP/locale_loader_test"
           c++ -std=c++17 -Wall -Isrc tests/profile_name_test.cpp -o "$RUNNER_TEMP/profile_name_test"
           "$RUNNER_TEMP/profile_name_test"
+          c++ -std=c++14 -Wall -Isrc tests/squad_index_test.cpp -o "$RUNNER_TEMP/squad_index_test"
+          "$RUNNER_TEMP/squad_index_test"
+          c++ -std=c++14 -Wall -Isrc tests/blast_area_test.cpp -o "$RUNNER_TEMP/blast_area_test"
+          "$RUNNER_TEMP/blast_area_test"
+          c++ -std=c++14 -Wall -Isrc tests/mg_sight_test.cpp -o "$RUNNER_TEMP/mg_sight_test"
+          "$RUNNER_TEMP/mg_sight_test"
+          c++ -std=c++14 -Wall -Isrc tests/start_profile_test.cpp -o "$RUNNER_TEMP/start_profile_test"
+          "$RUNNER_TEMP/start_profile_test"
+          c++ -std=c++14 -Wall -Isrc tests/handover_rule_test.cpp -o "$RUNNER_TEMP/handover_rule_test"
+          "$RUNNER_TEMP/handover_rule_test"
           c++ -std=c++14 -Wall -Isrc tests/inorder_test.cpp -o "$RUNNER_TEMP/inorder_test"
           "$RUNNER_TEMP/inorder_test"
           c++ -std=c++14 -Wall -Isrc tests/look_logic_test.cpp src/look_logic.cpp src/profile_patch.cpp -o "$RUNNER_TEMP/look_logic_test"
@@ -123,12 +135,16 @@ jobs:
           "$RUNNER_TEMP/text_cover_test"
           c++ -std=c++14 -Wall -Isrc tests/title_picture_test.cpp -o "$RUNNER_TEMP/title_picture_test"
           "$RUNNER_TEMP/title_picture_test"
+          c++ -std=c++14 -Wall -Isrc -DUA_VR_ENABLED tests/title_picture_test.cpp -o "$RUNNER_TEMP/title_picture_test_vr"
+          "$RUNNER_TEMP/title_picture_test_vr"
+          c++ -std=c++14 -Wall -Isrc tests/continue_logic_test.cpp -o "$RUNNER_TEMP/continue_logic_test"
+          "$RUNNER_TEMP/continue_logic_test"
           c++ -std=c++14 -Wall -Isrc tests/options_layout_test.cpp -o "$RUNNER_TEMP/options_layout_test"
           "$RUNNER_TEMP/options_layout_test"
+          c++ -std=c++14 -Wall -DUA_TEST_HOOKS -Isrc tests/options_layout_test.cpp -o "$RUNNER_TEMP/options_layout_test_th"
+          "$RUNNER_TEMP/options_layout_test_th"
           c++ -std=c++14 -Wall -Isrc tests/backdrop_source_test.cpp -o "$RUNNER_TEMP/backdrop_source_test"
           "$RUNNER_TEMP/backdrop_source_test"
-          c++ -std=c++14 -Wall -Isrc tests/squad_index_test.cpp -o "$RUNNER_TEMP/squad_index_test"
-          "$RUNNER_TEMP/squad_index_test"
           c++ -std=c++14 -Wall -Isrc tests/fade_shape_test.cpp -o "$RUNNER_TEMP/fade_shape_test"
           "$RUNNER_TEMP/fade_shape_test"
           c++ -std=c++14 -Wall -Isrc tests/rotor_disc_test.cpp -o "$RUNNER_TEMP/rotor_disc_test"
@@ -144,6 +160,76 @@ jobs:
           "$RUNNER_TEMP/save_import_hardening_test" "$RUNNER_TEMP"
           c++ -std=c++14 -Wall -Isrc tests/net_pos_test.cpp -o "$RUNNER_TEMP/net_pos_test"
           "$RUNNER_TEMP/net_pos_test"
+          # network play: join identity and refusals, checks on received messages, the state summary
+          c++ -std=c++14 -Wall -Isrc tests/net_join_test.cpp -o "$RUNNER_TEMP/net_join_test"
+          "$RUNNER_TEMP/net_join_test"
+          c++ -std=c++14 -Wall -Isrc tests/net_msgcheck_test.cpp -o "$RUNNER_TEMP/net_msgcheck_test"
+          "$RUNNER_TEMP/net_msgcheck_test"
+          c++ -std=c++14 -Wall -Isrc tests/net_digest_test.cpp -o "$RUNNER_TEMP/net_digest_test"
+          "$RUNNER_TEMP/net_digest_test"
+          c++ -std=c++14 -Wall -Isrc tests/net_update_check_test.cpp -o "$RUNNER_TEMP/net_update_check_test"
+          "$RUNNER_TEMP/net_update_check_test"
+          c++ -std=c++14 -Wall -Isrc tests/net_authority_test.cpp -o "$RUNNER_TEMP/net_authority_test"
+          "$RUNNER_TEMP/net_authority_test"
+          c++ -std=c++14 -Wall -Isrc tests/net_shared_test.cpp -o "$RUNNER_TEMP/net_shared_test"
+          "$RUNNER_TEMP/net_shared_test"
+          c++ -std=c++14 -Wall -Isrc tests/net_seats_test.cpp -o "$RUNNER_TEMP/net_seats_test"
+          "$RUNNER_TEMP/net_seats_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_campaign_test.cpp -o "$RUNNER_TEMP/coop_campaign_test"
+          "$RUNNER_TEMP/coop_campaign_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_keypad_test.cpp -o "$RUNNER_TEMP/coop_keypad_test"
+          "$RUNNER_TEMP/coop_keypad_test"
+          c++ -std=c++14 -Wall -Isrc tests/log_cap_test.cpp -o "$RUNNER_TEMP/log_cap_test"
+          "$RUNNER_TEMP/log_cap_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_manifest_test.cpp -o "$RUNNER_TEMP/coop_manifest_test"
+          "$RUNNER_TEMP/coop_manifest_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_difficulty_test.cpp -o "$RUNNER_TEMP/coop_difficulty_test"
+          "$RUNNER_TEMP/coop_difficulty_test"
+          c++ -std=c++14 -Wall -Isrc tests/net_ratelimit_test.cpp -o "$RUNNER_TEMP/net_ratelimit_test"
+          "$RUNNER_TEMP/net_ratelimit_test"
+          # the transport's own address (IPv4 and IPv6: compare, limits per /64 and /48, text, log text), also with
+          # AddressSanitizer
+          c++ -std=c++14 -Wall -Isrc tests/netaddr_test.cpp -o "$RUNNER_TEMP/netaddr_test"
+          "$RUNNER_TEMP/netaddr_test"
+          c++ -std=c++14 -Wall -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc tests/netaddr_test.cpp -o "$RUNNER_TEMP/netaddr_test_asan"
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$RUNNER_TEMP/netaddr_test_asan"
+          # a guest's join over two ways: IPv6 first, IPv4 as well after 250 ms, the first challenge decides
+          # games on your home network: the message format, the home-network rules, the rate limit, the list
+          c++ -std=c++14 -Wall -Isrc tests/lan_find_test.cpp -o "$RUNNER_TEMP/lan_find_test"
+          "$RUNNER_TEMP/lan_find_test"
+          c++ -std=c++14 -Wall -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc tests/lan_find_test.cpp -o "$RUNNER_TEMP/lan_find_test_asan"
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$RUNNER_TEMP/lan_find_test_asan"
+          c++ -std=c++14 -Wall -Isrc tests/joincand_test.cpp -o "$RUNNER_TEMP/joincand_test"
+          "$RUNNER_TEMP/joincand_test"
+          c++ -std=c++14 -Wall -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc tests/joincand_test.cpp -o "$RUNNER_TEMP/joincand_test_asan"
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$RUNNER_TEMP/joincand_test_asan"
+          c++ -std=c++14 -Wall -Isrc tests/local6_test.cpp -o "$RUNNER_TEMP/local6_test"
+          "$RUNNER_TEMP/local6_test"
+          c++ -std=c++14 -Wall -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc tests/local6_test.cpp -o "$RUNNER_TEMP/local6_test_asan"
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$RUNNER_TEMP/local6_test_asan"
+          # the network transport fed bytes directly (join, token, limits, malformed packets), also with AddressSanitizer
+          ZND_SRC="src/netlib/netsecure.cpp src/netlib/zndNet.cpp src/netlib/single.cpp src/netlib/single_threads.cpp src/netlib/client.cpp src/netlib/client_threads.cpp src/netlib/udpio.cpp"
+          c++ -std=c++14 -Wall -Itests/fake_sdlnet -Isrc tests/znd_transport_test.cpp $ZND_SRC -o "$RUNNER_TEMP/znd_transport_test"
+          "$RUNNER_TEMP/znd_transport_test"
+          c++ -std=c++14 -Wall -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -Itests/fake_sdlnet -Isrc \
+              tests/znd_transport_test.cpp $ZND_SRC -o "$RUNNER_TEMP/znd_transport_test_asan"
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$RUNNER_TEMP/znd_transport_test_asan"
+          # joining without router setup: STUN messages, reply codes, the punch, simulated routers, a stand-in STUN
+          # server on 127.0.0.1 (no internet), also with AddressSanitizer
+          c++ -std=c++14 -Wall -Itests/fake_sdlnet -Isrc tests/punch_test.cpp src/net_punch.cpp -pthread -o "$RUNNER_TEMP/punch_test"
+          "$RUNNER_TEMP/punch_test"
+          c++ -std=c++14 -Wall -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -Itests/fake_sdlnet -Isrc \
+              tests/punch_test.cpp src/net_punch.cpp -pthread -o "$RUNNER_TEMP/punch_test_asan"
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$RUNNER_TEMP/punch_test_asan"
+          # a host with several addresses answers from the one each peer sent to (real sockets on this runner; IPv6 on
+          # ::1 too, skipped and said so where the runner has no IPv6), also with AddressSanitizer
+          c++ -std=c++14 -Wall -Itests/fake_sdlnet -Isrc tests/udpio_test.cpp src/netlib/udpio.cpp -o "$RUNNER_TEMP/udpio_test"
+          "$RUNNER_TEMP/udpio_test"
+          c++ -std=c++14 -Wall -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -Itests/fake_sdlnet -Isrc \
+              tests/udpio_test.cpp src/netlib/udpio.cpp -o "$RUNNER_TEMP/udpio_test_asan"
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$RUNNER_TEMP/udpio_test_asan"
+          c++ -std=c++14 -Wall -Isrc tests/net_fingerprint_test.cpp -o "$RUNNER_TEMP/net_fingerprint_test"
+          "$RUNNER_TEMP/net_fingerprint_test"
           c++ -std=c++14 -Wall -Isrc tests/url_opener_test.cpp -o "$RUNNER_TEMP/url_opener_test"
           "$RUNNER_TEMP/url_opener_test"
           c++ -std=c++14 -Wall -Isrc tests/ai_tuning_test.cpp src/aituning.cpp -o "$RUNNER_TEMP/ai_tuning_test"
@@ -152,15 +238,104 @@ jobs:
           "$RUNNER_TEMP/confirm_box_test" src/*.cpp
           c++ -std=c++14 -Wall -Isrc tests/key_layout_test.cpp src/key_layout.cpp -o "$RUNNER_TEMP/key_layout_test"
           "$RUNNER_TEMP/key_layout_test"
+          c++ -std=c++14 -Wall -Isrc tests/ally_keys_test.cpp src/key_layout.cpp -o "$RUNNER_TEMP/ally_keys_test"
+          "$RUNNER_TEMP/ally_keys_test"
           c++ -std=c++14 -Wall -Isrc tests/keys_ask_test.cpp src/key_layout.cpp src/newcomer_logic.cpp -o "$RUNNER_TEMP/keys_ask_test"
           "$RUNNER_TEMP/keys_ask_test"
           c++ -std=c++14 -Wall -Isrc tests/route_queue_test.cpp -o "$RUNNER_TEMP/route_queue_test"
           "$RUNNER_TEMP/route_queue_test"
           c++ -std=c++14 -Wall -Isrc tests/analyzer_logic_test.cpp -o "$RUNNER_TEMP/analyzer_logic_test"
           "$RUNNER_TEMP/analyzer_logic_test"
+          c++ -std=c++14 -Wall -Isrc tests/relations_test.cpp src/relations.cpp -o "$RUNNER_TEMP/relations_test"
+          "$RUNNER_TEMP/relations_test" src
+          c++ -std=c++14 -Wall -Isrc tests/skirmish_config_test.cpp src/skirmish_config.cpp -o "$RUNNER_TEMP/skirmish_config_test"
+          "$RUNNER_TEMP/skirmish_config_test"
+          c++ -std=c++14 -Wall -Isrc tests/skirmish_setup_test.cpp src/skirmish_setup.cpp src/skirmish_config.cpp -o "$RUNNER_TEMP/skirmish_setup_test"
+          "$RUNNER_TEMP/skirmish_setup_test"
+          c++ -std=c++14 -Wall -Isrc tests/order_queue_test.cpp src/order_queue_parse.cpp -o "$RUNNER_TEMP/order_queue_test"
+          "$RUNNER_TEMP/order_queue_test"
+          c++ -std=c++14 -Wall -Isrc tests/remote_orders_test.cpp src/remote_orders_codec.cpp -o "$RUNNER_TEMP/remote_orders_test"
+          "$RUNNER_TEMP/remote_orders_test"
+          c++ -std=c++14 -Wall -Isrc tests/shared_play_test.cpp -o "$RUNNER_TEMP/shared_play_test"
+          "$RUNNER_TEMP/shared_play_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_tactical_test.cpp -o "$RUNNER_TEMP/coop_tactical_test"
+          "$RUNNER_TEMP/coop_tactical_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_targets_test.cpp -o "$RUNNER_TEMP/coop_targets_test"
+          "$RUNNER_TEMP/coop_targets_test"
+          c++ -std=c++14 -Wall -Isrc tests/campaign_mask_test.cpp -o "$RUNNER_TEMP/campaign_mask_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_map_test.cpp -o "$RUNNER_TEMP/coop_map_test"
+          "$RUNNER_TEMP/campaign_mask_test"
+          "$RUNNER_TEMP/coop_map_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_chat_test.cpp -o "$RUNNER_TEMP/coop_chat_test"
+          "$RUNNER_TEMP/coop_chat_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_combat_test.cpp -o "$RUNNER_TEMP/coop_combat_test"
+          "$RUNNER_TEMP/coop_combat_test"
+          c++ -std=c++14 -Wall -Isrc tests/station_flight_test.cpp -o "$RUNNER_TEMP/station_flight_test"
+          "$RUNNER_TEMP/station_flight_test"
+          c++ -std=c++14 -Wall -Isrc tests/station_turn_test.cpp -o "$RUNNER_TEMP/station_turn_test"
+          "$RUNNER_TEMP/station_turn_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_ping_test.cpp -o "$RUNNER_TEMP/coop_ping_test"
+          "$RUNNER_TEMP/coop_ping_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_save_test.cpp -o "$RUNNER_TEMP/coop_save_test"
+          "$RUNNER_TEMP/coop_save_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_diag_test.cpp -o "$RUNNER_TEMP/coop_diag_test"
+          "$RUNNER_TEMP/coop_diag_test"
+          c++ -std=c++14 -Wall -DUA_COOP_TEXT_STANDALONE -Isrc tests/kill_credit_test.cpp src/kill_credit.cpp src/coop_report_text.cpp -o "$RUNNER_TEMP/kill_credit_test"
+          "$RUNNER_TEMP/kill_credit_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_report_test.cpp src/coop_report.cpp src/kill_credit.cpp -o "$RUNNER_TEMP/coop_report_test"
+          "$RUNNER_TEMP/coop_report_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_awards_test.cpp src/coop_awards.cpp src/coop_report.cpp src/kill_credit.cpp -o "$RUNNER_TEMP/coop_awards_test"
+          "$RUNNER_TEMP/coop_awards_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_prefs_test.cpp -o "$RUNNER_TEMP/coop_prefs_test"
+          "$RUNNER_TEMP/coop_prefs_test"
+          c++ -std=c++14 -Wall -Isrc tests/code_mask_test.cpp src/code_mask.cpp -o "$RUNNER_TEMP/code_mask_test"
+          "$RUNNER_TEMP/code_mask_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_flow_test.cpp -o "$RUNNER_TEMP/coop_flow_test"
+          "$RUNNER_TEMP/coop_flow_test"
+          c++ -std=c++14 -Wall -Isrc tests/menu_pointer_test.cpp -o "$RUNNER_TEMP/menu_pointer_test"
+          "$RUNNER_TEMP/menu_pointer_test"
+          c++ -Wall -DUA_UPNP -Isrc -Isrc/third_party/miniupnpc/src -x c src/third_party/miniupnpc/src/minixml.c \
+              -x none tests/net_helper_test.cpp src/net_helper_upnp.cpp src/net_helper_net.cpp -pthread -o "$RUNNER_TEMP/net_helper_test"
+          "$RUNNER_TEMP/net_helper_test"
+          c++ -std=c++14 -Wall -Isrc tests/join_run_test.cpp -o "$RUNNER_TEMP/join_run_test"
+          "$RUNNER_TEMP/join_run_test"
+          c++ -std=c++14 -Wall -Isrc tests/invite_code_test.cpp -o "$RUNNER_TEMP/invite_code_test"
+          "$RUNNER_TEMP/invite_code_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_status_test.cpp -o "$RUNNER_TEMP/coop_status_test"
+          "$RUNNER_TEMP/coop_status_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_stats_test.cpp -o "$RUNNER_TEMP/coop_stats_test"
+          "$RUNNER_TEMP/coop_stats_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_netdefaults_test.cpp -o "$RUNNER_TEMP/coop_netdefaults_test"
+          "$RUNNER_TEMP/coop_netdefaults_test"
+          c++ -std=c++14 -Wall -Isrc tests/meet_test.cpp -o "$RUNNER_TEMP/meet_test"
+          "$RUNNER_TEMP/meet_test"
+          c++ -std=c++14 -Wall -Isrc tests/invite_message_test.cpp -o "$RUNNER_TEMP/invite_message_test"
+          "$RUNNER_TEMP/invite_message_test"
+          c++ -std=c++14 -Wall -Isrc tests/join_offer_test.cpp -o "$RUNNER_TEMP/join_offer_test"
+          "$RUNNER_TEMP/join_offer_test"
+          c++ -std=c++14 -Wall -Isrc tests/code_reveal_test.cpp -o "$RUNNER_TEMP/code_reveal_test"
+          "$RUNNER_TEMP/code_reveal_test"
+          c++ -std=c++14 -Wall -Isrc tests/log_mask_test.cpp -o "$RUNNER_TEMP/log_mask_test"
+          "$RUNNER_TEMP/log_mask_test"
+          c++ -std=c++14 -Wall -Isrc tests/lobby_guard_test.cpp -o "$RUNNER_TEMP/lobby_guard_test"
+          "$RUNNER_TEMP/lobby_guard_test"
+          c++ -std=c++14 -Wall -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc tests/invite_code_test.cpp -o "$RUNNER_TEMP/invite_code_test_asan"
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$RUNNER_TEMP/invite_code_test_asan"
+          c++ -std=c++14 -Wall -Isrc -Ipackaging/macos -Ipackaging/windows/stub tests/join_link_test.cpp src/join_link.cpp -o "$RUNNER_TEMP/join_link_test"
+          "$RUNNER_TEMP/join_link_test"
+          c++ -std=c++14 -Wall -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc -Ipackaging/macos -Ipackaging/windows/stub tests/join_link_test.cpp src/join_link.cpp -o "$RUNNER_TEMP/join_link_test_asan"
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$RUNNER_TEMP/join_link_test_asan"
+          c++ -std=c++14 -Wall -Isrc tests/teammate_proto_test.cpp src/teammate_proto.cpp -o "$RUNNER_TEMP/teammate_proto_test"
+          "$RUNNER_TEMP/teammate_proto_test"
           c++ -std=c++14 -Wall -DUA_TEST_HOOKS -Isrc tests/usage_stats_test.cpp src/usage_stats.cpp src/usage_stats_platform.cpp \
               src/usage_stats_crash.cpp src/usage_stats_net_apple.mm -framework Foundation -o "$RUNNER_TEMP/usage_stats_test"
           (cd "$RUNNER_TEMP" && ./usage_stats_test)
+          c++ -std=c++14 -Wall -DUA_TEST_HOOKS -Isrc tests/usage_stats_v4_test.cpp src/usage_stats.cpp src/usage_stats_platform.cpp \
+              src/usage_stats_crash.cpp src/usage_stats_net_apple.mm -framework Foundation -o "$RUNNER_TEMP/usage_stats_v4_test"
+          (cd "$RUNNER_TEMP" && ./usage_stats_v4_test)
+
+      - name: Locale tool test (old .lng files are replaced only after a complete conversion)
+        run: python3 -B tool/test_getlocale.py
 
       - name: Launcher tests (new-version notice, no network)
         run: bash tests/launcher/update_notice_test.sh
@@ -172,12 +347,17 @@ jobs:
         run: bash tests/launcher/launcher_text_test.sh mac
 
       - name: Launcher tests (downloads carry on where they stopped, local server only)
-        run: bash tests/launcher/download_resume_test.sh mac
+        run: |
+          bash tests/launcher/fetch_verified_test.sh
+          bash tests/launcher/download_resume_test.sh mac
 
       - name: Launcher tests (Reforge pack updates, local server only; released validators from the tags)
         run: |
           git fetch --no-tags --depth=1 origin tag v0.8.0 tag v0.8.3 tag v0.8.4 tag v0.8.5
           bash tests/launcher/pack_patch_test.sh mac
+
+      - name: Licence notices (a one-line link in place of a licence text fails the package check)
+        run: python3 -I tests/packaging/notices_test.py
 
       - name: Cache third-party libraries
         uses: actions/cache@v6
@@ -211,13 +391,19 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Tools
-        run: brew install mingw-w64 makensis cmake
+        run: brew install mingw-w64 makensis cmake zstd sevenzip nasm
+
+      - name: Check download verification and recovery
+        run: python3 -I tests/packaging/windows_fetch_test.py
+
+      - name: Licence notices (pointer files, stand-ins and the committed licence texts)
+        run: python3 -I tests/packaging/notices_test.py
 
       - name: Cache dependency sysroot
         uses: actions/cache@v6
         with:
           path: build/windows/deps
-          key: win-deps-${{ hashFiles('packaging/windows/fetch-deps.py') }}
+          key: win-deps-${{ hashFiles('packaging/windows/fetch-deps.py', 'packaging/windows/msys2.lock') }}
 
       - name: Build installer and zip
         run: packaging/windows/build-windows.sh all
@@ -294,6 +480,8 @@ jobs:
           "$RUNNER_TEMP/gl_texture_init_test" src
           c++ -std=c++14 -Wall -Isrc tests/game_clock_test.cpp src/game_clock.cpp -o "$RUNNER_TEMP/game_clock_test"
           "$RUNNER_TEMP/game_clock_test"
+          c++ -std=c++14 -Wall -Isrc tests/flyer_stuck_test.cpp src/flyer_recovery.cpp -o "$RUNNER_TEMP/flyer_stuck_test"
+          "$RUNNER_TEMP/flyer_stuck_test"
           c++ -std=c++14 -Wall -Isrc tests/frame_rate_test.cpp src/game_clock.cpp -o "$RUNNER_TEMP/frame_rate_test"
           "$RUNNER_TEMP/frame_rate_test" -v
           c++ -std=c++14 -Wall -Isrc tests/ui_font_cover_test.cpp -o "$RUNNER_TEMP/ui_font_cover_test"
@@ -309,6 +497,16 @@ jobs:
           "$RUNNER_TEMP/locale_loader_test"
           c++ -std=c++17 -Wall -Isrc tests/profile_name_test.cpp -o "$RUNNER_TEMP/profile_name_test"
           "$RUNNER_TEMP/profile_name_test"
+          c++ -std=c++14 -Wall -Isrc tests/squad_index_test.cpp -o "$RUNNER_TEMP/squad_index_test"
+          "$RUNNER_TEMP/squad_index_test"
+          c++ -std=c++14 -Wall -Isrc tests/blast_area_test.cpp -o "$RUNNER_TEMP/blast_area_test"
+          "$RUNNER_TEMP/blast_area_test"
+          c++ -std=c++14 -Wall -Isrc tests/mg_sight_test.cpp -o "$RUNNER_TEMP/mg_sight_test"
+          "$RUNNER_TEMP/mg_sight_test"
+          c++ -std=c++14 -Wall -Isrc tests/start_profile_test.cpp -o "$RUNNER_TEMP/start_profile_test"
+          "$RUNNER_TEMP/start_profile_test"
+          c++ -std=c++14 -Wall -Isrc tests/handover_rule_test.cpp -o "$RUNNER_TEMP/handover_rule_test"
+          "$RUNNER_TEMP/handover_rule_test"
           c++ -std=c++14 -Wall -Isrc tests/inorder_test.cpp -o "$RUNNER_TEMP/inorder_test"
           "$RUNNER_TEMP/inorder_test"
           c++ -std=c++14 -Wall -Isrc tests/look_logic_test.cpp src/look_logic.cpp src/profile_patch.cpp -o "$RUNNER_TEMP/look_logic_test"
@@ -349,12 +547,16 @@ jobs:
           "$RUNNER_TEMP/text_cover_test"
           c++ -std=c++14 -Wall -Isrc tests/title_picture_test.cpp -o "$RUNNER_TEMP/title_picture_test"
           "$RUNNER_TEMP/title_picture_test"
+          c++ -std=c++14 -Wall -Isrc -DUA_VR_ENABLED tests/title_picture_test.cpp -o "$RUNNER_TEMP/title_picture_test_vr"
+          "$RUNNER_TEMP/title_picture_test_vr"
+          c++ -std=c++14 -Wall -Isrc tests/continue_logic_test.cpp -o "$RUNNER_TEMP/continue_logic_test"
+          "$RUNNER_TEMP/continue_logic_test"
           c++ -std=c++14 -Wall -Isrc tests/options_layout_test.cpp -o "$RUNNER_TEMP/options_layout_test"
           "$RUNNER_TEMP/options_layout_test"
+          c++ -std=c++14 -Wall -DUA_TEST_HOOKS -Isrc tests/options_layout_test.cpp -o "$RUNNER_TEMP/options_layout_test_th"
+          "$RUNNER_TEMP/options_layout_test_th"
           c++ -std=c++14 -Wall -Isrc tests/backdrop_source_test.cpp -o "$RUNNER_TEMP/backdrop_source_test"
           "$RUNNER_TEMP/backdrop_source_test"
-          c++ -std=c++14 -Wall -Isrc tests/squad_index_test.cpp -o "$RUNNER_TEMP/squad_index_test"
-          "$RUNNER_TEMP/squad_index_test"
           c++ -std=c++14 -Wall -Isrc tests/fade_shape_test.cpp -o "$RUNNER_TEMP/fade_shape_test"
           "$RUNNER_TEMP/fade_shape_test"
           c++ -std=c++14 -Wall -Isrc tests/rotor_disc_test.cpp -o "$RUNNER_TEMP/rotor_disc_test"
@@ -370,6 +572,76 @@ jobs:
           "$RUNNER_TEMP/save_import_hardening_test" "$RUNNER_TEMP"
           c++ -std=c++14 -Wall -Isrc tests/net_pos_test.cpp -o "$RUNNER_TEMP/net_pos_test"
           "$RUNNER_TEMP/net_pos_test"
+          # network play: join identity and refusals, checks on received messages, the state summary
+          c++ -std=c++14 -Wall -Isrc tests/net_join_test.cpp -o "$RUNNER_TEMP/net_join_test"
+          "$RUNNER_TEMP/net_join_test"
+          c++ -std=c++14 -Wall -Isrc tests/net_msgcheck_test.cpp -o "$RUNNER_TEMP/net_msgcheck_test"
+          "$RUNNER_TEMP/net_msgcheck_test"
+          c++ -std=c++14 -Wall -Isrc tests/net_digest_test.cpp -o "$RUNNER_TEMP/net_digest_test"
+          "$RUNNER_TEMP/net_digest_test"
+          c++ -std=c++14 -Wall -Isrc tests/net_update_check_test.cpp -o "$RUNNER_TEMP/net_update_check_test"
+          "$RUNNER_TEMP/net_update_check_test"
+          c++ -std=c++14 -Wall -Isrc tests/net_authority_test.cpp -o "$RUNNER_TEMP/net_authority_test"
+          "$RUNNER_TEMP/net_authority_test"
+          c++ -std=c++14 -Wall -Isrc tests/net_shared_test.cpp -o "$RUNNER_TEMP/net_shared_test"
+          "$RUNNER_TEMP/net_shared_test"
+          c++ -std=c++14 -Wall -Isrc tests/net_seats_test.cpp -o "$RUNNER_TEMP/net_seats_test"
+          "$RUNNER_TEMP/net_seats_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_campaign_test.cpp -o "$RUNNER_TEMP/coop_campaign_test"
+          "$RUNNER_TEMP/coop_campaign_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_keypad_test.cpp -o "$RUNNER_TEMP/coop_keypad_test"
+          "$RUNNER_TEMP/coop_keypad_test"
+          c++ -std=c++14 -Wall -Isrc tests/log_cap_test.cpp -o "$RUNNER_TEMP/log_cap_test"
+          "$RUNNER_TEMP/log_cap_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_manifest_test.cpp -o "$RUNNER_TEMP/coop_manifest_test"
+          "$RUNNER_TEMP/coop_manifest_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_difficulty_test.cpp -o "$RUNNER_TEMP/coop_difficulty_test"
+          "$RUNNER_TEMP/coop_difficulty_test"
+          c++ -std=c++14 -Wall -Isrc tests/net_ratelimit_test.cpp -o "$RUNNER_TEMP/net_ratelimit_test"
+          "$RUNNER_TEMP/net_ratelimit_test"
+          # the transport's own address (IPv4 and IPv6: compare, limits per /64 and /48, text, log text), also with
+          # AddressSanitizer
+          c++ -std=c++14 -Wall -Isrc tests/netaddr_test.cpp -o "$RUNNER_TEMP/netaddr_test"
+          "$RUNNER_TEMP/netaddr_test"
+          c++ -std=c++14 -Wall -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc tests/netaddr_test.cpp -o "$RUNNER_TEMP/netaddr_test_asan"
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$RUNNER_TEMP/netaddr_test_asan"
+          # a guest's join over two ways: IPv6 first, IPv4 as well after 250 ms, the first challenge decides
+          # games on your home network: the message format, the home-network rules, the rate limit, the list
+          c++ -std=c++14 -Wall -Isrc tests/lan_find_test.cpp -o "$RUNNER_TEMP/lan_find_test"
+          "$RUNNER_TEMP/lan_find_test"
+          c++ -std=c++14 -Wall -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc tests/lan_find_test.cpp -o "$RUNNER_TEMP/lan_find_test_asan"
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$RUNNER_TEMP/lan_find_test_asan"
+          c++ -std=c++14 -Wall -Isrc tests/joincand_test.cpp -o "$RUNNER_TEMP/joincand_test"
+          "$RUNNER_TEMP/joincand_test"
+          c++ -std=c++14 -Wall -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc tests/joincand_test.cpp -o "$RUNNER_TEMP/joincand_test_asan"
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$RUNNER_TEMP/joincand_test_asan"
+          c++ -std=c++14 -Wall -Isrc tests/local6_test.cpp -o "$RUNNER_TEMP/local6_test"
+          "$RUNNER_TEMP/local6_test"
+          c++ -std=c++14 -Wall -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc tests/local6_test.cpp -o "$RUNNER_TEMP/local6_test_asan"
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$RUNNER_TEMP/local6_test_asan"
+          # the network transport fed bytes directly (join, token, limits, malformed packets), also with AddressSanitizer
+          ZND_SRC="src/netlib/netsecure.cpp src/netlib/zndNet.cpp src/netlib/single.cpp src/netlib/single_threads.cpp src/netlib/client.cpp src/netlib/client_threads.cpp src/netlib/udpio.cpp"
+          c++ -std=c++14 -Wall -Itests/fake_sdlnet -Isrc tests/znd_transport_test.cpp $ZND_SRC -o "$RUNNER_TEMP/znd_transport_test"
+          "$RUNNER_TEMP/znd_transport_test"
+          c++ -std=c++14 -Wall -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -Itests/fake_sdlnet -Isrc \
+              tests/znd_transport_test.cpp $ZND_SRC -o "$RUNNER_TEMP/znd_transport_test_asan"
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$RUNNER_TEMP/znd_transport_test_asan"
+          # joining without router setup: STUN messages, reply codes, the punch, simulated routers, a stand-in STUN
+          # server on 127.0.0.1 (no internet), also with AddressSanitizer
+          c++ -std=c++14 -Wall -Itests/fake_sdlnet -Isrc tests/punch_test.cpp src/net_punch.cpp -pthread -o "$RUNNER_TEMP/punch_test"
+          "$RUNNER_TEMP/punch_test"
+          c++ -std=c++14 -Wall -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -Itests/fake_sdlnet -Isrc \
+              tests/punch_test.cpp src/net_punch.cpp -pthread -o "$RUNNER_TEMP/punch_test_asan"
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$RUNNER_TEMP/punch_test_asan"
+          # a host with several addresses answers from the one each peer sent to (real sockets on this runner; IPv6 on
+          # ::1 too, skipped and said so where the runner has no IPv6), also with AddressSanitizer
+          c++ -std=c++14 -Wall -Itests/fake_sdlnet -Isrc tests/udpio_test.cpp src/netlib/udpio.cpp -o "$RUNNER_TEMP/udpio_test"
+          "$RUNNER_TEMP/udpio_test"
+          c++ -std=c++14 -Wall -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -Itests/fake_sdlnet -Isrc \
+              tests/udpio_test.cpp src/netlib/udpio.cpp -o "$RUNNER_TEMP/udpio_test_asan"
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$RUNNER_TEMP/udpio_test_asan"
+          c++ -std=c++14 -Wall -Isrc tests/net_fingerprint_test.cpp -o "$RUNNER_TEMP/net_fingerprint_test"
+          "$RUNNER_TEMP/net_fingerprint_test"
           c++ -std=c++14 -Wall -Isrc tests/url_opener_test.cpp -o "$RUNNER_TEMP/url_opener_test"
           "$RUNNER_TEMP/url_opener_test"
           c++ -std=c++14 -Wall -Isrc tests/ai_tuning_test.cpp src/aituning.cpp -o "$RUNNER_TEMP/ai_tuning_test"
@@ -378,15 +650,104 @@ jobs:
           "$RUNNER_TEMP/confirm_box_test" src/*.cpp
           c++ -std=c++14 -Wall -Isrc tests/key_layout_test.cpp src/key_layout.cpp -o "$RUNNER_TEMP/key_layout_test"
           "$RUNNER_TEMP/key_layout_test"
+          c++ -std=c++14 -Wall -Isrc tests/ally_keys_test.cpp src/key_layout.cpp -o "$RUNNER_TEMP/ally_keys_test"
+          "$RUNNER_TEMP/ally_keys_test"
           c++ -std=c++14 -Wall -Isrc tests/keys_ask_test.cpp src/key_layout.cpp src/newcomer_logic.cpp -o "$RUNNER_TEMP/keys_ask_test"
           "$RUNNER_TEMP/keys_ask_test"
           c++ -std=c++14 -Wall -Isrc tests/route_queue_test.cpp -o "$RUNNER_TEMP/route_queue_test"
           "$RUNNER_TEMP/route_queue_test"
           c++ -std=c++14 -Wall -Isrc tests/analyzer_logic_test.cpp -o "$RUNNER_TEMP/analyzer_logic_test"
           "$RUNNER_TEMP/analyzer_logic_test"
+          c++ -std=c++14 -Wall -Isrc tests/relations_test.cpp src/relations.cpp -o "$RUNNER_TEMP/relations_test"
+          "$RUNNER_TEMP/relations_test" src
+          c++ -std=c++14 -Wall -Isrc tests/skirmish_config_test.cpp src/skirmish_config.cpp -o "$RUNNER_TEMP/skirmish_config_test"
+          "$RUNNER_TEMP/skirmish_config_test"
+          c++ -std=c++14 -Wall -Isrc tests/skirmish_setup_test.cpp src/skirmish_setup.cpp src/skirmish_config.cpp -o "$RUNNER_TEMP/skirmish_setup_test"
+          "$RUNNER_TEMP/skirmish_setup_test"
+          c++ -std=c++14 -Wall -Isrc tests/order_queue_test.cpp src/order_queue_parse.cpp -o "$RUNNER_TEMP/order_queue_test"
+          "$RUNNER_TEMP/order_queue_test"
+          c++ -std=c++14 -Wall -Isrc tests/remote_orders_test.cpp src/remote_orders_codec.cpp -o "$RUNNER_TEMP/remote_orders_test"
+          "$RUNNER_TEMP/remote_orders_test"
+          c++ -std=c++14 -Wall -Isrc tests/shared_play_test.cpp -o "$RUNNER_TEMP/shared_play_test"
+          "$RUNNER_TEMP/shared_play_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_tactical_test.cpp -o "$RUNNER_TEMP/coop_tactical_test"
+          "$RUNNER_TEMP/coop_tactical_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_targets_test.cpp -o "$RUNNER_TEMP/coop_targets_test"
+          "$RUNNER_TEMP/coop_targets_test"
+          c++ -std=c++14 -Wall -Isrc tests/campaign_mask_test.cpp -o "$RUNNER_TEMP/campaign_mask_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_map_test.cpp -o "$RUNNER_TEMP/coop_map_test"
+          "$RUNNER_TEMP/campaign_mask_test"
+          "$RUNNER_TEMP/coop_map_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_chat_test.cpp -o "$RUNNER_TEMP/coop_chat_test"
+          "$RUNNER_TEMP/coop_chat_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_combat_test.cpp -o "$RUNNER_TEMP/coop_combat_test"
+          "$RUNNER_TEMP/coop_combat_test"
+          c++ -std=c++14 -Wall -Isrc tests/station_flight_test.cpp -o "$RUNNER_TEMP/station_flight_test"
+          "$RUNNER_TEMP/station_flight_test"
+          c++ -std=c++14 -Wall -Isrc tests/station_turn_test.cpp -o "$RUNNER_TEMP/station_turn_test"
+          "$RUNNER_TEMP/station_turn_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_ping_test.cpp -o "$RUNNER_TEMP/coop_ping_test"
+          "$RUNNER_TEMP/coop_ping_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_save_test.cpp -o "$RUNNER_TEMP/coop_save_test"
+          "$RUNNER_TEMP/coop_save_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_diag_test.cpp -o "$RUNNER_TEMP/coop_diag_test"
+          "$RUNNER_TEMP/coop_diag_test"
+          c++ -std=c++14 -Wall -DUA_COOP_TEXT_STANDALONE -Isrc tests/kill_credit_test.cpp src/kill_credit.cpp src/coop_report_text.cpp -o "$RUNNER_TEMP/kill_credit_test"
+          "$RUNNER_TEMP/kill_credit_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_report_test.cpp src/coop_report.cpp src/kill_credit.cpp -o "$RUNNER_TEMP/coop_report_test"
+          "$RUNNER_TEMP/coop_report_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_awards_test.cpp src/coop_awards.cpp src/coop_report.cpp src/kill_credit.cpp -o "$RUNNER_TEMP/coop_awards_test"
+          "$RUNNER_TEMP/coop_awards_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_prefs_test.cpp -o "$RUNNER_TEMP/coop_prefs_test"
+          "$RUNNER_TEMP/coop_prefs_test"
+          c++ -std=c++14 -Wall -Isrc tests/code_mask_test.cpp src/code_mask.cpp -o "$RUNNER_TEMP/code_mask_test"
+          "$RUNNER_TEMP/code_mask_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_flow_test.cpp -o "$RUNNER_TEMP/coop_flow_test"
+          "$RUNNER_TEMP/coop_flow_test"
+          c++ -std=c++14 -Wall -Isrc tests/menu_pointer_test.cpp -o "$RUNNER_TEMP/menu_pointer_test"
+          "$RUNNER_TEMP/menu_pointer_test"
+          c++ -Wall -DUA_UPNP -Isrc -Isrc/third_party/miniupnpc/src -x c src/third_party/miniupnpc/src/minixml.c \
+              -x none tests/net_helper_test.cpp src/net_helper_upnp.cpp src/net_helper_net.cpp -pthread -o "$RUNNER_TEMP/net_helper_test"
+          "$RUNNER_TEMP/net_helper_test"
+          c++ -std=c++14 -Wall -Isrc tests/join_run_test.cpp -o "$RUNNER_TEMP/join_run_test"
+          "$RUNNER_TEMP/join_run_test"
+          c++ -std=c++14 -Wall -Isrc tests/invite_code_test.cpp -o "$RUNNER_TEMP/invite_code_test"
+          "$RUNNER_TEMP/invite_code_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_status_test.cpp -o "$RUNNER_TEMP/coop_status_test"
+          "$RUNNER_TEMP/coop_status_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_stats_test.cpp -o "$RUNNER_TEMP/coop_stats_test"
+          "$RUNNER_TEMP/coop_stats_test"
+          c++ -std=c++14 -Wall -Isrc tests/coop_netdefaults_test.cpp -o "$RUNNER_TEMP/coop_netdefaults_test"
+          "$RUNNER_TEMP/coop_netdefaults_test"
+          c++ -std=c++14 -Wall -Isrc tests/meet_test.cpp -o "$RUNNER_TEMP/meet_test"
+          "$RUNNER_TEMP/meet_test"
+          c++ -std=c++14 -Wall -Isrc tests/invite_message_test.cpp -o "$RUNNER_TEMP/invite_message_test"
+          "$RUNNER_TEMP/invite_message_test"
+          c++ -std=c++14 -Wall -Isrc tests/join_offer_test.cpp -o "$RUNNER_TEMP/join_offer_test"
+          "$RUNNER_TEMP/join_offer_test"
+          c++ -std=c++14 -Wall -Isrc tests/code_reveal_test.cpp -o "$RUNNER_TEMP/code_reveal_test"
+          "$RUNNER_TEMP/code_reveal_test"
+          c++ -std=c++14 -Wall -Isrc tests/log_mask_test.cpp -o "$RUNNER_TEMP/log_mask_test"
+          "$RUNNER_TEMP/log_mask_test"
+          c++ -std=c++14 -Wall -Isrc tests/lobby_guard_test.cpp -o "$RUNNER_TEMP/lobby_guard_test"
+          "$RUNNER_TEMP/lobby_guard_test"
+          c++ -std=c++14 -Wall -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc tests/invite_code_test.cpp -o "$RUNNER_TEMP/invite_code_test_asan"
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$RUNNER_TEMP/invite_code_test_asan"
+          c++ -std=c++14 -Wall -Isrc -Ipackaging/macos -Ipackaging/windows/stub tests/join_link_test.cpp src/join_link.cpp -o "$RUNNER_TEMP/join_link_test"
+          "$RUNNER_TEMP/join_link_test"
+          c++ -std=c++14 -Wall -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc -Ipackaging/macos -Ipackaging/windows/stub tests/join_link_test.cpp src/join_link.cpp -o "$RUNNER_TEMP/join_link_test_asan"
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$RUNNER_TEMP/join_link_test_asan"
+          c++ -std=c++14 -Wall -Isrc tests/teammate_proto_test.cpp src/teammate_proto.cpp -o "$RUNNER_TEMP/teammate_proto_test"
+          "$RUNNER_TEMP/teammate_proto_test"
           c++ -std=c++14 -Wall -DUA_TEST_HOOKS -Isrc tests/usage_stats_test.cpp src/usage_stats.cpp src/usage_stats_platform.cpp \
               src/usage_stats_crash.cpp -o "$RUNNER_TEMP/usage_stats_test"
           (cd "$RUNNER_TEMP" && ./usage_stats_test)
+          c++ -std=c++14 -Wall -DUA_TEST_HOOKS -Isrc tests/usage_stats_v4_test.cpp src/usage_stats.cpp src/usage_stats_platform.cpp \
+              src/usage_stats_crash.cpp -lpthread -o "$RUNNER_TEMP/usage_stats_v4_test"
+          (cd "$RUNNER_TEMP" && ./usage_stats_v4_test)
+
+      - name: Locale tool test (old .lng files are replaced only after a complete conversion)
+        run: python3 -B tool/test_getlocale.py
 
       - name: Launcher tests (new-version notice + one-click update, no network)
         run: bash tests/launcher/update_notice_test_linux.sh
@@ -398,12 +759,19 @@ jobs:
         run: bash tests/launcher/launcher_text_test.sh linux
 
       - name: Launcher tests (downloads carry on where they stopped, local server only)
-        run: bash tests/launcher/download_resume_test.sh linux
+        run: |
+          bash tests/launcher/fetch_verified_test.sh
+          bash tests/launcher/download_resume_test.sh linux
 
       - name: Launcher tests (Reforge pack updates, local server only; released validators from the tags)
         run: |
           git fetch --no-tags --depth=1 origin tag v0.8.0 tag v0.8.3 tag v0.8.4 tag v0.8.5
           bash tests/launcher/pack_patch_test.sh linux
+
+      - name: Licence notices (a one-line link in place of a licence text fails the package check)
+        run: python3 -I tests/packaging/notices_test.py
+      - name: Menu entry and join links (the Exec= line by the desktop entry rules)
+        run: python3 -I tests/packaging/desktop_entry_test.py
 
   linux-awk:
     # The launcher's shell code must run with the awk a stock system has: Ubuntu 22.04 and Debian 12 ship mawk 1.3.4
@@ -442,7 +810,9 @@ jobs:
         run: bash tests/launcher/launcher_text_test.sh linux
 
       - name: Launcher tests (downloads carry on where they stopped, local server only)
-        run: bash tests/launcher/download_resume_test.sh linux
+        run: |
+          bash tests/launcher/fetch_verified_test.sh
+          bash tests/launcher/download_resume_test.sh linux
 
       - name: Launcher tests (Reforge pack updates, local server only; released validators from the tags)
         run: |
@@ -467,6 +837,36 @@ jobs:
           "$RUNNER_TEMP/gui_place_test.exe"
           g++ -std=c++14 -Wall -static -Isrc tests/text_cover_test.cpp -o "$RUNNER_TEMP/text_cover_test.exe"
           "$RUNNER_TEMP/text_cover_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/net_join_test.cpp -o "$RUNNER_TEMP/net_join_test.exe"
+          "$RUNNER_TEMP/net_join_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/net_msgcheck_test.cpp -o "$RUNNER_TEMP/net_msgcheck_test.exe"
+          "$RUNNER_TEMP/net_msgcheck_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/net_digest_test.cpp -o "$RUNNER_TEMP/net_digest_test.exe"
+          "$RUNNER_TEMP/net_digest_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/net_update_check_test.cpp -o "$RUNNER_TEMP/net_update_check_test.exe"
+          "$RUNNER_TEMP/net_update_check_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/net_authority_test.cpp -o "$RUNNER_TEMP/net_authority_test.exe"
+          "$RUNNER_TEMP/net_authority_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/net_shared_test.cpp -o "$RUNNER_TEMP/net_shared_test.exe"
+          "$RUNNER_TEMP/net_shared_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/net_seats_test.cpp -o "$RUNNER_TEMP/net_seats_test.exe"
+          "$RUNNER_TEMP/net_seats_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/coop_campaign_test.cpp -o "$RUNNER_TEMP/coop_campaign_test.exe"
+          "$RUNNER_TEMP/coop_campaign_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/coop_keypad_test.cpp -o "$RUNNER_TEMP/coop_keypad_test.exe"
+          "$RUNNER_TEMP/coop_keypad_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/log_cap_test.cpp -o "$RUNNER_TEMP/log_cap_test.exe"
+          "$RUNNER_TEMP/log_cap_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/coop_manifest_test.cpp -o "$RUNNER_TEMP/coop_manifest_test.exe"
+          "$RUNNER_TEMP/coop_manifest_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/coop_difficulty_test.cpp -o "$RUNNER_TEMP/coop_difficulty_test.exe"
+          "$RUNNER_TEMP/coop_difficulty_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/net_ratelimit_test.cpp -o "$RUNNER_TEMP/net_ratelimit_test.exe"
+          "$RUNNER_TEMP/net_ratelimit_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/net_fingerprint_test.cpp -o "$RUNNER_TEMP/net_fingerprint_test.exe"
+          "$RUNNER_TEMP/net_fingerprint_test.exe"
+          g++ -std=c++14 -Wall -static -Itests/fake_sdlnet -Isrc tests/udpio_test.cpp src/netlib/udpio.cpp -lws2_32 -o "$RUNNER_TEMP/udpio_test.exe"
+          "$RUNNER_TEMP/udpio_test.exe"
           g++ -std=c++14 -Wall -static -Itests/locale_stub -Isrc tests/locale_builtin_test.cpp src/locale/builtin.cpp \
               src/locale/lang_de.cpp src/locale/lang_fr.cpp src/locale/lang_ru.cpp src/locale/lang_ja.cpp \
               src/locale/default.cpp src/pad_remap.cpp -o "$RUNNER_TEMP/locale_builtin_test.exe"
@@ -485,6 +885,8 @@ jobs:
           "$RUNNER_TEMP/display_modes_test.exe"
           g++ -std=c++14 -Wall -static -Isrc tests/screen_sync_test.cpp -o "$RUNNER_TEMP/screen_sync_test.exe"
           "$RUNNER_TEMP/screen_sync_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/flyer_stuck_test.cpp src/flyer_recovery.cpp -o "$RUNNER_TEMP/flyer_stuck_test.exe"
+          "$RUNNER_TEMP/flyer_stuck_test.exe"
           g++ -std=c++14 -Wall -static -Isrc tests/frame_limit_test.cpp -o "$RUNNER_TEMP/frame_limit_test.exe"
           "$RUNNER_TEMP/frame_limit_test.exe"
           g++ -std=c++14 -Wall -static -Isrc tests/frame_pacer_test.cpp -o "$RUNNER_TEMP/frame_pacer_test.exe"
@@ -501,14 +903,105 @@ jobs:
           (cd "$RUNNER_TEMP" && ./look_logic_test.exe)
           g++ -std=c++14 -Wall -static -Isrc tests/options_layout_test.cpp -o "$RUNNER_TEMP/options_layout_test.exe"
           "$RUNNER_TEMP/options_layout_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/continue_logic_test.cpp -o "$RUNNER_TEMP/continue_logic_test.exe"
+          "$RUNNER_TEMP/continue_logic_test.exe"
+          g++ -std=c++14 -Wall -static -DUA_TEST_HOOKS -Isrc tests/options_layout_test.cpp -o "$RUNNER_TEMP/options_layout_test_th.exe"
+          "$RUNNER_TEMP/options_layout_test_th.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/relations_test.cpp src/relations.cpp -o "$RUNNER_TEMP/relations_test.exe"
+          "$RUNNER_TEMP/relations_test.exe" src
+          g++ -std=c++14 -Wall -static -Isrc tests/skirmish_config_test.cpp src/skirmish_config.cpp -o "$RUNNER_TEMP/skirmish_config_test.exe"
+          "$RUNNER_TEMP/skirmish_config_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/skirmish_setup_test.cpp src/skirmish_setup.cpp src/skirmish_config.cpp -o "$RUNNER_TEMP/skirmish_setup_test.exe"
+          "$RUNNER_TEMP/skirmish_setup_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/order_queue_test.cpp src/order_queue_parse.cpp -o "$RUNNER_TEMP/order_queue_test.exe"
+          "$RUNNER_TEMP/order_queue_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/remote_orders_test.cpp src/remote_orders_codec.cpp -o "$RUNNER_TEMP/remote_orders_test.exe"
+          "$RUNNER_TEMP/remote_orders_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/shared_play_test.cpp -o "$RUNNER_TEMP/shared_play_test.exe"
+          "$RUNNER_TEMP/shared_play_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/coop_tactical_test.cpp -o "$RUNNER_TEMP/coop_tactical_test.exe"
+          "$RUNNER_TEMP/coop_tactical_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/coop_targets_test.cpp -o "$RUNNER_TEMP/coop_targets_test.exe"
+          "$RUNNER_TEMP/coop_targets_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/campaign_mask_test.cpp -o "$RUNNER_TEMP/campaign_mask_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/coop_map_test.cpp -o "$RUNNER_TEMP/coop_map_test.exe"
+          "$RUNNER_TEMP/campaign_mask_test.exe"
+          "$RUNNER_TEMP/coop_map_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/coop_chat_test.cpp -o "$RUNNER_TEMP/coop_chat_test.exe"
+          "$RUNNER_TEMP/coop_chat_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/coop_combat_test.cpp -o "$RUNNER_TEMP/coop_combat_test.exe"
+          "$RUNNER_TEMP/coop_combat_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/station_flight_test.cpp -o "$RUNNER_TEMP/station_flight_test.exe"
+          "$RUNNER_TEMP/station_flight_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/station_turn_test.cpp -o "$RUNNER_TEMP/station_turn_test.exe"
+          "$RUNNER_TEMP/station_turn_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/coop_ping_test.cpp -o "$RUNNER_TEMP/coop_ping_test.exe"
+          "$RUNNER_TEMP/coop_ping_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/coop_save_test.cpp -o "$RUNNER_TEMP/coop_save_test.exe"
+          "$RUNNER_TEMP/coop_save_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/coop_diag_test.cpp -o "$RUNNER_TEMP/coop_diag_test.exe"
+          "$RUNNER_TEMP/coop_diag_test.exe"
+          g++ -std=c++14 -Wall -static -DUA_COOP_TEXT_STANDALONE -Isrc tests/kill_credit_test.cpp src/kill_credit.cpp src/coop_report_text.cpp -o "$RUNNER_TEMP/kill_credit_test.exe"
+          "$RUNNER_TEMP/kill_credit_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/coop_report_test.cpp src/coop_report.cpp src/kill_credit.cpp -o "$RUNNER_TEMP/coop_report_test.exe"
+          "$RUNNER_TEMP/coop_report_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/coop_awards_test.cpp src/coop_awards.cpp src/coop_report.cpp src/kill_credit.cpp -o "$RUNNER_TEMP/coop_awards_test.exe"
+          "$RUNNER_TEMP/coop_awards_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/coop_prefs_test.cpp -o "$RUNNER_TEMP/coop_prefs_test.exe"
+          "$RUNNER_TEMP/coop_prefs_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/code_mask_test.cpp src/code_mask.cpp -o "$RUNNER_TEMP/code_mask_test.exe"
+          "$RUNNER_TEMP/code_mask_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/coop_flow_test.cpp -o "$RUNNER_TEMP/coop_flow_test.exe"
+          "$RUNNER_TEMP/coop_flow_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/menu_pointer_test.cpp -o "$RUNNER_TEMP/menu_pointer_test.exe"
+          "$RUNNER_TEMP/menu_pointer_test.exe"
+          g++ -Wall -static -DUA_UPNP -Isrc -Isrc/third_party/miniupnpc/src -x c src/third_party/miniupnpc/src/minixml.c \
+              -x none tests/net_helper_test.cpp src/net_helper_upnp.cpp src/net_helper_net.cpp -lws2_32 -liphlpapi -o "$RUNNER_TEMP/net_helper_test.exe"
+          "$RUNNER_TEMP/net_helper_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/join_run_test.cpp -o "$RUNNER_TEMP/join_run_test.exe"
+          "$RUNNER_TEMP/join_run_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/netaddr_test.cpp -o "$RUNNER_TEMP/netaddr_test.exe"
+          "$RUNNER_TEMP/netaddr_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/lan_find_test.cpp -o "$RUNNER_TEMP/lan_find_test.exe"
+          "$RUNNER_TEMP/lan_find_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/joincand_test.cpp -o "$RUNNER_TEMP/joincand_test.exe"
+          "$RUNNER_TEMP/joincand_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/local6_test.cpp -o "$RUNNER_TEMP/local6_test.exe"
+          "$RUNNER_TEMP/local6_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/invite_code_test.cpp -o "$RUNNER_TEMP/invite_code_test.exe"
+          "$RUNNER_TEMP/invite_code_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc -Ipackaging/macos -Ipackaging/windows/stub tests/join_link_test.cpp src/join_link.cpp -o "$RUNNER_TEMP/join_link_test.exe"
+          "$RUNNER_TEMP/join_link_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/coop_status_test.cpp -o "$RUNNER_TEMP/coop_status_test.exe"
+          "$RUNNER_TEMP/coop_status_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/coop_stats_test.cpp -o "$RUNNER_TEMP/coop_stats_test.exe"
+          "$RUNNER_TEMP/coop_stats_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/coop_netdefaults_test.cpp -o "$RUNNER_TEMP/coop_netdefaults_test.exe"
+          "$RUNNER_TEMP/coop_netdefaults_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/meet_test.cpp -o "$RUNNER_TEMP/meet_test.exe"
+          "$RUNNER_TEMP/meet_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/invite_message_test.cpp -o "$RUNNER_TEMP/invite_message_test.exe"
+          "$RUNNER_TEMP/invite_message_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/join_offer_test.cpp -o "$RUNNER_TEMP/join_offer_test.exe"
+          "$RUNNER_TEMP/join_offer_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/code_reveal_test.cpp -o "$RUNNER_TEMP/code_reveal_test.exe"
+          "$RUNNER_TEMP/code_reveal_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/log_mask_test.cpp -o "$RUNNER_TEMP/log_mask_test.exe"
+          "$RUNNER_TEMP/log_mask_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/lobby_guard_test.cpp -o "$RUNNER_TEMP/lobby_guard_test.exe"
+          "$RUNNER_TEMP/lobby_guard_test.exe"
+          g++ -std=c++14 -Wall -static -Isrc tests/teammate_proto_test.cpp src/teammate_proto.cpp -o "$RUNNER_TEMP/teammate_proto_test.exe"
+          "$RUNNER_TEMP/teammate_proto_test.exe"
           g++ -std=c++14 -Wall -static -Isrc tests/backdrop_source_test.cpp -o "$RUNNER_TEMP/backdrop_source_test.exe"
           "$RUNNER_TEMP/backdrop_source_test.exe"
-          g++ -std=c++14 -Wall -static -Isrc tests/squad_index_test.cpp -o "$RUNNER_TEMP/squad_index_test.exe"
-          "$RUNNER_TEMP/squad_index_test.exe"
 
       - name: Launcher tests (RESTART NOW engine loop, stub engine; Windows PowerShell 5.1)
         shell: bash
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/launcher/relaunch_test.ps1 -Launcher packaging/windows/launcher
+
+      - name: Launcher tests (Windows Firewall offer for co-op hosting, firewall stood in; Windows PowerShell 5.1)
+        shell: bash
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/launcher/firewall_test.ps1 -Launcher packaging/windows/launcher
 
       - name: Launcher tests (Reforge pack updates, local server only; Windows PowerShell 5.1)
         shell: bash
@@ -525,3 +1018,13 @@ jobs:
       - name: Launcher tests (first-start setup, disk space, notices, missing game file; Windows PowerShell 5.1)
         shell: bash
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/launcher/launcher_text_test.ps1 -Launcher packaging/windows/launcher
+
+      - name: Launcher tests (interrupted downloads and update notices, Windows PowerShell 5.1)
+        shell: bash
+        run: |
+          # Test the same launcher layout as the zip, with downloads.txt beside downloads.ps1.
+          launcher="$RUNNER_TEMP/launcher"
+          mkdir -p "$launcher"
+          cp packaging/windows/launcher/*.ps1 packaging/macos/downloads.txt "$launcher/"
+          powershell -NoProfile -ExecutionPolicy Bypass -File tests/launcher/download_resume_test.ps1 -Launcher "$launcher"
+          powershell -NoProfile -ExecutionPolicy Bypass -File tests/launcher/update_notice_test.ps1 -Launcher "$launcher"

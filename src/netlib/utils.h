@@ -5,9 +5,22 @@
 namespace ZNDNet
 {
 
-inline bool IPCMP(const IPaddress &a, const IPaddress &b)
+inline bool IPCMP(const NetAddr &a, const NetAddr &b)
 {
-    return a.host == b.host && a.port == b.port;
+    return SameAddr(a, b);
+}
+
+// the IPv4 socket's edge: SDL_net's IPaddress and the transport's NetAddr (src/netlib/netaddr.h), the same bytes
+inline NetAddr FromIPaddress(const IPaddress &a)
+{
+    return NetAddr::V4Net(a.host, a.port);
+}
+inline IPaddress ToIPaddress(const NetAddr &a)
+{
+    IPaddress r;
+    r.host = a.V4NetHost();
+    r.port = a.Is4() ? a.port : 0;
+    return r;
 }
 
 

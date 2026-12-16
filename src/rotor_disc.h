@@ -11,6 +11,7 @@
 // The rotor disc groups therefore stay out of the glow and draw with their strength scaled down to the 1998
 // sprite's. The same map's other cell (gun flash, group "<model>_flash") is unchanged.
 // The satellite's group of the same name (VP_SATT2_rotor_disc) is its energy emitter, not a rotor: unchanged.
+// The propeller planes' prop blur cards get the same treatment (IsPropDiscGroup below).
 // No GL here (tests/rotor_disc_test.cpp).
 
 #include <cstdlib>
@@ -55,10 +56,31 @@ inline bool StartsWithNoCase(const std::string &s, const char *prefix)
     return true;
 }
 
-// OBJ "g"/"o" name of a rotor blur card.
+inline bool EqualsNoCase(const std::string &s, const char *t)
+{
+    return s.size() == std::string(t).size() && EndsWithNoCase(s, t);
+}
+
+// Propeller planes, Reforge pack 0.8.1 and older (pipeline fixedwing.prop_disc): the prop blur is a card on the
+// inner part of the radial sprite in "<model>_fx_flash", exported in the generic "<model>_plume" group, d < 1 like
+// the rotor discs. It is the same kind of draw and read as a glowing white plate for the same two reasons. "_plume"
+// is also the exhaust group of the jets and rockets, so only the models whose plume group holds nothing but prop
+// discs are listed (checked in pack 0.8.1: one flat card per propeller, flying and firing models):
+// FLUG2 = Hetzel, FLUG1, TFLUG (two props). VP_ZEPPL_plume mixes its prop discs with other cards: not listed.
+// From pack 0.8.2 on, the prop cards of FLUG2, FLUG1, TFLUG and ZEPPL are "<model>_rotor_disc" groups with their
+// own turning blade-blur material ("<model>_fx_prop", flipbook r<deg> frames), so the "_rotor_disc" rule below
+// covers them and this list only serves installs that still have pack 0.8.1 or older. ZEPPL's remaining
+// "_plume" group in 0.8.2 holds only its crossed effect cards, which keep glowing.
+inline bool IsPropDiscGroup(const std::string &group)
+{
+    return EqualsNoCase(group, "vp_flug2_plume") || EqualsNoCase(group, "vp_flug1_plume") ||
+           EqualsNoCase(group, "vp_tflug_plume");
+}
+
+// OBJ "g"/"o" name of a rotor or propeller blur card.
 inline bool IsRotorGroup(const std::string &group)
 {
-    return EndsWithNoCase(group, "_rotor_disc") && !StartsWithNoCase(group, "vp_satt2_");
+    return (EndsWithNoCase(group, "_rotor_disc") && !StartsWithNoCase(group, "vp_satt2_")) || IsPropDiscGroup(group);
 }
 
 // Strength scale from UA_ROTOR_STRENGTH (look-dev / before-after checks): 0..1, empty or bad = default,

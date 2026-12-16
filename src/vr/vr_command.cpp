@@ -327,6 +327,8 @@ void PickBoard()
             break; // tokens were picked above
         if (u.robo && u.own)
             continue; // the host station itself is not an order target
+        if (!u.own && Relations::Allied(g_snap.me, u.owner))
+            continue; // nor is an ally's station or unit (relations.h)
         const double ds = (u.x / g_snap.lenX - g_boardS) * w;
         const double dt = (-u.z / g_snap.lenY - g_boardT) * h;
         double d = sqrt(ds * ds + dt * dt);
@@ -350,7 +352,7 @@ void PickBoard()
     const int i = cy * g_snap.mapW + cx;
     if (g_snap.border[i])
         return;
-    g_hoverKind = (g_snap.owner[i] == g_snap.me && g_snap.seen[i]) ? 3 : 4;
+    g_hoverKind = (Relations::Friendly(g_snap.owner[i], g_snap.me) && g_snap.seen[i]) ? 3 : 4; // friendly ground: move
 }
 
 // World: the own unit closest to the right-hand ray (within 2.5 deg or its radius).
@@ -1664,7 +1666,7 @@ void CommandWorldHook(NC_STACK_ypaworld *yw)
                 yw->_guiActFlags = (sFlags | 0x10u) & ~0x20u; // a sector under the mouse
                 yw->_cellOnMouse = a.pcell;
                 yw->_cellMouseIsectPos = vec3d(p.x, a.pcell->height, p.z);
-                what = (a.pcell->owner == yw->_userRobo->_owner && a.pcell->IsCanSee(yw->_userRobo->_owner)) ? "MOVE" : "ATTACK SECTOR";
+                what = (Relations::Friendly(a.pcell->owner, yw->_userRobo->_owner) && a.pcell->IsCanSee(yw->_userRobo->_owner)) ? "MOVE" : "ATTACK SECTOR";
             }
             NC_STACK_ypabact *cmdr = yw->_cmdrsRemap[yw->_activeCmdrRemapIndex];
             yw->ypaworld_func64__sub21__sub5(World::DOACTION_2); // original move / attack order

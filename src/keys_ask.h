@@ -26,6 +26,8 @@
 #include <string>
 #include <vector>
 
+#include "ally_keys.h"
+#include "coop_ping.h"
 #include "key_layout.h"
 #include "keys_answer.h"
 #include "text_wrap.h"
@@ -38,10 +40,17 @@ inline bool Off(const char *env)
     return env && (!strcmp(env, "0") || !strcmp(env, "off") || !strcmp(env, "no"));
 }
 
-// keys of actions the 1998 file does not have, at their defaults (the Send Feedback key, hotkey 47 = F12)
+// keys of actions the 1998 file does not have, at their defaults (the Send Feedback key, hotkey 47 = F12; the ally's
+// keys, hotkeys 48..51 = 6, 7, 8, T: src/ally_keys.h; the co-op ping, hotkey 52 = 9: src/coop_ping.h)
 inline const std::vector<KeyLayout::Binding> &PortDefaults()
 {
-    static const std::vector<KeyLayout::Binding> d = {{KeyLayout::BIND_HOTKEY, 47, "", "f12"}};
+    static const std::vector<KeyLayout::Binding> d = {
+        {KeyLayout::BIND_HOTKEY, 47, "", "f12"},
+        {KeyLayout::BIND_HOTKEY, AllyKeys::HotkeyId(AllyKeys::HELP), "", AllyKeys::DefaultKeyName(AllyKeys::HELP)},
+        {KeyLayout::BIND_HOTKEY, AllyKeys::HotkeyId(AllyKeys::ATTACK), "", AllyKeys::DefaultKeyName(AllyKeys::ATTACK)},
+        {KeyLayout::BIND_HOTKEY, AllyKeys::HotkeyId(AllyKeys::HOLD), "", AllyKeys::DefaultKeyName(AllyKeys::HOLD)},
+        {KeyLayout::BIND_HOTKEY, AllyKeys::HotkeyId(AllyKeys::TALK), "", AllyKeys::DefaultKeyName(AllyKeys::TALK)},
+        {KeyLayout::BIND_HOTKEY, CoopPing::kHotkeyId, "", CoopPing::DefaultKeyName()}};
     return d;
 }
 

@@ -43,7 +43,12 @@ end
 
 
 function CheckForEnemyHS2()
-	return not CheckForEnemyHS()
+	local done = not CheckForEnemyHS()
+	-- the goal is met: the game may say so at once (Reforged look; nothing in the 1998 look)
+	if done and World.LessonGoalMet then
+		World.LessonGoalMet(World.Handle)
+	end
+	return done
 end
 
 

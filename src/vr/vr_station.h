@@ -72,6 +72,7 @@ int BeamStatus(int cx, int cy, int *cost);  // last evaluation for that sector
 void ConfirmBeam(int cx, int cy);           // trigger on the ring: queue the original beam
 bool Beaming();                             // a beam is queued / under way (table ring)
 const char *BeamCheckText(int status);
+const char *FlightCheckText(int status);   // the same codes for a flight (a shared mission on Flies)
 
 // Bridge side-screen notice (built unit / beam result), empty when none. col 0 white,
 // 1 green, 2 red, 3 cyan.

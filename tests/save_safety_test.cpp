@@ -153,6 +153,16 @@ static void TestReplaceFile(const std::string &work)
     SetTestFault(TF_NONE);
     Check(WriteSaveEx(dir + "/missing/user.txt", kProfile).stage == WS_TEMP_FAILED, "missing folder: WS_TEMP_FAILED");
 
+    // the caller's check of the synced temp file runs before the old file is replaced
+    std::string seen;
+    r = WriteSaveEx(user, kProfile, false, [&](const std::string &tmp) { seen = ReadAll(tmp); return false; });
+    Check(r.stage == WS_VERIFY, "check of the temp file fails: WS_VERIFY");
+    Check(seen == kProfile, "the check saw the synced temp file's bytes");
+    Check(ReadAll(user) == newer && ListDir(dir).size() == 1, "check failure: old file intact, temp removed");
+    r = WriteSaveEx(user, kProfile, false, [&](const std::string &tmp) { return ReadAll(tmp) == kProfile; });
+    Check(r.stage == WS_OK && ReadAll(user) == kProfile, "check passes: the new file is in place");
+    Check(WriteSaveEx(user, newer).stage == WS_OK, "back to the newer content");
+
 #if defined(_WIN32)
     // a read-only profile file is left alone
     SetFileAttributesA(user.c_str(), FILE_ATTRIBUTE_READONLY);
@@ -413,6 +423,108 @@ static void TestBuildingCells()
     Check(cells == 144 && border255 == 98 && ok == cells, "building map: every cell of a level 54 save is accepted");
 }
 
+// deleting one co-op save: only the plain file of exactly that name; folders, links and other names never
+// what depends on a deleted save happens only after it was deleted, and not at all when the delete fails
+static void TestRemoveThen()
+{
+    using namespace SaveSafety;
+    std::vector<std::string> seq;
+    bool chosen = true;
+    const bool failed = RemoveThen([&]() { seq.push_back("remove"); return false; },
+                                   [&]() { seq.push_back("after"); chosen = false; });
+    Check(!failed, "a failed delete reports failure");
+    Check(seq.size() == 1 && seq[0] == "remove", "a failed delete: nothing after it runs");
+    Check(chosen, "a failed delete: the save stays chosen");
+    seq.clear();
+    const bool ok = RemoveThen([&]() { seq.push_back("remove"); return true; },
+                               [&]() { seq.push_back("after"); chosen = false; });
+    Check(ok, "a good delete reports success");
+    Check(seq.size() == 2 && seq[0] == "remove" && seq[1] == "after", "a good delete: un-chosen after the file is gone");
+    Check(!chosen, "a good delete: the save is no longer chosen");
+    Check(RemoveThen([]() { return true; }, nullptr), "nothing to do after a delete is fine");
+}
+
+// a held delete key: the first press and its auto-repeats only ask; a second separate press deletes
+static void TestDeleteKey()
+{
+    using namespace SaveSafety;
+    int asked = 0;
+    auto feed = [&](bool del, bool rep, bool other) {
+        const DeleteKeyStep st = DeleteKey(asked, 7, del, rep, other);
+        if ( st == DK_ASK )
+            asked = 7;
+        else if ( st == DK_DELETE || st == DK_GIVE_UP )
+            asked = 0;
+        return st;
+    };
+    Check(feed(true, false, false) == DK_ASK, "held key: the first press asks");
+    bool deleted = false, gaveUp = false;
+    for ( int i = 0; i < 40; i++ )
+    {
+        const DeleteKeyStep st = feed(true, true, false);
+        deleted |= st == DK_DELETE;
+        gaveUp |= st == DK_GIVE_UP;
+    }
+    Check(!deleted, "held key: its repeats never delete");
+    Check(!gaveUp && asked == 7, "held key: its repeats do not give up the question");
+    Check(feed(false, false, false) == DK_NONE && asked == 7, "no key: the question stays");
+    Check(feed(true, false, false) == DK_DELETE, "a second separate press deletes");
+    Check(asked == 0, "after the delete nothing is asked");
+    Check(feed(true, true, false) == DK_NONE, "a repeat with nothing asked does nothing");
+    Check(feed(true, false, false) == DK_ASK && feed(false, false, true) == DK_GIVE_UP && asked == 0,
+          "another key gives up the question");
+    Check(DeleteKey(7, 9, true, false, false) == DK_ASK, "a press on another save asks about that one");
+    Check(DeleteKey(7, 0, true, false, false) == DK_GIVE_UP, "the delete key on a row that cannot be deleted gives up");
+    Check(DeleteKey(0, 0, true, false, true) == DK_NONE, "nothing asked, nothing to delete: nothing happens");
+}
+
+static void TestRemovable(const std::string &work)
+{
+    using namespace SaveSafety;
+    const std::string dir = work + "/ss_remove_test";
+#if defined(_WIN32)
+    _mkdir(dir.c_str());
+    _mkdir((dir + "/coop_7.sgm").c_str());
+#else
+    mkdir(dir.c_str(), 0700);
+    mkdir((dir + "/coop_7.sgm").c_str(), 0700);
+#endif
+    const char *files[] = {"coop_5.sgm", "coop_50.sgm", "0.sgm", "coop_5.sgm.tmp1234", "user.txt", "Coop_6.SGM"};
+    for ( const char *f : files )
+    {
+        FILE *h = fopen((dir + "/" + f).c_str(), "wb");
+        if ( h )
+        {
+            fputs("x", h);
+            fclose(h);
+        }
+    }
+    Check(CheckRemovable(dir + "/coop_5.sgm", "coop_5.sgm") == RC_OK, "remove check: the save of that name: ok");
+    Check(CheckRemovable(dir + "/Coop_6.SGM", "coop_6.sgm") == RC_OK, "remove check: letter case aside");
+    Check(CheckRemovable(dir + "/coop_50.sgm", "coop_5.sgm") == RC_OTHER_NAME, "remove check: another save's name: never");
+    Check(CheckRemovable(dir + "/coop_5.sgm.tmp1234", "coop_5.sgm") == RC_OTHER_NAME, "remove check: a temp file beside it: never");
+    Check(CheckRemovable(dir + "/0.sgm", "coop_5.sgm") == RC_OTHER_NAME, "remove check: the single-player save: never");
+    Check(CheckRemovable(dir, "coop_5.sgm") == RC_OTHER_NAME, "remove check: the folder itself: never");
+    Check(CheckRemovable(dir + "/coop_5.sgm", "") == RC_OTHER_NAME, "remove check: no name: never");
+    Check(CheckRemovable(dir + "/coop_7.sgm", "coop_7.sgm") == RC_NOT_FILE, "remove check: a folder of that name: never");
+    Check(CheckRemovable(dir + "/coop_9.sgm", "coop_9.sgm") == RC_MISSING, "remove check: nothing there");
+#if !defined(_WIN32)
+    // a link of that name (to a file elsewhere): never, so nothing outside the folder can be reached through it
+    Check(symlink((dir + "/user.txt").c_str(), (dir + "/coop_8.sgm").c_str()) == 0, "remove check: a link made");
+    Check(CheckRemovable(dir + "/coop_8.sgm", "coop_8.sgm") == RC_NOT_FILE, "remove check: a link of that name: never");
+    remove((dir + "/coop_8.sgm").c_str());
+#endif
+    for ( const char *f : files )
+        remove((dir + "/" + f).c_str());
+#if defined(_WIN32)
+    _rmdir((dir + "/coop_7.sgm").c_str());
+    _rmdir(dir.c_str());
+#else
+    rmdir((dir + "/coop_7.sgm").c_str());
+    rmdir(dir.c_str());
+#endif
+}
+
 int main(int argc, char **argv)
 {
     const std::string work = argc > 1 ? argv[1] : ".";
@@ -424,6 +536,9 @@ int main(int argc, char **argv)
     TestPracticeReplay();
     TestBuildingCells();
     TestOldSaveMarker(work);
+    TestRemovable(work);
+    TestDeleteKey();
+    TestRemoveThen();
     printf("save_safety: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

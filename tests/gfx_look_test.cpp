@@ -778,6 +778,39 @@ static void TestRenderScale()
 }
 #endif
 
+// The menus' Aspect AUTO follows the look the run started with (GfxSettings::StartLookReforged), never the interface
+// sharpness rows (UI, UISTYLE: Advanced graphics overrides), a look peek (F10) or a look changed for the next start.
+static void TestStartLook()
+{
+    for (const char *look : {"1998", "reforged"})
+        for (const char *rows : {"", "UI = 0\n", "UI = 1\n", "UI = 2\nUISTYLE = 0\n", "UI = 2\nUISTYLE = 1\n", "UI = 3\n"})
+            for (const char *quality : {"low", "high", "ultra"})
+            {
+                Start((std::string("look = ") + look + "\nquality = " + quality + "\n" + rows).c_str(), true);
+                const bool reforged = !strcmp(look, "reforged");
+                CHECK(GfxSettings::StartLookReforged() == reforged);
+                // later changes in this run do not move it
+                GfxSettings::SetLookPeek(reforged ? P_ORIGINAL : P_HIGH);
+                CHECK(GfxSettings::StartLookReforged() == reforged);
+                GfxSettings::SetLookPeek(GfxSettings::PRESET_NONE);
+                GfxSettings::SetLookQuality(reforged ? LOOK_1998 : LOOK_REFORGED, P_HIGH);
+                CHECK(GfxSettings::StartLookReforged() == reforged);
+            }
+    // the sharpness rows really were in force (the look alone decides, not UI)
+    Start("look = 1998\nUI = 2\nUISTYLE = 0\n", true);
+    CHECK(Lv("UI") == 2 && !GfxSettings::StartLookReforged());
+    Start("look = reforged\nquality = high\nUI = 0\n", true);
+    CHECK(Lv("UI") == 0 && GfxSettings::StartLookReforged());
+    // no file yet: the pack decides the look (EffectiveLook), and so this
+    Start(nullptr, true);
+    CHECK(GfxSettings::StartLookReforged() == (GfxSettings::BasePreset() != P_ORIGINAL));
+    Start(nullptr, false);
+    CHECK(!GfxSettings::StartLookReforged());
+    // the VR presets: VRCLASSIC is the 1998 column (AUTO in VR is STRETCH anyway: gfx.cpp AspectMode)
+    Start("preset = vrclassic\n", true);
+    CHECK(!GfxSettings::StartLookReforged());
+}
+
 int main(int argc, char **argv)
 {
     // the "pack" folder
@@ -800,6 +833,7 @@ int main(int argc, char **argv)
     TestSideFile();
     TestArtFollowsLook();
     TestRenderScale();
+    TestStartLook();
     if ( argc > 1 )
         TestLegacyWriter(argv[1]);
     std::remove(kSide.c_str());

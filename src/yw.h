@@ -3,8 +3,11 @@
 
 #include <string.h>
 #include <array>
+#include <memory>
 #include <string>
 #include "save_safety.h"
+#include "relations.h"
+#include "coop_prefs.h"
 
 #include "types.h"
 #include "memstream.h"
@@ -12,6 +15,7 @@
 #include "common/plane.h"
 
 #include "system/gfx.h"
+#include "frame_rate.h"
 #include "system/inpt.h"
 #include "system/sound.h"
 #include "bitmap.h"
@@ -73,6 +77,14 @@ namespace UIWidgets {
         BTN_MULTIPLAYER = 1016,
         BTN_HELP = 1017,
         BTN_SINGLE_PLAYER = 1018,
+        // Port addition: CONTINUE (src/continue_logic.h), first, with its caption line under it; only on the title
+        // when the profile has campaign progress (never in VR or on the Quest).
+        BTN_CONTINUE = 1096,
+        LBL_CONTINUE = 1097,
+        // Port addition: SKIRMISH (src/skirmish_page.h), right after NETWORK; desktop builds only (not the Quest or VR).
+        BTN_SKIRMISH = 1094,
+        // Port addition: CO-OP CAMPAIGN (src/coop_page.h), right after SKIRMISH; desktop builds only (not the Quest or VR).
+        BTN_COOP = 1095,
         // Port addition: CINEMA (src/cinema_page.h), between PROFILE and HELP.
         BTN_CINEMA = 1098,
         // Port addition: passive caption carrying the port identity/version.
@@ -91,7 +103,10 @@ namespace UIWidgets {
         BTN_LANGUAGE_UP = 1011,
         BTN_HELP_UP = 1025,
         BTN_QUIT_UP = 1013,
-        BTN_CINEMA_UP = 1098
+        BTN_CINEMA_UP = 1098,
+        BTN_SKIRMISH_UP = 1094,
+        BTN_COOP_UP = 1095,
+        BTN_CONTINUE_UP = 1096
     };
     enum NETWORK_MENU_WIDGET_IDS{
         TXT_MENU_TITLE = 1204,
@@ -312,8 +327,13 @@ enum INPUT_BIND
     INPUT_BIND_HELP       = 44,
     INPUT_BIND_ANALYZER   = 45,
     INPUT_BIND_REPORT     = 46, // port addition: Send Feedback (src/report_box.h), input.hotkey[47]
+    INPUT_BIND_ALLY_HELP  = 47, // port additions: the allied station's keys (src/ally_keys.h), input.hotkey[48..51]
+    INPUT_BIND_ALLY_ATTACK= 48,
+    INPUT_BIND_ALLY_HOLD  = 49,
+    INPUT_BIND_ALLY_TALK  = 50,
+    INPUT_BIND_COOP_PING  = 51, // port addition: the co-op ping (src/coop_ping.h), input.hotkey[52]
 
-    INPUT_BIND_MAX        = 47,
+    INPUT_BIND_MAX        = 52,
 };
 
 enum SOUND_ID
@@ -506,6 +526,8 @@ struct EnvAction
     int32_t params[5] = {0};
 };
 
+namespace OptionsPages { struct Row; }
+
 class UserData
 {
 friend class World::Parsers::ShellSoundParser;
@@ -561,6 +583,8 @@ public:
 public:
     bool HasInited = false;
     bool IgnoreScoreSaving = false;
+    bool KeepStartDefault = false; // start-up fell back from the default profile: ENV/user.def is not rewritten
+                                   // until the player loads, saves or makes a profile (start_profile.h)
     // The player state taken before a mission starts (SaveBuildProtoState), kept in
     // memory: it is what an aborted mission returns to, so it must never depend on
     // the save folder being writable (the old settings.tmp could be stale or missing).
@@ -677,13 +701,48 @@ public:
     int gfxRowX = 0, gfxRowW = 0; // the Graphics rows' column (set when the page is built)
     bool confShowFps = false; // Options > Show frame rate (desktop), applied with OK (0x80000)
     bool confTips = false;    // Options > Beginner tips (desktop, this profile), applied with OK (0x100000)
-    int optionsPage = 0; // flat Options: 0 the Options page, 1 Display and compatibility (src/options_layout.h)
+    bool confFlyerRecovery = false; // Options > Help stuck aircraft (desktop, off by default), applied with OK (0x200000)
+    CoopPrefs::Values confCoop;     // Options > the co-op display choices, applied with OK (0x400000)
+    bool confStationTurning = false; // Options > Turn the Host Station (single player), applied with OK (0x800000)
+    int optionsPage = 0; // flat Options: OptionsLayout::Page (0 Options, 1 Display and compatibility, 3 Sound, 4 Game)
+    int optionsFocus = -1; // flat Options: the row chosen with the keys / controller (OptionsPages::RowKey), -1 none
+    int optionsMarkId = 0; // the button that shows the focus mark now (0 none), its caption without the mark, with it
+    std::string optionsMarkBase, optionsMarkText;
+    int optionsMarkR = 0, optionsMarkG = 0, optionsMarkB = 0; // its caption colour without the mark
+    int optionsInjectCode = 0; // a click the keys made on a button row: handled this frame as the mouse's click
+    uint32_t optionsPad = 0;   // the controller's presses this frame for the Options rows (OptionsPreInput -> OptionsKeys)
+    bool optionsPadOwned = false; // the Options pages own the controller now (TV mode off): no profile binding fires
+    uint32_t optionsView = 0;      // what the player saw last shell frame (page, box, list): Enter held across a change
+    bool optionsEnterLatch = false; // ... is ignored until it is let go
+    bool optionsCancelling = false;
+    int optionsSnapshot[32] = {};   // the live rows' values when Options opened, by OptionsPages::Setting
     int tvBtnW = 0, uiBtnW = 0, syncBtnW = 0; // TV MODE's, Interface size's, SCREEN SYNC's button widths (flat page; 0 = no fitting)
     bool _restartPromptDue = false; // OK applied a change only a restart shows: ask (GameShellUiHandleInput)
+    // CONTINUE on the title (src/continue_logic.h): looked at again on every arrival at the title, after a profile
+    // change and when the title is built again; it opens the campaign map with a mission chosen, nothing else
+    bool continueDirty = true;
+    bool titleContinueShown = false;
+    void ContinueRefresh();
+    void ContinuePressed();
     bool _gfxSaveFailed = false;    // the last OK could not write the graphics settings: no restart offered
     void GfxMenuLoad();
     void GfxMenuRefresh();
     void OptionsApplyPage();
+    // the Options pages' rows (src/options_pages.h): the title shell's values for them, and the keys / controller
+    void OptionsPageTo(int page);                 // open a page of the Options button set (lists closed, focus kept sane)
+    bool OptionsRowUsable(int key);
+    int OptionsRowGet(int key);
+    void OptionsRowSet(int key, int value);       // toggles and sliders; the boxes' click codes come here too
+    bool OptionsKeys(TInputState *inpt);          // true: the key was the focus handler's (used up)
+    bool OptionsRowEvent(int code);               // a control's own event in the row table (boxes, sliders, pages)
+    void OptionsSlidersFrame();                   // every frame: slider rows' values from their controls
+    void OptionsBuiltRowsLoad();                  // Options opens: the built rows' controls show the Options copy
+    void OptionsPreInput(TInputState *inpt);      // every shell frame, before the page reads its input
+    bool OptionsPadWanted(bool menuScreen);       // the Options page reads D-pad / A / B now (TV mode off, no box, ...)
+    void OptionsPadFrame(bool menuScreen);        // every frame before the input poll: take / give back those buttons
+    void OptionsCycleCaption(const OptionsPages::Row &r);
+    void OptionsRowsCancel();                     // Cancel / Esc: live rows back to their values at open
+    void OptionsFocusMark();                      // the focused row's caption marked, the old mark taken off
     void GfxMenuCode(int code);
     void CommanderRefresh();        // the Enemy commanders value button's caption (Options, flat desktop)
     void CommanderCode(int code);   // its click (1294) and Display and compatibility > Edit tuning file (1456)
@@ -917,6 +976,7 @@ public:
 
     void GameShellUiHandleInput();
     void ConnectToServer(std::string connStr);
+    void ConnectedToServer();   // ConnectToServer's next step once the join came (also after a join that did not wait here)
     void MpAutoDrive();
     void ShowToolTip(int id);
     void ExitFromNetworkToMain();
@@ -959,6 +1019,7 @@ public:
 
     bool  ShellSoundsLoad();
 
+    bool ModernHelicopterKeys() const;
     static int InputIndexFromConfig(uint32_t type, uint32_t index);
     static bool IsHasSGM(const std::string &username, int id);
     // a save file the game can load: there, and a mission save with its level number (a damaged or tiny
@@ -1119,9 +1180,10 @@ struct cellArea
         }
     }
     
+    // seen by this owner or by an owner whose sight it shares (relations.h; own bit only by default)
     bool IsCanSee(int owant) const
     {
-        return (ViewMask(owant) & view_mask) != 0;
+        return (Relations::SightMask(owant) & view_mask) != 0;
     }
     
     void AddToViewMask(int ownr)
@@ -1136,7 +1198,8 @@ struct cellArea
     
     inline static int32_t ViewMask(int ownr) { return (1 << ownr); }
     
-    bool IsUnhideFor(int owant) const { return (ViewMask(owant) & UnhideMask) != 0; }
+    // revealed (stealth detection) for this owner or an owner whose sight it shares (relations.h)
+    bool IsUnhideFor(int owant) const { return (Relations::SightMask(owant) & UnhideMask) != 0; }
     
     void AddUnhideMask(int ownr) { UnhideMask |= ViewMask(ownr); }
     
@@ -1686,6 +1749,8 @@ struct TMapRegionInfo
     inline bool IsFraction(int32_t id) const { return (FractionsBits & (1 << id)) != 0;}
 };
 
+namespace CampaignUI { struct Atlas; }
+
 struct TMapRegionsNet
 {
     enum
@@ -1714,6 +1779,7 @@ struct TMapRegionsNet
     std::array<TBkgPicInfo, MAX_NUM> debrief_map;
     
     std::array<TMapRegionInfo, 256> MapRegions;
+    std::shared_ptr<CampaignUI::Atlas> campaignArt;  // lives only as long as the map pictures
     NC_STACK_bitmap *MenuImage = NULL;
     NC_STACK_bitmap *MaskImage = NULL;
     NC_STACK_bitmap *RolloverImage = NULL;
@@ -1942,6 +2008,8 @@ struct ypaworld_arg148
     int x;
     int y;
     int field_18;
+    bool fromHost = false;   // a shared station's guest: the host already decided this start (placement, one-build
+                             // rule); the guest applies it as it is (src/yw.cpp ypaworld_func148)
 };
 
 struct yw_arg129
@@ -1959,6 +2027,7 @@ struct yw_arg159
     int Priority;
     std::string txt;
     int MsgID;
+    bool logOnly = false;   // into the message log only: no line over the play view (a shared guest's late station message)
 };
 
 struct yw_arg176
@@ -2073,6 +2142,8 @@ public:
     virtual bool InitGameShell(UserData *usr);
     virtual void DeinitGameShell();
     virtual bool CreateTitleControls();
+    // CONTINUE on the title: shown first with this caption, or (empty caption) the title exactly as before
+    void TitleSetContinue(const std::string &caption);
     virtual bool CreateSubBarControls();
     virtual bool CreateConfirmControls();
     virtual bool CreateInputControls();
@@ -2095,6 +2166,10 @@ public:
     virtual void UpdateGameShell();
     virtual size_t ypaworld_func168(NC_STACK_ypabact *pbact);
     virtual size_t LoadGame(const std::string &saveFile);
+    // a saved co-op game: these very bytes (already checked) are loaded instead of the file `name` (src/coop_save_net.h)
+    size_t LoadGameText(const std::string &name, const std::string &text);
+    const std::string *_loadSaveText = nullptr;
+    bool ParseSaveSource(const std::string &saveFile, ScriptParser::HandlersList &parsers, int flags);
     virtual size_t SaveGame(const std::string &saveFile);
     // the look switch's snapshot: SaveGame without touching profile files, every write checked,
     // ends with "; look-snapshot-end <level>" (src/look_switch.h)
@@ -2102,6 +2177,8 @@ public:
     bool _saveLookSnapshot = false;
     bool _loadLookSnapshot = false; // LoadGame of the look snapshot: a missing file is an error
     virtual bool SaveSettings(UserData *usr, const std::string &fileName, uint32_t sdfMask);
+    bool SettingsText(UserData *usr, uint32_t sdfMask, std::string *out, const std::string &fileName);
+    bool RestoreSettingsText(const std::string &text); // put back settings taken with SettingsText (no file touched)
     virtual size_t LoadSettings(const std::string &fileName, const std::string &userName, uint32_t sdfMask, bool updateGameShell, bool playIntro = false);
     virtual bool ReloadInput(size_t id);
     virtual size_t SetGameShellVideoMode(bool windowed);
@@ -2249,7 +2326,9 @@ public:
     void FreeBriefing();
     void FreeBriefDataSet();
     int ypaworld_func158__sub4__sub1__sub3__sub0();
-    void yw_ActivateWunderstein(cellArea *cell, int a3);
+    // quiet: a technology taken earlier, replayed for a friend joining a running mission (no news, no "new technology"
+    // panel: src/join_run_net.h)
+    void yw_ActivateWunderstein(cellArea *cell, int a3, bool quiet = false);
     void yw_InitTechUpgradeBuildings();
     
     void DoSectorsEnergyRecalc();
@@ -2316,6 +2395,7 @@ public:
     
     bool yw_createRobos(const std::vector<MapRobo> &Robos);
     bool yw_NetSetHostStations(const std::vector<MapRobo> &Robos);
+    bool yw_NetSharedLoadLevel(yw_arg161 *arg);   // shared station (src/net_shared.h): the campaign mission
     void yw_InitSquads(const std::vector<MapSquad> &squads);
     
     
@@ -2325,10 +2405,13 @@ public:
     void ResetAccumMap();
     
     void CellSetOwner(cellArea *cell, uint8_t owner);
+    int LateHitOwner(int sectOwner);   // the owner a sector hit from another machine stands for here (yw.cpp)
     
     void DestroyAllGunsInSector(cellArea *cell);
     bool BuildingConstructBegin(cellArea *cell, uint8_t buildingID, int owner, int cTime);
     void BuildingConstructUpdate(int dtime);
+    void BuildingConstructFinish(const Common::Point &cellId, int owner, uint8_t buildID);   // the building stands
+    void BuildingConstructFinishNet(const Common::Point &cellId, int owner, uint8_t buildID); // shared guest: the host's word
     bool IsAnyBuildingProcess(int owner) const;
     
     void debug_info_draw(TInputState *inpt);
@@ -2496,6 +2579,7 @@ public:
     void SetMapSize(const Common::Point &sz);
     bool IsGamePlaySector(const Common::Point &sz) const;
     bool IsSector(const Common::Point &sz) const;
+    bool SceneryTrace(const vec3d &from, const vec3d &to, float *dist); // first terrain/building hit, every tile
     bool IsSectorBorder(const Common::Point &sz, int border) const;
     int sb_0x4f8f64__sub3__sub0(const Common::Point &sector);
     TSectorCollision sub_44DBF8(int _dx, int _dz, int _dxx, int _dzz, int flags);
@@ -2594,6 +2678,7 @@ public:
     std::map<int32_t, TPowerStationInfo> _powerStations;
     
     int32_t _nextPSForUpdate = 0;
+    float _powerSweepAcc = 0.0f; // DoSectorsEnergyRecalc steps owed (FrameRate::SweepSteps)
     int32_t _setId = 0;
     
     NC_STACK_base *_setData = NULL;
@@ -2670,6 +2755,9 @@ public:
     void ClearWonReplay() { _wonStateLoaded = _offerReplayChoice = _askReplayNow = _replayFreshRequested = _practiceReplay = false; }
     int32_t _frameTime = 0;
     uint32_t _framesElapsed = 0;
+    uint32_t _fireFrame = 0;         // every world frame, paused and held ones too (FireMinigun continuity)
+    FrameRate::RateMode _rateMode;   // the 1998 or the high-rate rules (frame_rate.h), reset with the mission
+    bool HighRate() const { return _rateMode.high; }
     
     std::string _buildDate; 
     
@@ -2762,11 +2850,13 @@ public:
     NC_STACK_ypabact *_userUnit = NULL;
     
     std::array<uint32_t, 8> _countSectorsPerOwner = Common::ArrayInit<uint32_t, 8>(0);
+    int _sectorsHandedTo[8] = {0, 0, 0, 0, 0, 0, 0, 0};   // owner -> who got its sectors when its last station died
     std::array<uint32_t, 8>  _countUnitsPerOwner = Common::ArrayInit<uint32_t, 8>(0);
     std::array<float, 8> _reloadRatioClamped = Common::ArrayInit<float, 8>(0.0); // clamped to 0.0..1.0
     std::array<float, 8> _reloadRatioPositive = Common::ArrayInit<float, 8>(0.0); // 0 and positive
     
     std::vector<NC_STACK_ypabact *> _cmdrsRemap;
+    bool _disposingLevel = false; // DeleteLevel is freeing the level's units: their last Die() places no messages
     uint32_t _activeCmdrID = 0; // active CMDR ID
     int32_t _activeCmdrRemapIndex = 0; // index in _cmdrsRemap
     int32_t _activeCmdrKidsCount = 0; // count of alive units in active squad
@@ -2795,6 +2885,14 @@ public:
     int32_t _upgradeBuildId = 0;
 
     TMapRegionsNet _globalMapRegions; // level selector
+    // CONTINUE on the title (src/continue_logic.h): the mission the campaign map shows chosen when it opens from it
+    // (0 = none), and where the pointer was then (the choice holds until the pointer moves onto a mission)
+    int _continueMapChoice = 0;
+    Common::Point _continueChoicePointer;
+    // the levels the campaign map shows (an area in its mask picture), read once from that picture (empty: not known)
+    const std::vector<unsigned char> &CampaignMapLevels();
+    std::vector<unsigned char> _campaignMapLevels;
+    bool _campaignMapLevelsTried = false;
     TLevelInfo _levelInfo; // current level information
     
     TBriefengScreen _briefScreen;
@@ -2858,6 +2956,14 @@ public:
     uint32_t _netUpdateTimeStamp = 0;
     bool _isNetGame = false;
     bool _isNetGameStarted = false;
+
+    // Who simulates what in a network game (src/net_shared.h; defined in src/yw_net.cpp). Outside a shared-station
+    // session these are exactly the 1998 rules: this machine simulates only its own station (_userRobo).
+    bool NetIsShared() const;                              // a shared-station session (host or guest)
+    bool NetIsSharedGuest() const;                         // ... and this machine is a guest (simulates nothing)
+    bool NetVersus() const;                               // a network game with the 1998 rules (not shared)
+    bool NetSimulates(int owner) const;                   // this machine decides for that owner's units
+    bool NetSimulatesRobo(const NC_STACK_ypabact *robo) const;   // ... for that station's tree
     int32_t _netFlushTimer = 0;
 
     bool _netInfoOverkill = false;

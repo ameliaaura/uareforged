@@ -1,6 +1,8 @@
 #include "luaevents.h"
 #include "../yw.h"
 #include "../yw_internal.h"
+#include "../usage_stats.h"
+#include "../newcomer.h"
 
 extern int dword_5C8B78;
 extern GuiList exit_menu;
@@ -110,6 +112,7 @@ void LuaEvents::RegisterWorld()
     ,   {"GetGates", Lua_WrldGetGates}
     ,   {"ExitTutorialWindow", Lua_WrldExitTutorialWindow}
     ,   {"IsRoboMapOpen", Lua_WrldIsRoboMapOpen}
+    ,   {"LessonGoalMet", Lua_WrldLessonGoalMet}
     ,   {NULL, NULL} };
     
     luaL_newlib(_lua, WorldFuncs);
@@ -491,12 +494,25 @@ int LuaEvents::Lua_WrldExitTutorialWindow(lua_State *l)
 {
     NC_STACK_ypaworld *wrld = (NC_STACK_ypaworld *)lua_touserdata(l, 1);
     
+    UsageStats::NoteLessonExit(); // usage stats: the training lesson is over (a run left now counts as "done")
+    // the Reforged look already said "Training n complete." with the next steps when the goal was met (the player chose
+    // there: no second question; Newcomer::LessonGoalMet)
+    if ( Newcomer::LessonEndAsked() )
+        return 0;
     if ( sub_4C885C() != 3 )
     {
         dword_5C8B78 = 8;
         wrld->sb_0x4c87fc( Locale::Text::Advanced(Locale::ADV_EXITRAINING) , &exit_menu);
     }
     
+    return 0;
+}
+
+// res/lesson1.lua / lesson2.lua: the lesson's goal is met (Newcomer::LessonGoalMet: nothing in the 1998 look)
+int LuaEvents::Lua_WrldLessonGoalMet(lua_State *l)
+{
+    NC_STACK_ypaworld *wrld = (NC_STACK_ypaworld *)lua_touserdata(l, 1);
+    Newcomer::LessonGoalMet(wrld);
     return 0;
 }
 

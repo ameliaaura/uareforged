@@ -29,19 +29,34 @@
 #include "windp.h"
 #include "world/analyzer.h"
 #include "input_aim.h"
+#include "coop_chat.h"
 #include "pad_page.h"
 #include "winp.h"
 #include "pad_remap.h"
 #include "look_switch.h"
 #include "newcomer.h"
+#include "menu_pointer.h"
+#include "fresh_press.h"
 #include "pause_menu.h"
 #include "gui_place.h"
 #include "live_settings.h"
 #include "gfxsettings.h"
 #include "system/inivals.h"
 #include "report_box.h"
+#include "teammate_link.h"
 #include "pad_script.h"
 #include "text_wrap.h"
+#include "skirmish.h"
+#include "shared_play.h"
+#include "coop_tactical.h"
+#include "coop_ping.h"
+#include "coop_targets.h"
+#include "remote_orders.h"
+#include "station_flight_game.h"
+#include "coop_flow_net.h"
+#include "join_run_net.h"
+#include "coop_diag.h"
+#include "coop_save_net.h"
 
 
 extern uint32_t bact_id;
@@ -71,6 +86,22 @@ int dword_5BAFA8;
 ////////// exit menu/////////
 GuiList exit_menu;
 
+// the in-mission menu's rows 9-11 in a shared co-op mission (src/coop_flow_net.h), the same on the desktop and in VR:
+// the pause for everyone, return to the lobby, restart; else the 1998 labels
+static std::string CoopRowLabel(int id, const std::string &fallback)
+{
+    if ( !CoopFlowNet::InSharedMission() )
+        return fallback;
+    switch ( id )
+    {
+    case 9:  return Locale::Text::Advanced(CoopFlowNet::Held() ? Locale::ADV_FLOW_RESUME_ALL : Locale::ADV_FLOW_PAUSE_ALL);
+    case 10: return Locale::Text::Advanced(Locale::ADV_FLOW_RETURN);
+    case 11: return Locale::Text::Advanced(Locale::ADV_FLOW_RESTART);
+    default: return fallback;
+    }
+}
+
+
 int dword_5C8B78;
 int dword_5C8B7C;
 int dword_5C8B80;
@@ -98,6 +129,16 @@ static bool s_vrPauseCard = false;  // CONTROLS toggle: card beside the panel
 static bool s_vrPauseDirty = false; // a setting changed: save the profile on close
 static bool s_vrPauseResDirty = false; // RESTORE DEFAULTS reset the stored resolution
 static const int kVRPauseMain[8] = {12, 13, 14, 15, 9, 10, 11, 8}; // 15 = Report a Bug
+// a shared co-op host: 16 = the switch "Friends may join a running mission" (src/join_run_net.h)
+static const int kVRPauseMainJoin[9] = {12, 13, 14, 15, 16, 9, 10, 11, 8};
+// a shared co-op mission: 17 = "Export co-op diagnostics" (src/coop_diag.h), every player; the host also has 16
+static const int kVRPauseMainCoop[9] = {12, 13, 14, 15, 17, 9, 10, 11, 8};
+static const int kVRPauseMainJoinCoop[10] = {12, 13, 14, 15, 16, 17, 9, 10, 11, 8};
+// ... and the host of a shared mission in play: 18 = "Save the game" (src/coop_save_net.h)
+static const int kVRPauseMainJoinCoopSave[11] = {12, 13, 14, 15, 16, 17, 18, 9, 10, 11, 8};
+static bool s_vrJoinRow = false;    // the main page shows row 16
+static bool s_vrCoopRow = false;    // the main page shows row 17
+static bool s_vrSaveRow = false;    // the main page shows row 18 (with 16 and 17)
 static std::string s_vrBugRef;      // the last report's reference, shown on its row
 
 // the Settings page grouped into
@@ -137,8 +178,11 @@ static const int kVRPauseMaxRows = 15;
 
 static int VRPageRows(int page)
 {
+    if ( page == 0 && s_vrCoopRow )
+        return s_vrJoinRow ? (s_vrSaveRow ? (int)(sizeof(kVRPauseMainJoinCoopSave) / sizeof(int)) : (int)(sizeof(kVRPauseMainJoinCoop) / sizeof(int)))
+                           : (int)(sizeof(kVRPauseMainCoop) / sizeof(int));
     return page == 2 ? (int)(sizeof(kVRPage2) / sizeof(int)) : page == 1 ? (int)(sizeof(kVRPage1) / sizeof(int))
-                     : (int)(sizeof(kVRPauseMain) / sizeof(int));
+                     : s_vrJoinRow ? (int)(sizeof(kVRPauseMainJoin) / sizeof(int)) : (int)(sizeof(kVRPauseMain) / sizeof(int));
 }
 
 // the VRSetRow shown at position `pos` of settings page `page` (1 or 2)
@@ -160,11 +204,19 @@ static bool VRPause()
 
 static int VRPauseRowId(int row)
 {
-    return s_vrPausePage ? 8 + row : kVRPauseMain[row];
+    if ( !s_vrPausePage && s_vrCoopRow )
+        return s_vrJoinRow ? (s_vrSaveRow ? kVRPauseMainJoinCoopSave[row] : kVRPauseMainJoinCoop[row]) : kVRPauseMainCoop[row];
+    return s_vrPausePage ? 8 + row : s_vrJoinRow ? kVRPauseMainJoin[row] : kVRPauseMain[row];
 }
 
 static void VRPauseLayout(NC_STACK_ypaworld *yw)
 {
+    if ( !s_vrPausePage )
+    {
+        s_vrJoinRow = yw->_isNetGame && JoinRunNet::MenuRowShown(yw);
+        s_vrCoopRow = yw->_isNetGame && CoopDiag::MenuRowShown();
+        s_vrSaveRow = s_vrJoinRow && s_vrCoopRow && CoopSaveNet::MenuRowShown(yw);
+    }
     const int rows = VRPageRows(s_vrPausePage);
     if ( rows == s_vrPauseRows )
         return;
@@ -262,15 +314,18 @@ static std::string VRPauseLabel(int id)
     switch ( id )
     {
     case 8:  return Locale::Text::Common(Locale::CMN_EXITMISN);
-    case 9:  return Locale::Text::Common(Locale::CMN_SAVE);
-    case 10: return Locale::Text::Common(Locale::CMN_LOAD);
-    case 11: return Locale::Text::Common(Locale::CMN_RESTART);
+    case 9:  return CoopRowLabel(9, Locale::Text::Common(Locale::CMN_SAVE));
+    case 10: return CoopRowLabel(10, Locale::Text::Common(Locale::CMN_LOAD));
+    case 11: return CoopRowLabel(11, Locale::Text::Common(Locale::CMN_RESTART));
     case 12: return Locale::Text::Common(Locale::CMN_CONTINUE);
     case 13: return "Settings";
     case 14: return s_vrPauseCard ? "Hide Controls" : "Show Controls";
     // the site's feedback form opens in the headset's browser; the reference stays on the row (type it in by
     // hand at uareforged.pages.dev/contribute if the browser didn't come up)
     case 15: return s_vrBugRef.empty() ? "Report a Bug" : "Report a Bug (ref " + s_vrBugRef + ")";
+    case 16: return s_vrJoinRow ? JoinRunNet::MenuRowLabel() : " ";
+    case 17: return s_vrCoopRow ? CoopDiag::MenuRowLabel() : " ";
+    case 18: return s_vrSaveRow ? CoopSaveNet::MenuRowLabel() : " ";
     default: return " ";
     }
 }
@@ -405,8 +460,23 @@ static bool s_wonChosen = false;   // a choice was made on page 2 (closing witho
 // 1998 confirm box applies its result (the level state set earlier would be reset)
 static int s_wonPending = -1;      // WonRow, or WON_COUNT = the confirmed menu row
 static const char *s_wonHow = "";
+// page 2 also asks at the end of Training 1 / 2 (Reforged look; Newcomer::LessonGoalMet): a title ("Training 1
+// complete."), what comes next, then TRAINING n+1 / CAMPAIGN MAP / STAY AND PRACTISE. Keys and controller as the won
+// question (Up / Down, Enter / A; Esc, B / Start = stay); the mouse by the shared pointer rule (src/menu_pointer.h).
+// The 1998 look never sees it.
+enum TrainRow { TR_TITLE, TR_NOTE, TR_NEXT, TR_MAP, TR_STAY, TR_COUNT };
+static bool s_trainQ = false;      // page 2 is the training question (not the won-mission one)
+static bool s_trainAskNow = false; // ... to be opened at the next playing frame
+static int s_trainLesson = 0;      // 1 / 2
+static int s_trainNext = 0;        // the level TRAINING n+1 opens (0: none is open)
+static int s_trainPlanned = 0;     // the level that should come next (when not open: named in the note)
+static int s_trainPending = -1;    // a TrainRow chosen by keys / controller / dev aid, applied where the won one is
+static MenuPointer::State s_trainPtr;
+static uint32_t s_trainFrame = 0;   // frames the training question has been up
+static FreshPress s_trainFresh;     // only a fresh press after it opened answers it (src/fresh_press.h)
 static const int kConfirmReplay = 30; // confirm-box action of the REPLAY FROM START row
 static const int kConfirmRestart = 31; // confirm-box action of KEEP THIS LOOK's RESTART NOW TO FINISH?
+static const int kConfirmCoopSave = 32; // confirm-box action of the co-op host's SAVE THE GAME (src/coop_save_net.h)
 
 static int DskMainRows(NC_STACK_ypaworld *yw)
 {
@@ -494,7 +564,7 @@ static std::vector<int> DskPageIds(NC_STACK_ypaworld *yw)
     if ( s_dskPage == 1 || s_dskPage == 2 || s_dskPage == LiveSettings::PAGE_LIVE )
     {
         const int rows = s_dskPage == 1 ? (int)DSK_HINT + (int)DskHintLines(yw).size()
-                       : s_dskPage == 2 ? (int)WON_COUNT : (int)LiveSettings::BuildRows().size();
+                       : s_dskPage == 2 ? (s_trainQ ? (int)TR_COUNT : (int)WON_COUNT) : (int)LiveSettings::BuildRows().size();
         for (int r = 0; r < rows; r++)
             ids.push_back(8 + r);
         return ids;
@@ -561,6 +631,19 @@ static int DskOffBits(NC_STACK_ypaworld *yw)
     if ( yw->_isNetGame )
         a4 |= 0xE00;
 
+    // a shared co-op mission: the pause row for every player, return and restart for the host (src/coop_flow_net.h)
+    if ( yw->_isNetGame && CoopFlowNet::PauseAvailable(yw) )
+    {
+        a4 &= ~0xE00;
+        if ( !CoopFlowNet::HostMayTransition(yw) )
+            a4 |= 0xC00;
+    }
+
+    // a skirmish (skirmish.h) is never saved: Save, Load and Restart are left out, as in a network game; the look switch
+    // is off in a skirmish, so its tip row goes too (the switch and compare rows below follow LookSwitch::Available)
+    if ( Skirmish::Active() )
+        a4 |= 0xE00 | (0x100 << (PauseMenu::ID_TIP - 8));
+
     // look switch rows (main page 14, 15): off where the look can't switch (multiplayer, no Reforge pack)
     if ( DesktopMenu() && !s_dskPage && (!LookSwitch::Available(yw) || yw->_userUnit->_status == BACT_STATUS_DEAD) )
         a4 |= (0x100 << 6) | (0x100 << 7);
@@ -569,6 +652,17 @@ static int DskOffBits(NC_STACK_ypaworld *yw)
     if ( DesktopMenu() && !s_dskPage && !LookSwitch::KeepAvailable(yw) )
         a4 |= 0x100 << 9;
 #endif
+    // a shared co-op host: row 15 (the compare screenshot, off in a network game) is the switch "Friends may join a
+    // running mission" (src/join_run_net.h)
+    if ( DesktopMenu() && !s_dskPage && yw->_isNetGame && JoinRunNet::MenuRowShown(yw) )
+        a4 &= ~(0x100 << 7);
+    // a shared co-op mission: row 14 (the look switch, off in a network game) is "Export co-op diagnostics" for every
+    // player (src/coop_diag.h)
+    if ( DesktopMenu() && !s_dskPage && yw->_isNetGame && CoopDiag::MenuRowShown() )
+        a4 &= ~(0x100 << 6);
+    // ... and row 17 (keep this look, off in a network game) is the host's "Save the game" (src/coop_save_net.h)
+    if ( DesktopMenu() && !s_dskPage && yw->_isNetGame && CoopSaveNet::MenuRowShown(yw) )
+        a4 &= ~(0x100 << 9);
     return a4;
 }
 
@@ -614,10 +708,12 @@ static void DskClosed(NC_STACK_ypaworld *yw)
 {
     if ( s_dskPage == 2 && !s_wonChosen )
     {
-        printf("UA: won mission: stay on the finished map (menu closed)\n");
+        printf(s_trainQ ? "UA: training %d complete: stay and practise (menu closed)\n" : "UA: won mission: stay on the finished map (menu closed)\n",
+               s_trainLesson);
         fflush(stdout);
     }
     s_wonChosen = false;
+    s_trainQ = false;
     PadPage::Close(yw); // saves its own changes
     DskSetPage(yw, 0);
     if ( s_dskDirty && yw->_GameShell && !yw->_GameShell->UserName.empty() )
@@ -783,15 +879,18 @@ static std::string DskLabel(NC_STACK_ypaworld *yw, int id)
         switch ( id )
         {
         case 8:  return Locale::Text::Common(Locale::CMN_EXITMISN);
-        case 9:  return Locale::Text::Common(Locale::CMN_SAVE);
-        case 10: return Locale::Text::Common(Locale::CMN_LOAD);
-        case 11: return Locale::Text::Common(Locale::CMN_RESTART);
+        // a shared co-op mission (src/coop_flow_net.h): the pause for everyone (any player), return to the lobby and
+        // restart (the host) in the rows a network game leaves off (save, load, restart)
+        case 9:  return CoopRowLabel(9, Locale::Text::Common(Locale::CMN_SAVE));
+        case 10: return CoopRowLabel(10, Locale::Text::Common(Locale::CMN_LOAD));
+        case 11: return CoopRowLabel(11, Locale::Text::Common(Locale::CMN_RESTART));
         case 12: return Locale::Text::Common(Locale::CMN_CONTINUE);
         case 13: return Locale::Text::Advanced(Locale::ADV_CTRLSETTINGS);
-        case 14: return LookSwitch::MenuLookLabel(yw);
-        case 15: return LookSwitch::MenuCompareLabel(yw);
+        case 14: return yw->_isNetGame && CoopDiag::MenuRowShown() ? CoopDiag::MenuRowLabel() : LookSwitch::MenuLookLabel(yw);
+        case 15: return yw->_isNetGame && JoinRunNet::MenuRowShown(yw) ? JoinRunNet::MenuRowLabel() : LookSwitch::MenuCompareLabel(yw);
         case 16: return LookSwitch::MenuHintLabel();
-        case 17: return Locale::Text::Advanced(Locale::ADV_LOOK_KEEP);
+        // a shared co-op host: row 17 (keep this look, off in a network game) is "Save the game" (src/coop_save_net.h)
+        case 17: return yw->_isNetGame && CoopSaveNet::MenuRowShown(yw) ? CoopSaveNet::MenuRowLabel() : Locale::Text::Advanced(Locale::ADV_LOOK_KEEP);
         case 18: return ReportBox::MenuLabel(yw);
         case 19: return Locale::Text::Advanced(Locale::ADV_MENU_SETTINGS);
         default: return " ";
@@ -799,6 +898,32 @@ static std::string DskLabel(NC_STACK_ypaworld *yw, int id)
     }
     if ( s_dskPage == LiveSettings::PAGE_LIVE )
         return DskLiveLabel(id);
+    if ( s_dskPage == 2 && s_trainQ )
+    {
+        auto name = [](int level) {
+            return Locale::Text::Advanced(level == NewcomerLogic::kTraining2 ? Locale::ADV_TR_GO2 : Locale::ADV_TR_GO3);
+        };
+        switch ( id - 8 )
+        {
+        case TR_TITLE: return Locale::Text::Advanced(s_trainLesson == 1 ? Locale::ADV_TR_DONE1 : Locale::ADV_TR_DONE2);
+        case TR_NOTE:
+            if ( s_trainNext && s_trainNext == s_trainPlanned )
+                return Locale::Text::Advanced(s_trainPlanned == NewcomerLogic::kTraining2 ? Locale::ADV_TR_NEXT2 : Locale::ADV_TR_NEXT3);
+            {
+                // the planned lesson is not open: said so, with what comes instead
+                std::string t = Locale::Text::Advanced(Locale::ADV_TR_NOT_OPEN);
+                const std::string a = name(s_trainPlanned), b = s_trainNext ? name(s_trainNext) : Locale::Text::Advanced(Locale::ADV_TR_MAP);
+                size_t at = t.find("%s");
+                if ( at != std::string::npos ) { t.replace(at, 2, a); at = t.find("%s", at + a.size()); }
+                if ( at != std::string::npos ) t.replace(at, 2, b);
+                return t;
+            }
+        case TR_NEXT:  return s_trainNext ? name(s_trainNext) : std::string(" ");
+        case TR_MAP:   return Locale::Text::Advanced(Locale::ADV_TR_MAP);
+        case TR_STAY:  return Locale::Text::Advanced(Locale::ADV_TR_STAY);
+        default:       return " ";
+        }
+    }
     if ( s_dskPage == 2 )
     {
         switch ( id - 8 )
@@ -894,6 +1019,7 @@ static void WonOpenQuestion(NC_STACK_ypaworld *yw)
 {
     if ( exit_menu.IsClosed() )
         ypaworld_func64__sub7__sub2__sub8(yw);
+    s_trainQ = false;
     DskSetPage(yw, 2);
     s_wonFocus = WON_STAY;
     s_wonChosen = false;
@@ -901,6 +1027,148 @@ static void WonOpenQuestion(NC_STACK_ypaworld *yw)
     NC_STACK_winp::TakePadPresses();   // only presses made while the question is up count
     printf("UA: won mission: asking replay from the start / stay on the finished map\n");
     fflush(stdout);
+}
+
+// the training question's rows that can be chosen (TRAINING n+1 only when a next lesson is open)
+static bool TrainChoosable(int row)
+{
+    return (row == TR_NEXT && s_trainNext) || row == TR_MAP || row == TR_STAY;
+}
+
+static void TrainOpenQuestion(NC_STACK_ypaworld *yw)
+{
+    if ( exit_menu.IsClosed() )
+        ypaworld_func64__sub7__sub2__sub8(yw);
+    s_trainQ = true;
+    s_dskRows = 0;              // laid out again for the training rows even when page 2 was the won question before
+    DskSetPage(yw, 2);
+    DskLayout(yw);
+    s_wonFocus = s_trainNext ? TR_NEXT : TR_MAP;
+    s_wonChosen = false;
+    s_trainPending = -1;
+    MenuPointer::Reset(&s_trainPtr);
+    NC_STACK_winp::TakePadPresses();   // only presses made while the question is up count
+    s_trainFrame = 0;
+    s_trainFresh.Changed(0);
+    printf("UA: training %d complete: asking what next (next level %d, planned %d)\n", s_trainLesson, s_trainNext, s_trainPlanned);
+    fflush(stdout);
+#ifdef UA_TEST_HOOKS
+    Newcomer::RequestShotFor("training_done");   // test builds: UA_TIPS_SHOT=1 takes its picture a few frames later
+#endif
+}
+
+// a choice on the training question: TRAINING n+1 (the mission ends, the campaign map opens the next lesson's
+// briefing), CAMPAIGN MAP (the mission ends), STAY AND PRACTISE (the menu closes). Leaving is never a win: the
+// campaign's progress stays as it was.
+static void TrainChoose(NC_STACK_ypaworld *yw, int row, const char *how)
+{
+    if ( !TrainChoosable(row) )
+        return;
+    s_wonChosen = true;
+    if ( row == TR_STAY )
+    {
+        printf("UA: training %d complete: stay and practise (%s)\n", s_trainLesson, how);
+        fflush(stdout);
+        ypaworld_func64__sub7__sub2__sub9(yw);
+        return;
+    }
+    if ( row == TR_NEXT )
+        Newcomer::QueueBriefing(s_trainNext);
+    printf("UA: training %d complete: %s (%s)\n", s_trainLesson, row == TR_NEXT ? "next lesson" : "campaign map", how);
+    fflush(stdout);
+    yw->_levelInfo.State = TLevelInfo::STATE_ABORTED;
+    ypaworld_func64__sub7__sub2__sub9(yw);
+}
+
+// page 2 of the training question: keys and controller
+static void TrainKeys(NC_STACK_ypaworld *yw, TInputState *inpt)
+{
+    (void)yw;
+    const uint32_t presses = NC_STACK_winp::TakePadPresses();
+    // only a fresh press made after the question showed answers it: nothing on the frame it opens (those keys were
+    // pressed before it was there), never a held key's repeat (a fire key held through the end of the lesson), and
+    // not Space (Fire on the keyboard) at all; a held controller button gives no new press
+    ++s_trainFrame;
+    const bool fresh = s_trainFresh.Takes(s_trainFrame, NC_STACK_winp::LastHitWasRepeat());
+    const int key = fresh || inpt->KbdLastHit == Input::KC_ESCAPE ? inpt->KbdLastHit : Input::KC_NONE;
+    const uint32_t pressesNow = s_trainFresh.Takes(s_trainFrame, false) ? presses : 0;
+    const bool up = key == Input::KC_UP || (pressesNow & ((1u << PadRemap::BTN_DPUP) | (1u << NC_STACK_winp::PAD_STICK_UP)));
+    const bool down = key == Input::KC_DOWN || (pressesNow & ((1u << PadRemap::BTN_DPDOWN) | (1u << NC_STACK_winp::PAD_STICK_DOWN)));
+    if ( up || down )
+    {
+        int r = s_wonFocus;
+        for (int i = 0; i < TR_COUNT; i++)
+        {
+            r = down ? (r + 1 > TR_STAY ? TR_NEXT : r + 1) : (r - 1 < TR_NEXT ? TR_STAY : r - 1);
+            if ( TrainChoosable(r) )
+                break;
+        }
+        s_wonFocus = r;
+    }
+    int choose = -1;
+    if ( key == Input::KC_RETURN || key == Input::KC_NUMENTER || (pressesNow & (1u << PadRemap::BTN_A)) )
+        choose = s_wonFocus;
+    else if ( pressesNow & ((1u << PadRemap::BTN_B) | (1u << PadRemap::BTN_START)) )
+        choose = TR_STAY;
+    if ( inpt->KbdLastHit != Input::KC_NONE && inpt->KbdLastHit != Input::KC_ESCAPE )
+    {   // (every key but Esc stops here while the question is up, the ones that do not answer it too)
+        inpt->KbdLastHit = Input::KC_NONE;
+        inpt->KbdLastDown = Input::KC_NONE;
+    }
+    if ( choose >= 0 )
+    {
+        s_trainPending = choose;
+        s_wonHow = "key / controller";
+    }
+}
+
+// Test aid (test builds only): UA_TRAIN_CHOICE=<frames>,<next|map|stay> answers the training question that many mission
+// frames after it opened, as the keys would
+static void TrainDevAid(NC_STACK_ypaworld *yw)
+{
+#ifdef UA_TEST_HOOKS
+    static int after = -2, frames = 0;
+    static std::string what;
+    if ( after == -2 )
+    {
+        after = -1;
+        if ( const char *v = getenv("UA_TRAIN_CHOICE") )
+        {
+            after = atoi(v);
+            const char *c = strchr(v, ',');
+            what = c ? c + 1 : "stay";
+        }
+    }
+    if ( after < 0 || !s_trainQ || s_dskPage != 2 || !exit_menu.IsOpen() )
+    {
+        frames = 0;
+        return;
+    }
+    if ( ++frames == after )
+    {
+        fprintf(stderr, "training: dev aid UA_TRAIN_CHOICE answers '%s'\n", what.c_str());
+        s_wonHow = "dev aid";
+        s_trainPending = what == "next" ? TR_NEXT : what == "map" ? TR_MAP : TR_STAY;
+    }
+#endif
+    (void)yw;
+}
+
+// a new mission (Newcomer::MissionStarted): a training question still waiting to open belonged to the one before
+void yw_TrainingAskDrop()
+{
+    s_trainAskNow = false;
+}
+
+bool yw_TrainingDoneAsk(NC_STACK_ypaworld *yw, int lesson, int nextLevel, int plannedLevel)
+{
+    if ( !DesktopMenu() || !yw || yw->_isNetGame )
+        return false;
+    s_trainLesson = lesson;
+    s_trainNext = nextLevel;
+    s_trainPlanned = plannedLevel;
+    s_trainAskNow = true;
+    return true;
 }
 
 // a choice on page 2 (row id 8 + WonRow), applied at once
@@ -1127,6 +1395,40 @@ static void DskDevAid(NC_STACK_ypaworld *yw)
     }
 }
 
+#ifdef UA_TEST_HOOKS
+// Test builds only (the soak aid, src/soak_aid.cpp): 1 opens the in-mission menu on its main page, 2 shows its
+// Settings page, 0 closes it as Continue does, 3 only asks. Returns whether the menu is open afterwards.
+bool yw_DevMissionMenu(NC_STACK_ypaworld *yw, int what)
+{
+    if ( what == 3 )
+        return exit_menu.IsOpen();
+    if ( what == 0 )
+    {
+        if ( exit_menu.IsOpen() )
+            ypaworld_func64__sub7__sub2__sub9(yw);
+    }
+    else
+    {
+        if ( exit_menu.IsClosed() )
+            ypaworld_func64__sub7__sub2__sub8(yw);
+#if UA_LIVE_SETTINGS
+        if ( what == 2 && exit_menu.IsOpen() )
+            DskSetPage(yw, LiveSettings::PAGE_LIVE);
+#endif
+    }
+    return exit_menu.IsOpen();
+}
+
+// the soak aid's look at a mission that stays held: menu, page, the question box over it and which question
+std::string yw_DevMenuState(NC_STACK_ypaworld *yw)
+{
+    return fmt::sprintf("menu=%s page=%d box=%s mode=%d question=%d holds=%d look_holds=%d report_holds=%d",
+                        exit_menu.IsOpen() ? "open" : "closed", s_dskPage, lstvw2.IsOpen() ? "open" : "closed",
+                        dword_5BAF9C, dword_5C8B78, (int)yw_MenuHoldsMission(yw), (int)LookSwitch::HoldsMission(),
+                        (int)ReportBox::HoldsMission());
+}
+#endif
+
 // Help answered Yes in a mission: the page opens in the browser (yw.cpp, ypaworld_func185, next
 // frame) and the player is away from the game, so the mission waits in the pause menu (single
 // player, desktop) until they come back and choose Continue.
@@ -1185,6 +1487,12 @@ static void HelpDevAid(NC_STACK_ypaworld *yw)
     }
 }
 
+// the in-mission menu or one of its questions is open (it has the keys; any game, the network ones included)
+bool yw_MissionMenuOpen()
+{
+    return exit_menu.IsOpen() || (lstvw2.IsOpen() && dword_5BAFAC == &exit_menu);
+}
+
 bool yw_MenuHoldsMission(NC_STACK_ypaworld *yw)
 {
     if ( !yw || yw->_isNetGame || !DesktopMenu() )
@@ -1194,6 +1502,8 @@ bool yw_MenuHoldsMission(NC_STACK_ypaworld *yw)
     if ( LookSwitch::HoldsMission() ) // a compare screenshot: both looks show the same moment
         return true;
     if ( ReportBox::HoldsMission() )  // the Send Feedback box is open (single player)
+        return true;
+    if ( Teammate::ChatOpen() )        // the ally's chat line is open (only ever in a single-player skirmish)
         return true;
     // its "really exit / save / load / restart?" box
     return dword_5BAF9C == 3 && lstvw2.IsOpen() && dword_5BAFAC == &exit_menu;
@@ -1713,8 +2023,88 @@ void sub_4F6980(CmdStream *cur, float a1, float a2, char a3, int a4, int a5)
     }
 }
 
+// A shared-station guest's order lines (src/coop_targets.h): the same lines as below, from the host's targets and routes
+// (this machine's copies of the squads never learn an order); a unit target is drawn only while it is here.
+static void yw_GuestOrderLines(NC_STACK_ypaworld *yw, NC_STACK_ypabact *bact)
+{
+    CoopTargets::View v;
+    const bool known = CoopTargets::Look(yw, bact, &v);
+    if ( bact != yw->_userRobo && bact->_host_station != bact->_parent && bact->_parent )
+    {
+        if ( known && v.sk == CoopTargets::K_UNIT )
+        {
+            if ( v.sUnit )
+                sub_4F68FC(bact->_position.x, bact->_position.z, v.sx, v.sz, yw->GetColor(10));
+        }
+        else
+            sub_4F68FC(bact->_position.x, bact->_position.z, bact->_parent->_position.x, bact->_parent->_position.z, yw->GetColor(11));
+        return;
+    }
+    if ( !known )
+        return;
+    if ( v.pendingN > 0 || v.pendingCloses )
+    {
+        // this guest's route clicks the host has not shown yet: drawn apart (the crosshair colour), from the end of the
+        // route the host shows (or the squad) through each click
+        // (from where the click's action starts: the end of the shown route, the squad, or the map target first)
+        const SDL_Color pc = yw->GetColor(13);
+        float fx = bact->_position.x, fz = bact->_position.z;
+        if ( v.pendingFrom == CoopTargets::Pending::FROM_POINT )
+        {
+            sub_4F68FC(fx, fz, v.pendingFromPt[0], v.pendingFromPt[1], pc);
+            fx = v.pendingFromPt[0];
+            fz = v.pendingFromPt[1];
+        }
+        else if ( v.pendingFrom == CoopTargets::Pending::FROM_ROUTE_END && v.route && v.count > 0 )
+        {
+            fx = v.pts[v.count - 1][0];
+            fz = v.pts[v.count - 1][1];
+        }
+        for (int i = 0; i < v.pendingN; i++)
+        {
+            sub_4F68FC(fx, fz, v.pendingPts[i][0], v.pendingPts[i][1], pc);
+            fx = v.pendingPts[i][0];
+            fz = v.pendingPts[i][1];
+        }
+        if ( v.pendingCloses )
+            sub_4F68FC(fx, fz, v.pendingFirst[0], v.pendingFirst[1], pc);   // the loop click: back to the route's start
+    }
+    if ( v.sk == CoopTargets::K_UNIT )
+    {
+        if ( v.sUnit )
+            sub_4F68FC(bact->_position.x, bact->_position.z, v.sx, v.sz, yw->GetColor(10));
+        return;
+    }
+    if ( v.sk == CoopTargets::K_CELL )
+    {
+        sub_4F68FC(bact->_position.x, bact->_position.z, v.sx, v.sz, yw->GetColor(10));
+        return;
+    }
+    if ( v.pk == CoopTargets::K_CELL || (v.pk == CoopTargets::K_UNIT && v.pUnit) )
+        sub_4F68FC(bact->_position.x, bact->_position.z, v.px, v.pz, yw->GetColor(9));
+    if ( v.route && v.count > 0 )
+    {
+        const SDL_Color clr = yw->GetColor(9);
+        if ( v.loop )
+        {
+            for (int i = 1; i < v.count; i++)
+                sub_4F68FC(v.pts[i - 1][0], v.pts[i - 1][1], v.pts[i][0], v.pts[i][1], clr);
+            sub_4F68FC(v.pts[v.count - 1][0], v.pts[v.count - 1][1], v.pts[0][0], v.pts[0][1], clr);
+        }
+        else
+            for (int i = v.current; i < v.count - 1; i++)
+                sub_4F68FC(v.pts[i][0], v.pts[i][1], v.pts[i + 1][0], v.pts[i + 1][1], clr);
+    }
+}
+
 void sub_4F72E8(NC_STACK_ypaworld *yw, NC_STACK_ypabact *bact)
 {
+    if ( CoopTargets::g_guest )
+    {
+        yw_GuestOrderLines(yw, bact);
+        return;
+    }
+
     if ( bact != yw->_userRobo && bact->_host_station != bact->_parent && bact->_parent )
     {
         SDL_Color clr;
@@ -1879,7 +2269,15 @@ void sb_0x4f8f64__sub1(NC_STACK_ypaworld *yw)
         {
             MAP_STEER_SITE(sub_4F68FC(yw->_userUnit->_position.x, yw->_userUnit->_position.z, yw->_userUnit->_parent->_position.x, yw->_userUnit->_parent->_position.z, yw->GetColor(11)));
 
-            if ( yw->_userUnit->IsParentMyRobo() )
+            CoopTargets::View tv;
+            if ( CoopTargets::g_guest )
+            {
+                // a shared guest: the host's target of the squad it drives (src/coop_targets.h)
+                if ( yw->_userUnit->IsParentMyRobo() && CoopTargets::Look(yw, yw->_userUnit, &tv) &&
+                     (tv.pk == CoopTargets::K_CELL || (tv.pk == CoopTargets::K_UNIT && tv.pUnit)) )
+                    MAP_STEER_SITE(sub_4F68FC(yw->_userUnit->_position.x, yw->_userUnit->_position.z, tv.px, tv.pz, yw->GetColor(9)));
+            }
+            else if ( yw->_userUnit->IsParentMyRobo() )
             {
                 int v7 = 0;
                 float a5, a6;
@@ -2373,6 +2771,7 @@ void sub_4F6DFC(NC_STACK_ypaworld *yw, CmdStream *cur, int height, int width, NC
                     break;
 
                 case 4:
+                default: // (a zoom outside 0..4, e.g. from a damaged profile: as zoom 4, the starting zoom)
                     v8 = bact->_owner + 0x18;
                     break;
                 }
@@ -2529,6 +2928,32 @@ void sb_0x4f8f64__sub3__sub1(NC_STACK_ypaworld *yw, const std::string &labl, int
     }
 }
 
+// a shared station on Flies: its flight's destination (the move marker) with what it does there, the same on every seat
+// (the host's motion record, src/station_flight_game.h)
+void DrawStationFlight(NC_STACK_ypaworld *yw, CmdStream *cur)
+{
+    float x = 0.0f, z = 0.0f;
+    std::string line;
+    if ( !StationFlightGame::MapMark(&x, &z, &line) )
+        return;
+    const int zoom = robo_map.field_1EE;
+    const int tiles = zoom <= 1 ? 59 : zoom == 2 ? 60 : zoom == 3 ? 61 : 28;
+    FontUA::select_tileset(cur, tiles);
+    sub_4F6980(cur, x, z, 0x88, yw->_guiTiles[tiles]->map[1].w, yw->_guiTiles[tiles]->h);
+    const Common::Point p = sub_4F681C(vec2d(x, z));
+    const int lx = p.x - robo_map.field_200, ly = p.y - robo_map.field_204;
+    if ( lx < 0 || ly < 0 || lx >= robo_map.field_1F8 || ly >= robo_map.field_1FC )
+        return;
+    const int w = std::min(robo_map.field_1F8 - lx - 4, 260);
+    if ( w < 24 )
+        return;
+    FontUA::select_tileset(cur, 15);
+    FontUA::set_center_xpos(cur, (int16_t)(p.x + 6));
+    FontUA::set_center_ypos(cur, (int16_t)(p.y + 6));
+    FontUA::set_txtColor(cur, 255, 230, 120);
+    FontUA::FormateClippedText(yw->_guiTiles[15], cur, line, w, 32);
+}
+
 void sb_0x4f8f64__sub3(NC_STACK_ypaworld *yw, CmdStream *cur)
 {
     int v111;
@@ -2582,6 +3007,7 @@ void sb_0x4f8f64__sub3(NC_STACK_ypaworld *yw, CmdStream *cur)
         break;
 
     case 4:
+    default: // (a zoom outside 0..4, e.g. from a damaged profile: as zoom 4, the starting zoom)
         v110 = 20;
         v111 = 64;
         v114 = 28;
@@ -2609,7 +3035,7 @@ void sb_0x4f8f64__sub3(NC_STACK_ypaworld *yw, CmdStream *cur)
             }
             else if ( yw->_guiActFlags & 0x10 && yw->_mouseGrabbed == false)
             {
-                if ( yw->_cellOnMouse->owner == yw->_userRobo->_owner && yw->_cellOnMouse->IsCanSee(yw->_userRobo->_owner) )
+                if ( Relations::Friendly(yw->_cellOnMouse->owner, yw->_userRobo->_owner) && yw->_cellOnMouse->IsCanSee(yw->_userRobo->_owner) )
                 {
                     FontUA::select_tileset(cur, v114);
 
@@ -2695,9 +3121,39 @@ void sb_0x4f8f64__sub3(NC_STACK_ypaworld *yw, CmdStream *cur)
             {
                 sub_4F7BE8(yw, cur, v47, v114, 0x84, a4, a5);
 
-                if ( v47->_primTtype == BACT_TGT_TYPE_CELL )
+                CoopTargets::View tv;
+                if ( CoopTargets::g_guest )
                 {
-                    if ( v47->_primT.pcell->owner != yw->_userRobo->_owner )
+                    // a shared guest: the markers of the host's target and route for that squad (src/coop_targets.h)
+                    if ( CoopTargets::Look(yw, v47, &tv) )
+                    {
+                        if ( tv.pk == CoopTargets::K_CELL && tv.pCell )
+                        {
+                            if ( !Relations::Friendly(tv.pCell->owner, yw->_userRobo->_owner) )
+                            {
+                                vec2d tmp = World::SectorIDToCenterPos2( tv.pCell->CellId );
+                                FontUA::select_tileset(cur, v110);
+                                sub_4F6980(cur, tmp.x, tmp.y, 66, v111, v111);
+                            }
+                            FontUA::select_tileset(cur, v114);
+                            sub_4F6980(cur, tv.px, tv.pz, 0x88, a4, a5);
+                        }
+                        else if ( tv.pk == CoopTargets::K_UNIT && tv.pUnit )
+                        {
+                            FontUA::select_tileset(cur, v114);
+                            sub_4F6980(cur, tv.px, tv.pz, 0x86, a4, a5);
+                        }
+                        if ( tv.route && tv.count > 0 )
+                            for (int i = tv.loop ? 0 : tv.current; i < tv.count; i++)
+                            {
+                                FontUA::select_tileset(cur, v114);
+                                sub_4F6980(cur, tv.pts[i][0], tv.pts[i][1], 0x88, a4, a5);
+                            }
+                    }
+                }
+                else if ( v47->_primTtype == BACT_TGT_TYPE_CELL )
+                {
+                    if ( !Relations::Friendly(v47->_primT.pcell->owner, yw->_userRobo->_owner) )
                     {
                         vec2d tmp = World::SectorIDToCenterPos2( World::PositionToSectorID(v47->_primTpos) );
 
@@ -2723,7 +3179,7 @@ void sb_0x4f8f64__sub3(NC_STACK_ypaworld *yw, CmdStream *cur)
                     sub_4F6980(cur, v47->_primT.pbact->_position.x, v47->_primT.pbact->_position.z, 0x86, a4, a5);
                 }
 
-                if ( v47->_status_flg & BACT_STFLAG_WAYPOINT )
+                if ( !CoopTargets::g_guest && (v47->_status_flg & BACT_STFLAG_WAYPOINT) )
                 {
                     if ( v47->_waypoints_count > 0 )
                     {
@@ -2985,6 +3441,12 @@ void sb_0x4f8f64(NC_STACK_ypaworld *yw)
             }
         }
     }
+    if ( CoopTactical::g_shown )
+        CoopTactical::DrawMap(yw, &robo_map.t1_cmdbuf_3, height, width);   // a shared station: the players (src/coop_tactical.h)
+    if ( CoopPing::g_any )
+        CoopPing::DrawMap(yw, &robo_map.t1_cmdbuf_3);   // ... and their pings (src/coop_ping.h)
+    if ( StationFlightGame::Flies() )
+        DrawStationFlight(yw, &robo_map.t1_cmdbuf_3);   // the station's confirmed destination and state, on every seat
     sb_0x4f8f64__sub3(yw, &robo_map.t1_cmdbuf_3);
     sb_0x4f8f64__sub0(yw, &robo_map.t1_cmdbuf_3);
     FontUA::set_end(&robo_map.t1_cmdbuf_3);
@@ -3098,7 +3560,9 @@ void sub_4C0C00(NC_STACK_ypaworld *yw)
     
     robo_map.cmdCommands.clear();
 
-    GuiBase::FormateTitle(yw, v20, v21, v22, Locale::Text::WinName(Locale::WINNAME_MAP), &robo_map.cmdCommands, v7, robo_map.flags);
+    // a skirmish names the computer ally in the map's title (its units and sectors show in its faction's colour)
+    GuiBase::FormateTitle(yw, v20, v21, v22, Skirmish::MapTitle(Locale::Text::WinName(Locale::WINNAME_MAP)), &robo_map.cmdCommands,
+                          v7, robo_map.flags);
 
     FontUA::next_line(&robo_map.cmdCommands);
     FontUA::reset_tileset(&robo_map.cmdCommands, 13);
@@ -4738,6 +5202,8 @@ static uint64_t MapOverlayKey(NC_STACK_ypaworld *yw)
     }
     if ( yw->_userUnit )
         orders(yw->_userUnit);
+    if ( CoopTargets::g_guest )
+        h = FnvV(h, CoopTargets::g_drawKey);   // a shared guest draws the host's orders (src/coop_targets.h)
     for ( NC_STACK_ypabact *b : yw->_unitsList )
     {
         if ( b->_bact_type != BACT_TYPES_ROBO || b == yw->_userRobo )
@@ -4830,7 +5296,13 @@ static uint64_t MapSteerKey(NC_STACK_ypaworld *yw)
         put(0.0, u->_position.z); put(yw->_mapLength.x, u->_position.z);
         if ( u->_parent )
             put(u->_parent->_position.x, u->_parent->_position.z);
-        if ( u->_primTtype == BACT_TGT_TYPE_CELL )
+        CoopTargets::View tv;
+        if ( CoopTargets::g_guest )
+        {
+            if ( CoopTargets::Look(yw, u, &tv) && (tv.pk == CoopTargets::K_CELL || (tv.pk == CoopTargets::K_UNIT && tv.pUnit)) )
+                put(tv.px, tv.pz);
+        }
+        else if ( u->_primTtype == BACT_TGT_TYPE_CELL )
             put(u->_primTpos.x, u->_primTpos.z);
         else if ( u->_primTtype == BACT_TGT_TYPE_UNIT && u->_primT.pbact )
             put(u->_primT.pbact->_position.x, u->_primT.pbact->_position.z);
@@ -4895,6 +5367,10 @@ static uint64_t MapRegionKey(NC_STACK_ypaworld *yw, uint64_t keyA)
     h = FnvV(h, yw->_activeCmdrID);
     h = FnvV(h, yw->_activeCmdrRemapIndex);
     h = FnvV(h, MapSteerKey(yw));   // mouse intersection, own units, view triangles, drag box: as drawn
+    if ( CoopTactical::g_on )
+        h = FnvV(h, CoopTactical::g_drawKey);   // a shared station: who is shown where (src/coop_tactical.h)
+    if ( CoopPing::g_any )
+        h = FnvV(h, CoopPing::DrawKey());   // pings on show: where, and their rings' size now (src/coop_ping.h)
     // blink phases used by the map (300 and 500 ms)
     h = FnvV(h, (int)((yw->_timeStamp / 300) & 1));
     h = FnvV(h, (int)((yw->_timeStamp / 500) & 1));
@@ -5019,6 +5495,64 @@ static bool WinDrawRetained(GuiBase *g)
 static void sb_0x4d7c08__sub0_draw(NC_STACK_ypaworld *yw);
 #if defined(UA_TEST_HOOKS) && !defined(__ANDROID__)
 static void WinDevAid(NC_STACK_ypaworld *yw);   // measurement aid UA_WIN_AT (below)
+
+#ifdef UA_TEST_HOOKS
+// Test aid (src/coop_flow_engine.cpp UA_TEST_FLOW "row:<id>"): a real mouse click (motion, button down, button up
+// through SDL's event queue) on the middle of the in-mission menu's row <id>, as a player's click. False: the menu is
+// closed or has no such row.
+bool yw_TestClickMenuRow(NC_STACK_ypaworld *yw, int id)
+{
+    (void)yw;
+    if ( exit_menu.IsClosed() || id < 0 || (size_t)id >= exit_menu.buttons.size() || !exit_menu.buttons[id] )
+        return false;
+    const ButtonBox &b = exit_menu.buttons[id];
+    const int rx = exit_menu.x + b.x + b.w / 2, ry = exit_menu.y + b.y + b.h / 2;   // the menu's logical coordinates
+    SDL_Window *w = SDL_GL_GetCurrentWindow();
+    int ww = 0, wh = 0;
+    if ( w )
+        SDL_GetWindowSize(w, &ww, &wh);
+    const Common::Point drw = System::GetResolution();
+    // the window point the engine's own click conversion (window -> drawable -> the interface's logical space) puts
+    // nearest to the row's middle
+    auto logical = [](int wx, int wy) { return GFX::Engine.ConvertPosTo2DStuff(System::WindowToDrawable(Common::Point(wx, wy))); };
+    int x = 0, y = 0, best = 1 << 30;
+    for ( int t = 0; t < std::max(ww, 1); t++ )
+    {
+        const int d = std::abs(logical(t, 0).x - rx);
+        if ( d < best ) { best = d; x = t; }
+    }
+    best = 1 << 30;
+    for ( int t = 0; t < std::max(wh, 1); t++ )
+    {
+        const int d = std::abs(logical(x, t).y - ry);
+        if ( d < best ) { best = d; y = t; }
+    }
+    const Uint32 wid = w ? SDL_GetWindowID(w) : 0;
+    SDL_Event e;
+    memset(&e, 0, sizeof(e));
+    e.type = SDL_MOUSEMOTION;
+    e.motion.windowID = wid;
+    e.motion.x = x;
+    e.motion.y = y;
+    SDL_PushEvent(&e);
+    for ( int down = 1; down >= 0; down-- )
+    {
+        memset(&e, 0, sizeof(e));
+        e.type = down ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
+        e.button.windowID = wid;
+        e.button.button = SDL_BUTTON_LEFT;
+        e.button.state = down ? SDL_PRESSED : SDL_RELEASED;
+        e.button.clicks = 1;
+        e.button.x = x;
+        e.button.y = y;
+        SDL_PushEvent(&e);
+    }
+    printf("[FLOW-TEST] menu row %d clicked at window %d,%d = interface %d,%d (row middle %d,%d; window %dx%d, picture %dx%d)\n", id,
+           x, y, logical(x, y).x, logical(x, y).y, rx, ry, ww, wh, drw.x, drw.y);
+    fflush(stdout);
+    return true;
+}
+#endif
 #endif
 
 void sb_0x4d7c08__sub0(NC_STACK_ypaworld *yw)
@@ -5039,7 +5573,9 @@ void sb_0x4d7c08__sub0(NC_STACK_ypaworld *yw)
 static void sb_0x4d7c08__sub0_draw(NC_STACK_ypaworld *yw)
 {
     s_cardFrame++;
-    if ( yw->_userUnit->_bact_type != BACT_TYPES_MISSLE )
+    // no player unit (the world can still have a camera): no unit HUD (radar, status, compass), the windows still draw
+    const bool haveUnit = yw->_userUnit != NULL;
+    if ( !haveUnit || yw->_userUnit->_bact_type != BACT_TYPES_MISSLE )
     {
 #ifdef UA_VR_ENABLED
         // perf: sub-timers (no-ops unless VR is active), see vr.h HudPart.
@@ -5048,7 +5584,8 @@ static void sb_0x4d7c08__sub0_draw(NC_STACK_ypaworld *yw)
 #else
 #define UA_VR_HUD_LAP(part) do { } while (0)
 #endif
-        sb_0x4d7c08__sub0__sub4(yw);
+        if ( haveUnit )
+            sb_0x4d7c08__sub0__sub4(yw);
         UA_VR_HUD_LAP(HUD_RADAR);
 
         for(GuiBaseList::iterator it = yw->_guiActive.begin(); it != yw->_guiActive.end(); it++)
@@ -5253,13 +5790,28 @@ static void sb_0x4d7c08__sub0_draw(NC_STACK_ypaworld *yw)
         yw_DrawFps(yw);                           // Options > Show frame rate (off: one test)
         UA_VR_HUD_LAP(HUD_WINDOWS);
 
-        if ( yw->_userUnit->_status != BACT_STATUS_DEAD )
+        if ( haveUnit && yw->_userUnit->_status != BACT_STATUS_DEAD )
         {
             sb_0x4d7c08__sub0__sub0(yw);
             sb_0x4d7c08__sub0__sub2(yw);
         }
         UA_VR_HUD_LAP(HUD_MARKERS);
-        draw_tooltip(yw);
+        // Let actual tooltips, menus and chat take priority over the entry hint.
+        const bool heliHint = haveUnit && yw->_userUnit->_bact_type == BACT_TYPES_BACT
+             && yw->_userUnit->_status != BACT_STATUS_DEAD
+             && yw->_timeStamp - yw->_vehicleTakenControlTimestamp < 5000 && !yw->_toolTipId
+             && !exit_menu.IsOpen() && !yw_MenuHoldsMission(yw) && !CoopChat::HeldThisFrame()
+#ifdef UA_VR_ENABLED
+             && !VR::Active()
+#endif
+             && yw->_GameShell && yw->_GameShell->ModernHelicopterKeys();
+        if ( heliHint )
+        {
+            const auto &keys = Input::Engine.KeyTitle;
+            yw->SetShowingTooltipText(fmt::sprintf(Locale::Text::Advanced(Locale::ADV_HELI_KEYS),
+                keys.at(Input::KC_W), keys.at(Input::KC_S), keys.at(Input::KC_R), keys.at(Input::KC_F)));
+        }
+        draw_tooltip(yw, heliHint);
         // the cards last: placed clear of this frame's message lines, frame rate, caption and tooltip (yw_CardAvoidBoxes)
         LookSwitch::Draw(yw, exit_menu.IsOpen() || yw_MenuHoldsMission(yw)); // the look switch hint (first mission starts); not over a menu or its question
         Newcomer::Frame(yw, exit_menu.IsOpen() || yw_MenuHoldsMission(yw) || PadPage::IsOpen() || ReportBox::IsOpen()); // beginner tip cards (training missions; off: one test); held back while Send Feedback is open
@@ -5276,7 +5828,7 @@ static void sb_0x4d7c08__sub0_draw(NC_STACK_ypaworld *yw)
 #ifdef UA_VR_ENABLED
         // in a vehicle the tool bar floats over the moving world on the VR panel
         // (and over the dash below it); a dark backing keeps its thin icons readable.
-        if ( VR::Active() && yw->_userUnit->_bact_type != BACT_TYPES_ROBO && (bzda.field_1D4 & 1) && bzda.IsOpen() )
+        if ( VR::Active() && haveUnit && yw->_userUnit->_bact_type != BACT_TYPES_ROBO && (bzda.field_1D4 & 1) && bzda.IsOpen() )
         {
             if ( SDL_Surface *scr = GFX::Engine.Screen() )
             {
@@ -5954,6 +6506,9 @@ void ypaworld_func64__sub7__sub2__sub7(NC_STACK_ypaworld *yw)
     {
         if ( yw->_userUnit->_bact_type != BACT_TYPES_ROBO && yw->_userUnit->_bact_type != BACT_TYPES_MISSLE && yw->_userUnit->_bact_type != BACT_TYPES_GUN )
         {
+            // a shared station's guest: "make leader" is a regroup order for the host
+            if ( RemoteOrders::GuestRegroup(yw, yw->_userUnit, nullptr, RemoteOrders::RG_PROMOTE) )
+                return;
             bact_arg109 v5;
             v5.field_0 = 2;
             v5.field_4 = yw->_userUnit->_parent;
@@ -6255,7 +6810,8 @@ int ypaworld_func64__sub7__sub2__sub3(NC_STACK_ypaworld *yw, TInputState *inpt)
                 break;
             }
 
-            yw->ActiveCmdr()->setBACT_aggression(v16);
+            if ( !RemoteOrders::GuestAggression(yw, yw->ActiveCmdr(), v16) ) // a guest: an order
+                yw->ActiveCmdr()->setBACT_aggression(v16);
 
             if ( yw->_GameShell )
                 SFXEngine::SFXe.startSound(&yw->_GameShell->samples1_info, 3);
@@ -6293,6 +6849,13 @@ void NC_STACK_ypaworld::ForgetSquadList()
     squadron_manager.field_2A8 &= 0xFFFFFFFC; // no drag survives into the next level
     squadron_manager.field_2B4 = -1;
     squadron_manager.field_2BC = NULL;
+    squadron_manager.dragSquadCmd = 0;
+    squadron_manager.dragGid = 0;
+    // the selection starts as in a new game (a loaded mission can reuse a squad's command id)
+    _activeCmdrRemapIndex = 0;
+    _activeCmdrID = 0;
+    _cmdrIdToSelect = -1;
+    _activeCmdrKidsCount = 0;
 }
 
 NC_STACK_ypabact * NC_STACK_ypaworld::GetDefaultCmdr() const
@@ -6306,12 +6869,39 @@ NC_STACK_ypabact * NC_STACK_ypaworld::GetDefaultCmdr() const
     return _userRobo;
 }
 
+// a shared station: c itself when nobody else drives it, else the first leader after it (wrapping) nobody else drives,
+// else the station; c unchanged outside a shared mission (SharedPlay::g_takenCount is 0 there)
+static NC_STACK_ypabact *FreeLeaderFrom(const NC_STACK_ypaworld *yw, NC_STACK_ypabact *c)
+{
+    if ( !SharedPlay::g_takenCount || !c || !SharedPlay::TakenByOther(c) )
+        return c;
+    size_t at = 0;
+    for ( size_t i = 0; i < yw->_cmdrsRemap.size(); i++ )
+        if ( yw->_cmdrsRemap[i] == c )
+            at = i;
+    return SharedPlay::FirstFree(yw->_cmdrsRemap, at, [](NC_STACK_ypabact *u) { return SharedPlay::TakenByOther(u); },
+                                 yw->_userRobo);
+}
+
 NC_STACK_ypabact * NC_STACK_ypaworld::GetNextCmdrByCmdId(uint32_t cmdrId) const
 {
     for (auto it = _cmdrsRemap.begin(); it != _cmdrsRemap.end(); ++it)
     {
         if ( cmdrId == (*it)->_commandID )
         {
+            // a shared station: past the leaders another player drives (all of them taken: back to the station)
+            if ( SharedPlay::g_takenCount )
+            {
+                for ( size_t n = 1; n <= _cmdrsRemap.size(); n++ )
+                {
+                    auto nx = it;
+                    for ( size_t k = 0; k < n; k++ )
+                        nx = std::next(nx) == _cmdrsRemap.end() ? _cmdrsRemap.begin() : std::next(nx);
+                    if ( !SharedPlay::TakenByOther(*nx) )
+                        return *nx;
+                }
+                return _userRobo;
+            }
             ++it;
             if (it != _cmdrsRemap.end())
                 return *it;
@@ -6320,11 +6910,17 @@ NC_STACK_ypabact * NC_STACK_ypaworld::GetNextCmdrByCmdId(uint32_t cmdrId) const
         }
     }
     
-    return GetDefaultCmdr();
+    return FreeLeaderFrom(this, GetDefaultCmdr());   // (the squad id no longer found, e.g. after a regroup)
 }
 
 NC_STACK_ypabact * NC_STACK_ypaworld::GetNextSquad() const
 {
+    // a shared station: the default pick when another player drives it is the next free leader
+    if ( SharedPlay::g_takenCount && (_userUnit == _userRobo || _playerInHSGun || _userUnit->_bact_type == BACT_TYPES_GUN) )
+    {
+        NC_STACK_ypabact *d = GetDefaultCmdr();
+        return SharedPlay::TakenByOther(d) ? GetNextCmdrByCmdId(d->_commandID) : d;
+    }
     if ( _userUnit == _userRobo || _playerInHSGun )
         return GetDefaultCmdr();
     
@@ -6333,14 +6929,14 @@ NC_STACK_ypabact * NC_STACK_ypaworld::GetNextSquad() const
         for (NC_STACK_ypabact *comm : _cmdrsRemap)
         {
             if ( _vehicleTakenCommandId == comm->_commandID )
-                return comm;
+                return FreeLeaderFrom(this, comm);
         }
 
-        return GetDefaultCmdr();
+        return FreeLeaderFrom(this, GetDefaultCmdr());
     }
     
     if ( _userUnit->_bact_type == BACT_TYPES_GUN )
-        return GetDefaultCmdr();
+        return FreeLeaderFrom(this, GetDefaultCmdr());
 
     return GetNextCmdrByCmdId(_vehicleTakenCommandId);
 }
@@ -6403,8 +6999,28 @@ void ypaworld_func64__sub7__sub2__sub2(NC_STACK_ypaworld *yw)
     }
 }
 
+// a shared station: the next station gun nobody else is in (past the last free one, the station)
+static NC_STACK_ypabact *NextFreeGun(NC_STACK_ypaworld *yw)
+{
+    NC_STACK_yparobo *robo = dynamic_cast<NC_STACK_yparobo *>(yw->_userRobo);
+    for ( int idx = yw->_playerInHSGun ? bzda.field_8F0 + 1 : 0; robo && idx < bzda.field_8DC; idx++ )
+    {
+        NC_STACK_ypabact *gun = robo->GetGuns().at( bzda.field_1DC[ idx ] ).gun_obj;
+        if ( SharedPlay::TakenByOther(gun) )
+            continue;
+        bzda.field_8F0 = idx;
+        yw->_playerInHSGun = true;
+        return gun;
+    }
+    bzda.field_8F0 = 0;
+    yw->_playerInHSGun = false;
+    return yw->_userRobo;
+}
+
 NC_STACK_ypabact * ypaworld_func64__sub7__sub2__sub5(NC_STACK_ypaworld *yw)
 {
+    if ( bzda.field_8F0 != -1 && SharedPlay::g_takenCount )
+        return NextFreeGun(yw);
     if ( bzda.field_8F0 != -1 )
     {
         if ( yw->_playerInHSGun )
@@ -6440,11 +7056,14 @@ NC_STACK_ypabact * ypaworld_func64__sub7__sub2__sub5(NC_STACK_ypaworld *yw)
 
 NC_STACK_ypabact * ypaworld_func64__sub7__sub2__sub4(NC_STACK_ypaworld *yw)
 {
+    // (a shared station: a unit another player drives is skipped, as one being made; SharedPlay::TakenByOther is false
+    // for every unit outside a shared mission)
     if ( yw->_userUnit->IsParentMyRobo() )
     {
         for ( NC_STACK_ypabact* &unit : yw->_userUnit->_kidList )
         {
-            if ( unit->_status != BACT_STATUS_CREATE && unit->_status != BACT_STATUS_DEAD && unit->_status != BACT_STATUS_BEAM )
+            if ( unit->_status != BACT_STATUS_CREATE && unit->_status != BACT_STATUS_DEAD && unit->_status != BACT_STATUS_BEAM &&
+                 !SharedPlay::TakenByOther(unit) )
             return unit;
         }
     }
@@ -6455,13 +7074,15 @@ NC_STACK_ypabact * ypaworld_func64__sub7__sub2__sub4(NC_STACK_ypaworld *yw)
         {
             for( World::RefBactList::iterator it = std::next(yw->_userUnit->_kidRef.iter(), 1); it != lst->end(); it++) // Start from current unit in this list
             {
-               if ( (*it)->_status != BACT_STATUS_CREATE && (*it)->_status != BACT_STATUS_DEAD && (*it)->_status != BACT_STATUS_BEAM )
+               if ( (*it)->_status != BACT_STATUS_CREATE && (*it)->_status != BACT_STATUS_DEAD && (*it)->_status != BACT_STATUS_BEAM &&
+                    !SharedPlay::TakenByOther(*it) )
                     return *it;
             }
         }
     }
 
-    if ( yw->_userUnit->_parent != yw->_userUnit->_host_station && yw->_userUnit->_parent )
+    if ( yw->_userUnit->_parent != yw->_userUnit->_host_station && yw->_userUnit->_parent &&
+         !SharedPlay::TakenByOther(yw->_userUnit->_parent) )
         return yw->_userUnit->_parent;
 
     return NULL;
@@ -6562,6 +7183,11 @@ void sb_0x4c66f8__sub0(NC_STACK_ypaworld *yw)
 
 void sb_0x4c66f8(NC_STACK_ypaworld *yw, NC_STACK_ypabact *bact1, NC_STACK_ypabact *bact2)
 {
+    // a shared station: the guest asks the host for a drive lease (or hands one back); the host cannot take a vehicle a
+    // guest drives (src/shared_play.h; inert outside a shared mission)
+    if ( bact1 != bact2 && SharedPlay::ViewSwitch(yw, bact1, bact2) )
+        return;
+
     if ( bact1 != bact2 )
     {
         if ( bact1->_status != BACT_STATUS_CREATE && bact1->_status != BACT_STATUS_DEAD && bact1->_status != BACT_STATUS_BEAM )
@@ -7126,6 +7752,10 @@ void ypaworld_func64__sub7__sub7__sub0__sub1(NC_STACK_ypaworld *yw, CmdStream *c
             a1a = "";
     }
 
+    // a shared station just hit: the warning bar for a moment, on every machine (src/coop_tactical.h)
+    if ( CoopTactical::g_flashUntil && CoopTactical::StationFlash() )
+        v10 = 54;
+
     sub_4E1D6C(yw, cur, x, y, v16, v10, 0, a6a, 0.0, a1a);
 }
 
@@ -7234,6 +7864,25 @@ void ypaworld_func64__sub7__sub7__sub0(NC_STACK_ypaworld *yw)
         int v26 = robo->getROBO_lossFlags();
 
         int v36 = yw->_userRobo->_energy_max;
+        int mainEnergy = yw->_userRobo->_energy;
+        int reloadPS = robo->getROBO_absReload();
+        // a shared station's guest: the host's last numbered state while it is fresh, and the fill banks its click
+        // toggles (src/coop_tactical.h); nothing is written into the station itself
+        if ( CoopTactical::g_on )
+        {
+            a4 = CoopTactical::PanelFill(a4);
+            CoopTactical::GaugeView gv;
+            if ( CoopTactical::GuestGauges(&gv) )
+            {
+                v29 = gv.vehiclePool;
+                v28 = gv.beamPool;
+                v27 = gv.loadFlags;
+                v26 = gv.lossFlags;
+                v36 = gv.maxEnergy;
+                mainEnergy = gv.energy;
+                reloadPS = gv.reloadPS;
+            }
+        }
 
         yw_arg176 arg176;
         arg176.owner = yw->_userRobo->_pSector->owner;
@@ -7243,7 +7892,7 @@ void ypaworld_func64__sub7__sub7__sub0(NC_STACK_ypaworld *yw)
         int v32 = yw->_userRobo->_pSector->energy_power;
         int v33 = yw->_userRobo->_pSector->energy_power * arg176.field_4;
 
-        int idx = robo->getROBO_absReload();
+        int idx = reloadPS;
 
         int v11 = 10 * idx / 100;
         int v38 = 10 * ( idx * arg176.field_4 ) / 100;
@@ -7252,7 +7901,7 @@ void ypaworld_func64__sub7__sub7__sub0(NC_STACK_ypaworld *yw)
 
         if ( yw->_userRobo->_owner == yw->_userRobo->_pSector->owner )
             v13 = v33 != 0;
-        else if ( v33 )
+        else if ( v33 && !Relations::Allied(yw->_userRobo->_owner, yw->_userRobo->_pSector->owner) ) // no drain on an ally's sector
             v13 = -1;
         else
             v13 = 0;
@@ -7286,7 +7935,7 @@ void ypaworld_func64__sub7__sub7__sub0(NC_STACK_ypaworld *yw)
         ypaworld_func64__sub7__sub7__sub0__sub0(yw, &up_panel.cmdCommands, x, y, v13, v32, v38, v11, arg176.field_4);
 
         int v18 = v41 + x;
-        ypaworld_func64__sub7__sub7__sub0__sub1(yw, &up_panel.cmdCommands, v18, y, a4, v34, yw->_userRobo->_energy, v36);
+        ypaworld_func64__sub7__sub7__sub0__sub1(yw, &up_panel.cmdCommands, v18, y, a4, v34, mainEnergy, v36);
 
         int v20 = v41 + v18;
         ypaworld_func64__sub7__sub7__sub0__sub2(yw, &up_panel.cmdCommands, v20, y, a4, v37, v29, v36);
@@ -7316,6 +7965,8 @@ void ypaworld_func64__sub7__sub7(NC_STACK_ypaworld *yw, TInputState *inpt)
             NC_STACK_yparobo *robo = dynamic_cast<NC_STACK_yparobo *>(yw->_userRobo);
 
             int a4 = robo->getROBO_fillMode();
+            if ( CoopTactical::g_on )
+                a4 = CoopTactical::PanelFill(a4);   // a shared guest: the banks its panel shows (src/coop_tactical.h)
 
             if ( winpt->selected_btnID == 1 )
                 a4 ^= 1;
@@ -7323,6 +7974,17 @@ void ypaworld_func64__sub7__sub7(NC_STACK_ypaworld *yw, TInputState *inpt)
                 a4 ^= 4;
             else if ( winpt->selected_btnID == 3 )
                 a4 ^= 8;
+
+            // a shared station's guest: the changed bank goes to the host as an order (the panel here shows it at once)
+            {
+                const int bank = winpt->selected_btnID == 1 ? 1 : winpt->selected_btnID == 2 ? 4 : winpt->selected_btnID == 3 ? 8 : 0;
+                if ( bank )
+                {
+                    RemoteOrders::GuestFill(yw, bank, (a4 & bank) != 0);
+                    if ( CoopTactical::g_on )
+                        CoopTactical::NoteLocalFill(bank, (a4 & bank) != 0);
+                }
+            }
 
             robo->setROBO_fillMode(a4);
         }
@@ -7342,7 +8004,10 @@ void ypaworld_func64__sub7__sub7(NC_STACK_ypaworld *yw, TInputState *inpt)
             break;
 
         case 3:
-            yw->SetShowingTooltip(Locale::TIP_ENERGY_TELEPORT);
+            if ( StationFlightGame::Flies() )   // the station flies for free: the bank is only a reserve
+                yw->SetShowingTooltipText(Locale::Text::Advanced(Locale::ADV_STN_RESERVE));
+            else
+                yw->SetShowingTooltip(Locale::TIP_ENERGY_TELEPORT);
             break;
 
         default:
@@ -7485,6 +8150,8 @@ void ypaworld_func64__sub7__sub3__sub0__sub1(NC_STACK_ypaworld *yw, NC_STACK_ypa
     FontUA::select_tileset(cur, 28);
 
     sub_4514F0(yw->_guiTiles[28], cur, v13, squadron_manager.entryWidth - 2 * yw->_fontBorderW, 64);
+    if ( CoopTactical::g_shown )
+        CoopTactical::StationRowMarks(yw, cur);   // a shared station: the other players in it and its guns
 
     FontUA::next_line(cur);
 }
@@ -7496,6 +8163,13 @@ char ypaworld_func64__sub7__sub3__sub0__sub0__sub0(NC_STACK_ypabact *bact)
         if ( bact->_status_flg & BACT_STFLAG_ESCAPE )
         {
             return 102;
+        }
+        else if ( CoopTargets::g_guest )
+        {
+            // a shared guest: fighting / moving as the host has the unit (src/coop_targets.h)
+            const int a = CoopTargets::Activity(bact);
+            if ( a )
+                return a == 2 ? 99 : 98;
         }
         else if ( bact->_secndTtype )
         {
@@ -7586,6 +8260,8 @@ void ypaworld_func64__sub7__sub3__sub0__sub0(NC_STACK_ypaworld *yw, NC_STACK_ypa
     FontUA::select_tileset(cur, 28);
 
     sub_4514F0(yw->_guiTiles[28], cur, pv, squadron_manager.entryWidth - 2 * yw->_fontBorderW, 64);
+    if ( CoopTactical::g_shown )
+        CoopTactical::SquadRowMarks(yw, bact, cur);   // a shared station: units another player drives (src/coop_tactical.h)
     if ( v46 )
     {
         if ( squadron_manager.entryWidth - squadron_manager.field_2CC - yw->_fontBorderW > v46 )
@@ -7771,31 +8447,49 @@ void sub_4C707C(NC_STACK_ypaworld *yw)
 
 bool NC_STACK_ypaworld::ypaworld_func64__sub7__sub3__sub2()
 {
-    // the squad list is rebuilt every frame and can be shorter than when the drag began
-    NC_STACK_ypabact *bct = SquadIndex::At(_cmdrsRemap, squadron_manager.field_2B4);
-    if ( !bct )
-        return false;
+    // the squad list is rebuilt every frame and its rows shift when a squad is lost: the dragged unit is found again
+    // by its squad's command id and its own id; the drag ends when it is gone (squad_index.h)
+    NC_STACK_ypabact *u = SquadIndex::ResolveDrag(_cmdrsRemap, squadron_manager.dragSquadCmd, squadron_manager.dragGid,
+        [](const NC_STACK_ypabact *b) {
+            return b->_status != BACT_STATUS_DEAD && b->_status != BACT_STATUS_CREATE && b->_status != BACT_STATUS_BEAM;
+        });
+    squadron_manager.field_2BC = u;
+    return u != NULL;
+}
 
-    if ( bct == squadron_manager.field_2BC )
+// a shared station's guest: what the squad list's drag means (the same branches as below), sent to the host as one
+// regroup order; nothing changes here until the host's reorganisation arrives
+static void GuestSquadDrag(NC_STACK_ypaworld *yw, TClickBoxInf *winpt)
+{
+    NC_STACK_ypabact *src = squadron_manager.field_2BC;
+    if ( !src )
+        return;
+    const bool whole = (squadron_manager.field_2A8 & 2) != 0;
+    const bool leads = src->_host_station == src->_parent;
+    if ( winpt->selected_btn != &squadron_manager
+            || winpt->selected_btnID < 8
+            || squadron_manager.numEntries <= (int32_t)(winpt->selected_btnID - 8 + squadron_manager.firstShownEntries)
+            || squadron_manager.squads[ winpt->selected_btnID - 8 ] == 0
+            || squadron_manager.squads[ winpt->selected_btnID - 8 ] == yw->_userRobo )
     {
-        if (bct->_status != BACT_STATUS_DEAD && bct->_status != BACT_STATUS_CREATE && bct->_status != BACT_STATUS_BEAM )
-            return true;
+        if ( whole && leads )
+            return;   // a whole squad dropped on nothing: no change
+        RemoteOrders::GuestRegroup(yw, src, nullptr, whole ? RemoteOrders::RG_SPLIT_TAIL : RemoteOrders::RG_SPLIT_ONE);
+        return;
     }
-
-
-    for ( NC_STACK_ypabact* &kid : bct->_kidList )
-    {
-        if ( kid == squadron_manager.field_2BC )
-        {
-            if ( kid->_status != BACT_STATUS_DEAD && kid->_status != BACT_STATUS_CREATE && kid->_status != BACT_STATUS_BEAM )
-                return true;
-        }
-    }
-    return false;
+    NC_STACK_ypabact *v6 = squadron_manager.squads[ winpt->selected_btnID - 8 ];
+    if ( v6 == (leads ? src : src->_parent) )
+        return;   // its own squad
+    RemoteOrders::GuestRegroup(yw, src, v6, whole ? RemoteOrders::RG_MERGE_TAIL : RemoteOrders::RG_MERGE_ONE);
 }
 
 void ypaworld_func64__sub7__sub3__sub3(NC_STACK_ypaworld *yw, TClickBoxInf *winpt)
 {
+    if ( RemoteOrders::IsGuest() )   // a shared station's guest: the drag becomes a regroup order for the host
+    {
+        GuestSquadDrag(yw, winpt);
+        return;
+    }
     if ( winpt->selected_btn != &squadron_manager
             || winpt->selected_btnID < 8
             || squadron_manager.numEntries <= (int32_t)(winpt->selected_btnID - 8 + squadron_manager.firstShownEntries)
@@ -7890,6 +8584,9 @@ void ypaworld_func64__sub7__sub3__sub3(NC_STACK_ypaworld *yw, TClickBoxInf *winp
             }
             else
             {
+                // a shared station's host: a leader alone leaves its squad only when its members get a new leader
+                if ( RemoteOrders::HostRefusesLeaderMerge(yw, squadron_manager.field_2BC) )
+                    return;
                 bact_arg109 arg109;
                 arg109.field_0 = 4;
                 arg109.field_4 = squadron_manager.field_2BC;
@@ -7908,6 +8605,12 @@ void NC_STACK_ypaworld::ypaworld_func64__sub7__sub3__sub4(NC_STACK_ypabact *bact
     {
         if ( bact->_status_flg & BACT_STFLAG_ESCAPE )
             SetShowingTooltip(Locale::TIP_FINDER_ESCAPE);
+        else if ( CoopTargets::g_guest )
+        {
+            const int a = CoopTargets::Activity(bact);
+            if ( a )
+                SetShowingTooltip(a == 2 ? Locale::TIP_FINDER_FIGHTING : Locale::TIP_FINDER_MOVE);
+        }
         else if ( bact->_secndTtype )
             SetShowingTooltip(Locale::TIP_FINDER_FIGHTING);
         else if ( bact->_primTtype )
@@ -8003,6 +8706,11 @@ int NC_STACK_ypaworld::ypaworld_func64__sub7__sub3__sub1(TClickBoxInf *winpt)
     squadron_manager.field_2B8 = squadron_manager.field_2B0;
     squadron_manager.field_2C8 = winpt->move.ScreenPos.x;
     squadron_manager.field_2BC = v5;
+    {
+        const NC_STACK_ypabact *sq = SquadIndex::At(_cmdrsRemap, squadron_manager.field_2AC);
+        squadron_manager.dragSquadCmd = sq ? sq->_commandID : 0;
+        squadron_manager.dragGid = v5->_gid;
+    }
 
     if ( v5->IsParentMyRobo() )
     {
@@ -8069,7 +8777,8 @@ void NC_STACK_ypaworld::SquadManager_InputHandle(TInputState *inpt)
                 {
                     if ( winpt->flag & TClickBoxInf::FLAG_BTN_DOWN )
                     {
-                        ActiveCmdr()->setBACT_aggression(25 * v9);
+                        if ( !RemoteOrders::GuestAggression(this, ActiveCmdr(), 25 * v9) ) // a guest: an order
+                            ActiveCmdr()->setBACT_aggression(25 * v9);
 
                         if ( _GameShell )
                             SFXEngine::SFXe.startSound(&_GameShell->samples1_info, 3);
@@ -8171,6 +8880,8 @@ void sub_4C1FBC()
 
 void ypaworld_func64__sub7__sub1__sub0(NC_STACK_ypaworld *yw)
 {
+    if ( RemoteOrders::GuestRefusesLocal(yw) )   // a squad made from a box selection: not an order a guest can send
+        return;
     int v8 = 0;
 
     int v22 = flt_516524 / World::CVSectorLength;
@@ -8281,7 +8992,7 @@ void  RoboMap_InputHandle(NC_STACK_ypaworld *yw, TInputState *inpt)
     }
     else
     {
-        robo_map.MapViewMask = cellArea::ViewMask( yw->_userRobo->_owner );
+        robo_map.MapViewMask = Relations::SightMask( yw->_userRobo->_owner );
 
         TClickBoxInf *winpt = &inpt->ClickInf;
 
@@ -8730,6 +9441,10 @@ GuiBase * ypaworld_func64__sub7__sub6__sub1()
 
 void NC_STACK_ypaworld::NetSendExitMsg(uint8_t normExit)
 {
+    // a shared station's host: the guests' mission end goes first (and is confirmed), else the guest takes the host's
+    // leaving for the session's end and never sees how it ended (src/net_shared.h; inert in every other game)
+    yw_NetSharedMissionEnd(this);
+
     uamessage_exit exMsg;
     exMsg.msgID = UAMSG_EXIT;
     exMsg.owner = _GameShell->netPlayerOwner;
@@ -9213,12 +9928,24 @@ void NC_STACK_ypaworld::ypaworld_func64__sub7__sub6(TInputState *inpt)
         _askReplayNow = false;
         WonOpenQuestion(this);
     }
+    // the end of a training lesson (Newcomer::LessonGoalMet): at once, as soon as nothing else asks
+    if ( DesktopMenu() && s_trainAskNow && !_isNetGame && _levelInfo.State == TLevelInfo::STATE_PLAYING && sub_4C885C() != 3 )
+    {
+        s_trainAskNow = false;
+        TrainOpenQuestion(this);
+    }
     if ( DesktopMenu() )
     {
         DskLayout(this); // the REPLAY FROM START row comes and goes with the mission
         WonDevAid(this);
+        TrainDevAid(this);
         if ( s_dskPage == 2 && exit_menu.IsOpen() )
-            WonKeys(this, inpt);
+        {
+            if ( s_trainQ )
+                TrainKeys(this, inpt);
+            else
+                WonKeys(this, inpt);
+        }
         DskLiveKeys(this, inpt);
     }
 
@@ -9265,23 +9992,34 @@ void NC_STACK_ypaworld::ypaworld_func64__sub7__sub6(TInputState *inpt)
             switch ( dword_5C8B78 )
             {
             case 8:
+            {
+                // a shared co-op host's Exit Mission is said by its END alone ("ended by the host"; the session goes on,
+                // src/coop_flow_net.h): an exit message would read as the host leaving. Versus and a guest as before.
+                const bool sharedHost = _isNetGame && CoopFlowNet::HostMayTransition(this);
                 _levelInfo.State = TLevelInfo::STATE_ABORTED;
 
-                if ( _isNetGame )
+                if ( _isNetGame && !sharedHost )
                     NetSendExitMsg(1);
 
                 break;
+            }
 
             case 9:
                 _levelInfo.State = TLevelInfo::STATE_SAVE;
                 break;
 
             case 10:
-                _levelInfo.State = TLevelInfo::STATE_LOAD;
+                if ( _isNetGame && CoopFlowNet::HostMayTransition(this) )
+                    CoopFlowNet::HostReturn(this);   // everyone back to the lobby
+                else
+                    _levelInfo.State = TLevelInfo::STATE_LOAD;
                 break;
 
             case 11:
-                _levelInfo.State = TLevelInfo::STATE_RESTART;
+                if ( _isNetGame && CoopFlowNet::HostMayTransition(this) )
+                    CoopFlowNet::HostRestart(this);   // this mission again for every seat
+                else
+                    _levelInfo.State = TLevelInfo::STATE_RESTART;
                 break;
 
             case 13:
@@ -9299,6 +10037,11 @@ void NC_STACK_ypaworld::ypaworld_func64__sub7__sub6(TInputState *inpt)
                 LookSwitch::RestartForLook(this);
                 break;
 
+            case kConfirmCoopSave:
+                // the co-op host's save, taken in this frame (src/coop_save_net.h: nobody waits, the guests are told)
+                CoopSaveNet::HostSave(this, "the in-mission menu");
+                break;
+
             default:
                 break;
             }
@@ -9311,6 +10054,13 @@ void NC_STACK_ypaworld::ypaworld_func64__sub7__sub6(TInputState *inpt)
         }
     }
 
+    if ( DesktopMenu() && s_trainPending >= 0 )
+    {
+        const int row = s_trainPending;
+        s_trainPending = -1;
+        if ( s_trainQ )
+            TrainChoose(this, row, s_wonHow);
+    }
     if ( DesktopMenu() && s_wonPending >= 0 )
     {
         const int row = s_wonPending;
@@ -9357,7 +10107,7 @@ void NC_STACK_ypaworld::ypaworld_func64__sub7__sub6(TInputState *inpt)
 #ifdef UA_VR_ENABLED
             // menu: the settings page's rows and the main page's extra rows
             const int vid = selId;
-            if ( VRPause() && vid >= 8 && vid < 8 + VRPageRows(s_vrPausePage) && (s_vrPausePage || vid >= 13) )
+            if ( VRPause() && vid >= 8 && (s_vrPausePage ? vid < 8 + VRPageRows(s_vrPausePage) : vid <= 18) && (s_vrPausePage || vid >= 13) )
             {
                 if ( winpt->flag & (TClickBoxInf::FLAG_BTN_DOWN | TClickBoxInf::FLAG_BTN_HOLD) )
                     a2 |= 0x100 << (vid - 8);
@@ -9374,6 +10124,18 @@ void NC_STACK_ypaworld::ypaworld_func64__sub7__sub6(TInputState *inpt)
                     }
                     else if ( vid == 15 )
                         s_vrBugRef = StatsReportBug(); // docs/usage-stats.md, bug_report
+                    else if ( vid == 16 && s_vrJoinRow && _isNetGame && JoinRunNet::MenuRowShown(this) )
+                        JoinRunNet::MenuRowClicked(this);   // the host's switch; the row shows the new value
+                    else if ( vid == 17 && s_vrCoopRow && _isNetGame && CoopDiag::MenuRowShown() )
+                        CoopDiag::MenuRowClicked(this);     // the file on this computer; the message line says where
+                    else if ( vid == 18 && s_vrSaveRow && _isNetGame && CoopSaveNet::MenuRowShown(this) )
+                    {
+                        // the host's co-op save: confirmed like the 1998 SAVE row
+                        dword_5C8B78 = kConfirmCoopSave;
+                        if ( sub_4C885C() != 3 )
+                            GuiWinClose( &exit_menu );
+                        sb_0x4c87fc( Locale::Text::Advanced(Locale::ADV_RLYSAVE), &exit_menu );
+                    }
                 }
                 selId = -1; // handled: skip the original ids 8..12 below
             }
@@ -9383,7 +10145,8 @@ void NC_STACK_ypaworld::ypaworld_func64__sub7__sub6(TInputState *inpt)
             if ( DesktopMenu() && selId >= 8 && DskShown(selId) && (s_dskPage || selId >= 13) )
             {
                 const bool off = (!s_dskPage && (a4 & (0x100 << (selId - 8)))) ||
-                                 (s_dskPage == 2 && (selId == 8 + WON_TITLE || selId == 8 + WON_NOTE));
+                                 (s_dskPage == 2 && (selId == 8 + WON_TITLE || selId == 8 + WON_NOTE)) ||
+                                 (s_dskPage == 2 && s_trainQ);   // the training question: the pointer rule below
                 if ( !off && (winpt->flag & (TClickBoxInf::FLAG_BTN_DOWN | TClickBoxInf::FLAG_BTN_HOLD)) )
                     a2 |= 0x100 << (selId - 8);
                 if ( !off && (winpt->flag & TClickBoxInf::FLAG_BTN_UP) )
@@ -9400,6 +10163,14 @@ void NC_STACK_ypaworld::ypaworld_func64__sub7__sub6(TInputState *inpt)
                         DskSetPage(this, LiveSettings::PAGE_LIVE);
                     else if ( selId == 16 )
                         LookSwitch::ToggleHint();
+                    else if ( selId == 17 && _isNetGame && CoopSaveNet::MenuRowShown(this) )
+                    {
+                        // the co-op host's SAVE THE GAME: confirmed like the 1998 SAVE row
+                        dword_5C8B78 = kConfirmCoopSave;
+                        if ( sub_4C885C() != 3 )
+                            GuiWinClose( &exit_menu );
+                        sb_0x4c87fc( Locale::Text::Advanced(Locale::ADV_RLYSAVE), &exit_menu );
+                    }
                     else if ( selId == 17 )
                     {
                         // KEEP THIS LOOK: saved now; the interface follows only after a restart: ask
@@ -9421,6 +10192,14 @@ void NC_STACK_ypaworld::ypaworld_func64__sub7__sub6(TInputState *inpt)
                         if ( sub_4C885C() != 3 )
                             GuiWinClose( &exit_menu );
                         sb_0x4c87fc( Locale::Text::Advanced(Locale::ADV_RLYREPLAY), &exit_menu );
+                    }
+                    else if ( selId == 15 && _isNetGame && JoinRunNet::MenuRowShown(this) )
+                        JoinRunNet::MenuRowClicked(this);   // the host's switch; the menu stays open and shows the new value
+                    else if ( selId == 14 && _isNetGame && CoopDiag::MenuRowShown() )
+                    {
+                        // the co-op diagnostics file on this computer; the menu closes so the message line saying where shows
+                        CoopDiag::MenuRowClicked(this);
+                        ypaworld_func64__sub7__sub2__sub9(this);
                     }
                     else
                     {
@@ -9461,7 +10240,13 @@ void NC_STACK_ypaworld::ypaworld_func64__sub7__sub6(TInputState *inpt)
                     if ( winpt->flag & (TClickBoxInf::FLAG_BTN_DOWN | TClickBoxInf::FLAG_BTN_HOLD) )
                         a2 |= 0x200;
 
-                    if ( winpt->flag & TClickBoxInf::FLAG_BTN_UP )
+                    if ( (winpt->flag & TClickBoxInf::FLAG_BTN_UP) && _isNetGame && CoopFlowNet::PauseAvailable(this) )
+                    {
+                        // the pause for everyone: asked at once (the host decides), the menu closes
+                        CoopFlowNet::TogglePause(this);
+                        ypaworld_func64__sub7__sub2__sub9(this);
+                    }
+                    else if ( winpt->flag & TClickBoxInf::FLAG_BTN_UP )
                     {
                         dword_5C8B78 = 9;
 
@@ -9486,7 +10271,8 @@ void NC_STACK_ypaworld::ypaworld_func64__sub7__sub6(TInputState *inpt)
                         if ( sub_4C885C() != 3 )
                             GuiWinClose( &exit_menu );
 
-                        sb_0x4c87fc( Locale::Text::Advanced(Locale::ADV_RLYLOAD) , &exit_menu);
+                        sb_0x4c87fc( Locale::Text::Advanced(_isNetGame && CoopFlowNet::HostMayTransition(this) ? Locale::ADV_FLOW_ASK_RETURN
+                                                                                                                : Locale::ADV_RLYLOAD), &exit_menu);
                     }
                 }
                 break;
@@ -9504,7 +10290,10 @@ void NC_STACK_ypaworld::ypaworld_func64__sub7__sub6(TInputState *inpt)
                         if ( sub_4C885C() != 3 )
                             GuiWinClose( &exit_menu );
 
-                        sb_0x4c87fc(Locale::Text::Advanced(Locale::ADV_RLYRESTART) , &exit_menu);
+                        // a resumed saved game says that the restart starts the mission fresh and leaves the save as it is
+                        sb_0x4c87fc(Locale::Text::Advanced(_isNetGame && CoopFlowNet::HostMayTransition(this)
+                                                               ? (CoopSaveNet::ResumedMission() ? Locale::ADV_SAVE_ASK_RESTART : Locale::ADV_FLOW_ASK_RESTART)
+                                                               : Locale::ADV_RLYRESTART), &exit_menu);
                     }
                 }
                 break;
@@ -9522,7 +10311,35 @@ void NC_STACK_ypaworld::ypaworld_func64__sub7__sub6(TInputState *inpt)
                 break;
             }
         }
-        if ( DesktopMenu() && s_dskPage == 2 )
+        if ( DesktopMenu() && s_dskPage == 2 && s_trainQ )
+        {
+            // the shared pointer rule (src/menu_pointer.h): moving onto a choice selects it, leaving keeps it, a click
+            // acts on release over the row it was pressed on
+            // (the choice under each of the frame's three positions: the press and the release each where they
+            // happened, a fast click moves between them)
+            auto rowAt = [](const Common::Point &p) {
+                const int bx = p.x - exit_menu.x, by = p.y - exit_menu.y;
+                if ( bx < 0 || by < 0 || bx >= exit_menu.w || by >= exit_menu.h )
+                    return -1;
+                for ( size_t i = 0; i < exit_menu.buttons.size(); i++ )
+                {
+                    const ButtonBox &b = exit_menu.buttons[i];
+                    if ( bx >= b.x && bx < b.x + b.w && by >= b.y && by < b.y + b.h )
+                        return TrainChoosable((int)i - 8) ? (int)i - 8 : -1;
+                }
+                return -1;
+            };
+            const MenuPointer::Frame f = MenuPointer::FromButtons(winpt->move.ScreenPos.x, winpt->move.ScreenPos.y,
+                rowAt(winpt->move.ScreenPos), (winpt->flag & TClickBoxInf::FLAG_LM_HOLD) != 0,
+                (winpt->flag & TClickBoxInf::FLAG_LM_DOWN) != 0, (winpt->flag & TClickBoxInf::FLAG_LM_UP) != 0,
+                rowAt(winpt->ldw_pos.ScreenPos), rowAt(winpt->lup_pos.ScreenPos));
+            const MenuPointer::Result r = MenuPointer::Step(&s_trainPtr, f);
+            if ( r.select >= 0 )
+                s_wonFocus = r.select;
+            if ( r.activate >= 0 )
+                TrainChoose(this, r.activate, "mouse");
+        }
+        if ( DesktopMenu() && s_dskPage == 2 && exit_menu.IsOpen() )
             a2 |= 0x100 << s_wonFocus; // the row Enter / A would choose
         exit_menu.InputHandle(this, inpt);
         exit_menu.Formate(this);
@@ -9651,6 +10468,7 @@ void NC_STACK_ypaworld::ypaworld_func64__sub7__sub4(TInputState *inpt)
 
         int a1_1 = 0;
 
+#ifdef UA_TEST_HOOKS
         // dev aid: UA_RESTART_ANSWER=now|later[:<frames>] answers RESTART NOW TO FINISH? after that many frames (60)
         static int restartAskFrames = 0;
         restartAskFrames = dword_5C8B78 == kConfirmRestart ? restartAskFrames + 1 : 0;
@@ -9663,7 +10481,9 @@ void NC_STACK_ypaworld::ypaworld_func64__sub7__sub4(TInputState *inpt)
             dword_5BAF9C = strncmp(restartAns, "now", 3) ? 2 : 1;
             restartAskFrames = 0;
         }
-        else if ( _kbdLastKeyHit == Input::KC_RETURN )
+        else
+#endif
+        if ( _kbdLastKeyHit == Input::KC_RETURN )
         {
             GuiWinClose( &lstvw2 );
 
@@ -9969,7 +10789,8 @@ void NC_STACK_ypaworld::sub_4C40AC()
         {
             if ( _activeCmdrID == 0 )
             {
-                if ( bzda.field_1D0 & 6 )
+                // a shared-station guest's New Squad in flight: not the newest existing squad (src/remote_orders.h)
+                if ( (bzda.field_1D0 & 6) && !RemoteOrders::GuestHoldsAutoPick() )
                 {
                     _activeCmdrID = _cmdrsRemap.back()->_commandID;
                     _activeCmdrRemapIndex = _cmdrsRemap.size() - 1;
@@ -10349,6 +11170,9 @@ void NC_STACK_ypaworld::VoiceMessagePlayFile(const std::string &flname, NC_STACK
     NC_STACK_wav *v23 = Nucleus::CInit<NC_STACK_wav>( {{NC_STACK_rsrc::RSRC_ATT_NAME, filename}} );
 
     Common::Env.SetPrefix("rsrc", oldRsrc);
+
+    if ( CoopTactical::g_voiceWatch )
+        CoopTactical::NoteVoice(filename, v23 != NULL);   // a shared guest's relayed station message (logged)
 
     if ( v23 )
     {        
@@ -10749,7 +11573,8 @@ void NC_STACK_ypaworld::VoiceMessagePlayMsg(NC_STACK_ypabact *unit, int priority
 
 void sb_0x4d7c08__sub0__sub0(NC_STACK_ypaworld *yw)
 {
-    
+    Teammate::DrawChat(yw); // the in-mission chat line (src/teammate_link.h): nothing unless it is open
+
     CmdStream buf;
     buf.reserve(1024);
 
@@ -11558,6 +12383,9 @@ void wis_color2(NC_STACK_ypaworld *yw, float x1, float y1, float x2, float y2, S
 
 void yw_RenderHUDCompass(NC_STACK_ypaworld *yw, sklt_wis *wis)
 {
+    if ( !yw->_userUnit ) // the HUD can outlive the unit it shows
+        return;
+
     float v90 = (yw->_timeStamp - wis->field_76) / 180.0;
 
     wis_color_func func = NULL;
@@ -11579,8 +12407,10 @@ void yw_RenderHUDCompass(NC_STACK_ypaworld *yw, sklt_wis *wis)
     SDL_Color v9 = yw->GetColor(21);
     SDL_Color v73 = yw->GetColor(30);
 
-    float tx = yw->_userUnit->_parent->_position.x - yw->_userUnit->_position.x;
-    float ty = yw->_userUnit->_parent->_position.z - yw->_userUnit->_position.z;
+    // the unit's parent (where the arrow points home) can be gone: no home arrow then
+    const NC_STACK_ypabact *home = yw->_userUnit->_parent;
+    float tx = home ? home->_position.x - yw->_userUnit->_position.x : 0.0;
+    float ty = home ? home->_position.z - yw->_userUnit->_position.z : 0.0;
 
     float v13 = tx * yy + ty * xx;
     float v15 = tx * -xx + ty * yy;
@@ -11605,14 +12435,25 @@ void yw_RenderHUDCompass(NC_STACK_ypaworld *yw, sklt_wis *wis)
     if ( yw->_userUnit->IsParentMyRobo() )
     {
         int v27 = 0;
+        CoopTargets::View tv;
 
-        if ( yw->_userUnit->_primTtype == BACT_TGT_TYPE_CELL )
+        if ( CoopTargets::g_guest )
+        {
+            // a shared guest: the arrow to the host's target of the squad it drives (src/coop_targets.h)
+            if ( CoopTargets::Look(yw, yw->_userUnit, &tv) && (tv.pk == CoopTargets::K_CELL || (tv.pk == CoopTargets::K_UNIT && tv.pUnit)) )
+            {
+                v27 = 1;
+                tx = tv.px - yw->_userUnit->_position.x;
+                ty = tv.pz - yw->_userUnit->_position.z;
+            }
+        }
+        else if ( yw->_userUnit->_primTtype == BACT_TGT_TYPE_CELL )
         {
             v27 = 1;
             ty = yw->_userUnit->_primTpos.z - yw->_userUnit->_position.z;
             tx = yw->_userUnit->_primTpos.x - yw->_userUnit->_position.x;
         }
-        else if ( yw->_userUnit->_primTtype == BACT_TGT_TYPE_UNIT )
+        else if ( yw->_userUnit->_primTtype == BACT_TGT_TYPE_UNIT && yw->_userUnit->_primT.pbact )
         {
             v27 = 1;
             tx = yw->_userUnit->_primT.pbact->_position.x - yw->_userUnit->_position.x;
@@ -11928,6 +12769,12 @@ void yw_RenderUnitLifeBar(NC_STACK_ypaworld *yw, CmdStream *cur, NC_STACK_ypabac
 
 void yw_RenderOverlayCursors(NC_STACK_ypaworld *yw, CmdStream *cur)
 {
+    // a shared station: each other player's mark and name over the unit it drives (src/coop_tactical.h; nothing
+    // outside a shared mission)
+    if ( CoopTactical::g_shown )
+        CoopTactical::Draw3D(yw, cur);
+    if ( CoopPing::g_any )
+        CoopPing::Draw3D(yw, cur);   // the players' pings: marker, name, distance, or an arrow at the edge (src/coop_ping.h)
     if ( yw->_preferences & World::PREF_ENEMYINDICATOR )
     {
         int v5 = yw->_userUnit->_cellId.x - 1;
@@ -13001,8 +13848,8 @@ int NC_STACK_ypaworld::UserActBuildCheck()
 
     Common::Point cellDist = _cellOnMouse->CellId.AbsDistance( _userRobo->_cellId );
 
-    if ( cellDist.IsNull() )
-        return 3; // TIP_BUILD_TOOCLOSE
+    if ( cellDist.IsNull() || StationFlightGame::HullOver(this, _cellOnMouse->CellId.x, _cellOnMouse->CellId.y) )
+        return 3; // TIP_BUILD_TOOCLOSE (a station that flies: also a sector its hull reaches into)
 
     if ( cellDist.x > 1 || cellDist.y > 1 )
         return 4; // TIP_BUILD_TOOFAR
@@ -13026,6 +13873,25 @@ int NC_STACK_ypaworld::ypaworld_func64__sub21__sub3()
 {
     if ( !(_guiActFlags & 0x10) )
         return 6;
+
+    if ( StationFlightGame::Flies() )
+    {
+        // a shared mission on Flies: the click flies the station there, free and anywhere in the map; nothing of a
+        // sector the side does not see is judged here (src/station_flight.h)
+        _updateMessage.energy = 0;
+        switch ( StationFlightGame::OrderCheck(this, dynamic_cast<NC_STACK_yparobo *>(_userRobo), _cellMouseIsectPos.x, _cellMouseIsectPos.z) )
+        {
+        case StationFlight::FLY_OK:
+            return 0;
+        case StationFlight::FLY_TOO_CLOSE:
+            return 4;
+        case StationFlight::FLY_STATION:
+        case StationFlight::FLY_BUILDING:
+            return 5;   // the landing site (a seen sector) is under construction or another side's station is there
+        default:
+            return 6;   // not normal, or its gate exit has begun
+        }
+    }
 
     if ( !_cellOnMouse->IsCanSee(_userRobo->_owner) )
         return 3;
@@ -13139,8 +14005,21 @@ int NC_STACK_ypaworld::ypaworld_func64__sub21__sub4(TInputState *arg, int a3)
         if ( on && _waypointCount && cmdr->_commandID != _waypointCmdrId )
             _waypointCount = 0;
 
+        // a shared guest: a refused or undecidable click of this hold starts it over (its count and loop point)
+        if ( CoopTargets::g_guest && CoopTargets::TakeHoldReset() )
+            _waypointCount = 0;
         RouteQueue::Squad sq;
-        if ( cmdr )
+        CoopTargets::RouteState host;   // a shared guest: the host's state of the squad, with this hold's clicks applied
+        if ( cmdr && CoopTargets::g_guest )
+        {
+            host = CoopTargets::ClickState(cmdr);
+            sq.onRoute = host.onRoute;
+            sq.loop = host.loop;
+            sq.count = host.count;
+            sq.cellTarget = host.cellTarget;
+            sq.attacking = host.attacking;
+        }
+        else if ( cmdr )
         {
             sq.onRoute = (cmdr->_status_flg & BACT_STFLAG_WAYPOINT) != 0;
             sq.loop = (cmdr->_status_flg & BACT_STFLAG_WAYPOINTCCL) != 0;
@@ -13170,9 +14049,9 @@ int NC_STACK_ypaworld::ypaworld_func64__sub21__sub4(TInputState *arg, int a3)
         {
             // the loop-closing click goes back to where this route starts
             if ( c == RouteQueue::CLICK_APPEND )
-                _firstWaypointPosition = cmdr->_waypoints[0];
+                _firstWaypointPosition = CoopTargets::g_guest ? vec3d(host.first[0], 0.0, host.first[1]) : cmdr->_waypoints[0];
             else if ( c == RouteQueue::CLICK_AFTER )
-                _firstWaypointPosition = cmdr->_primTpos;
+                _firstWaypointPosition = CoopTargets::g_guest ? vec3d(host.target[0], 0.0, host.target[1]) : cmdr->_primTpos;
             else
                 _firstWaypointPosition = _cellMouseIsectPos;
             if ( cmdr )
@@ -13286,6 +14165,12 @@ void NC_STACK_ypaworld::yw_MAP_MouseSelect(TClickBoxInf *winp)
     if ( IsGamePlaySector( pt ) )
     {
         cellArea &cell = _cells( pt );
+
+        // a shared co-op mission: a middle click pings the place (src/coop_ping.h); a unit within the 8 map pixels the
+        // selection below uses counts as clicked
+        if ( (winp->flag & TClickBoxInf::FLAG_MM_DOWN) && CoopPing::On() )
+            CoopPing::MapClick(this, (float)v23 * robo_map.field_1E0 + 0.5f, -((float)v24 * robo_map.field_1E4 + 0.75f),
+                               8.0f * robo_map.field_1E0);
 
         if ( _guiActFlags & 1 )
         {
@@ -13405,7 +14290,9 @@ void NC_STACK_ypaworld::yw_3D_MouseSelect(TClickBoxInf *winp)
 
     ypaworld_func150(&arg150);
 
-    float v27, v28;
+    // (both are set before they are compared when both hits are new; a hit flag set before this call keeps the
+    // distance it came with)
+    float v27 = _mouseSelDistance, v28 = _mouseSelDistance;
 
     if ( arg149.isect )
     {
@@ -13637,6 +14524,8 @@ void NC_STACK_ypaworld::ypaworld_func64__sub21__sub5(int arg)
         break;
 
     case World::DOACTION_19:
+        if ( SharedPlay::ViewRefused(this, _bactOnMouse) )   // a shared station: not into a unit another player drives
+            break;
         _viewerBact->setBACT_viewer(false);
         _viewerBact->setBACT_inputting(false);
         _bactOnMouse->setBACT_viewer(true);
@@ -13689,7 +14578,7 @@ void NC_STACK_ypaworld::ypaworld_func64__sub21(TInputState *arg)
                             mousePointer = 2;
                             tooltip = Locale::TIP_DO_SELECT;
                         }
-                        else if ( _activeCmdrRemapIndex != -1 )
+                        else if ( _activeCmdrRemapIndex != -1 && !Relations::Allied(_userRobo->_owner, _bactOnMouse->_owner) )
                         {
                             doAction = World::DOACTION_2;
                             mousePointer = 3;
@@ -13699,7 +14588,7 @@ void NC_STACK_ypaworld::ypaworld_func64__sub21(TInputState *arg)
                 }
                 else if ( _activeCmdrRemapIndex != -1 )
                 {
-                    if ( _userRobo->_owner == _cellOnMouse->owner && _cellOnMouse->IsCanSee(_userRobo->_owner) )
+                    if ( Relations::Friendly(_userRobo->_owner, _cellOnMouse->owner) && _cellOnMouse->IsCanSee(_userRobo->_owner) )
                     {
                         doAction = World::DOACTION_2;
                         mousePointer = 4;
@@ -13762,7 +14651,7 @@ void NC_STACK_ypaworld::ypaworld_func64__sub21(TInputState *arg)
                                 mousePointer = 2;
                                 tooltip = Locale::TIP_DO_SELECT;
                             }
-                            else
+                            else if ( !Relations::Allied(_userRobo->_owner, _bactOnMouse->_owner) ) // an ally's unit: no attack order
                             {
                                 doAction = World::DOACTION_2;
                                 mousePointer = 3;
@@ -13770,7 +14659,7 @@ void NC_STACK_ypaworld::ypaworld_func64__sub21(TInputState *arg)
                             }
                         }
                     }
-                    else if ( _userRobo->_owner == _cellOnMouse->owner && _cellOnMouse->IsCanSee(_userRobo->_owner) )
+                    else if ( Relations::Friendly(_userRobo->_owner, _cellOnMouse->owner) && _cellOnMouse->IsCanSee(_userRobo->_owner) )
                     {
                         doAction = World::DOACTION_2;
                         mousePointer = 4;
@@ -13834,7 +14723,7 @@ void NC_STACK_ypaworld::ypaworld_func64__sub21(TInputState *arg)
                                 mousePointer = 2;
                                 tooltip = Locale::TIP_DO_SELECT;
                             }
-                            else
+                            else if ( !Relations::Allied(_userRobo->_owner, _bactOnMouse->_owner) ) // an ally's unit: no attack order
                             {
                                 doAction = World::DOACTION_2;
                                 mousePointer = 3;
@@ -13842,7 +14731,7 @@ void NC_STACK_ypaworld::ypaworld_func64__sub21(TInputState *arg)
                             }
                         }
                     }
-                    else if ( _userRobo->_owner == _cellOnMouse->owner && _cellOnMouse->IsCanSee(_userRobo->_owner) )
+                    else if ( Relations::Friendly(_userRobo->_owner, _cellOnMouse->owner) && _cellOnMouse->IsCanSee(_userRobo->_owner) )
                     {
                         doAction = World::DOACTION_2;
                         mousePointer = 4;
@@ -13883,7 +14772,7 @@ void NC_STACK_ypaworld::ypaworld_func64__sub21(TInputState *arg)
                         mousePointer = 2;
                         tooltip = Locale::TIP_DO_SELECT;
                     }
-                    else
+                    else if ( !Relations::Allied(_userRobo->_owner, _bactOnMouse->_owner) ) // an ally's unit: no attack order
                     {
                         doAction = World::DOACTION_2;
                         mousePointer = 3;
@@ -13935,7 +14824,7 @@ void NC_STACK_ypaworld::ypaworld_func64__sub21(TInputState *arg)
                         mousePointer = 2;
                         tooltip = Locale::TIP_DO_SELECT;
                     }
-                    else
+                    else if ( !Relations::Allied(_userRobo->_owner, _bactOnMouse->_owner) ) // an ally's unit: no attack order
                     {
                         doAction = World::DOACTION_2;
                         mousePointer = 3;
@@ -13944,7 +14833,13 @@ void NC_STACK_ypaworld::ypaworld_func64__sub21(TInputState *arg)
                 }
                 else
                 {
-                    switch ( ypaworld_func64__sub21__sub3() )
+                    const int moveCheck = ypaworld_func64__sub21__sub3();
+                    // a shared mission on Flies: a refused flight says its own reason (src/station_flight_game.h)
+                    if ( StationFlightGame::Flies() && moveCheck != 0 )
+                        SetShowingTooltipText(Locale::Text::Advanced(moveCheck == 4 ? Locale::ADV_STN_WHY_CLOSE
+                                                                     : moveCheck == 5 ? Locale::ADV_STN_WHY_SITE
+                                                                     : Locale::ADV_CTRL_BUSY));
+                    else switch ( moveCheck )
                     {
                     case 0:
                         doAction = World::DOACTION_10;
@@ -14066,7 +14961,9 @@ void NC_STACK_ypaworld::ypaworld_func64__sub21(TInputState *arg)
 
         if ( tooltip == Locale::TIP_ERR_NOENERGY )
             Newcomer::NoteNoEnergy(this); // beginner tips: the energy card (read only, inert unless tips run)
-        if ( tooltip )
+        if ( tooltip == Locale::TIP_DO_TELEPORT && StationFlightGame::Flies() )
+            SetShowingTooltipText(Locale::Text::Advanced(Locale::ADV_STN_FLY_HERE));   // the click flies the station
+        else if ( tooltip )
             SetShowingTooltip(tooltip);
     }
 }
@@ -14191,6 +15088,11 @@ void NC_STACK_ypaworld::ypaworld_func64__sub1(TInputState *inpt)
             Input::Engine.ResetSlider(11);
         }
     }
+
+    // Only the helicopter uses keyboard speed for pitch and ground aim for
+    // lift. Do this before list suppression and pointer/controller input.
+    if ( _userUnit->_bact_type == BACT_TYPES_BACT && _GameShell && _GameShell->ModernHelicopterKeys() )
+        InputAim::HelicopterKeys(inpt->Sliders[1], inpt->Sliders[2], inpt->Sliders[5]);
 
     if ( gui_lstvw.IsOpen() )
         inpt->Sliders[1] = 0;
@@ -14595,7 +15497,7 @@ bool yw_DevNearestEnemy(NC_STACK_ypaworld *yw, float *x, float *z)
     float best = -1.0;
     for (NC_STACK_ypabact *robo : yw->_unitsList)
     {
-        if ( robo->_owner == yw->_userRobo->_owner )
+        if ( Relations::Friendly(robo->_owner, yw->_userRobo->_owner) )
             continue;
         for (NC_STACK_ypabact *cm : robo->_kidList)
         {

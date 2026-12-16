@@ -29,7 +29,7 @@ int main(int argc, char **argv)
 {
     const int all[] = {LOAD_GAME, START_ALONE, OVERWRITE, CLOSE_ONLY, RES_CHANGE, OVERWRITE_NEW, RESTART, LOOK_CHOICE,
                        RES_FIT, TUNING_FILE, TUNING_INFO, URL_FAILED, KEYS_SWITCH, KEYS_CONFLICT, KEYS_WHICH, KEYS_RESET,
-                       NEWCOMER, KEYS_ASK};
+                       NEWCOMER, KEYS_ASK, JOIN_LINK};
     std::set<int> seen;
     for (int m : all)
     {
@@ -60,6 +60,9 @@ int main(int argc, char **argv)
           "keys question: 1998 KEYS / MODERN, Esc = 1998 KEYS");
     // the newcomer card: Esc runs exactly what NO THANKS runs
     Check(Escape(NEWCOMER) == Answer(NEWCOMER, false), "newcomer card: Esc = NO THANKS");
+    Check(Answer(JOIN_LINK, true) == ACT_JOINLINK_JOIN && Answer(JOIN_LINK, false) == ACT_JOINLINK_BACK &&
+          Escape(JOIN_LINK) == ACT_JOINLINK_BACK && !InfoOnly(JOIN_LINK) && !Keys(JOIN_LINK),
+          "join link: JOIN / BACK, Esc = BACK (never a join)");
     // the keys page: left / right / Esc are three different answers, and only the keys boxes give them
     for (int m : {KEYS_SWITCH, KEYS_CONFLICT, KEYS_WHICH, KEYS_RESET})
     {
@@ -81,7 +84,7 @@ int main(int argc, char **argv)
     Check(Escape(URL_FAILED) == ACT_NONE && Escape(TUNING_INFO) == ACT_NONE, "Esc on an information box: nothing");
 
     std::set<int> acts;
-    for (int m : {RESTART, LOOK_CHOICE, RES_FIT, TUNING_FILE, NEWCOMER, KEYS_ASK})
+    for (int m : {RESTART, LOOK_CHOICE, RES_FIT, TUNING_FILE, NEWCOMER, KEYS_ASK, JOIN_LINK})
         for (bool ok : {true, false})
             Check(acts.insert(Answer(m, ok)).second, "no two answers of different boxes are the same action");
     // the 1998 boxes keep their own OK code (UserData::GameShellUiHandleInput): nothing more on close
@@ -96,7 +99,7 @@ int main(int argc, char **argv)
             {"ConfirmBox::TUNING_FILE", TUNING_FILE}, {"ConfirmBox::KEYS_SWITCH", KEYS_SWITCH},
             {"ConfirmBox::KEYS_CONFLICT", KEYS_CONFLICT}, {"ConfirmBox::KEYS_WHICH", KEYS_WHICH},
             {"ConfirmBox::KEYS_RESET", KEYS_RESET}, {"ConfirmBox::NEWCOMER", NEWCOMER},
-            {"ConfirmBox::KEYS_ASK", KEYS_ASK}, {"mode", -1}};
+            {"ConfirmBox::KEYS_ASK", KEYS_ASK}, {"ConfirmBox::JOIN_LINK", JOIN_LINK}, {"mode", -1}};
         std::set<int> shown;
         int calls = 0;
         for (int a = 1; a < argc; a++)

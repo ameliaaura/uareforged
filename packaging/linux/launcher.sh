@@ -27,7 +27,9 @@
 # launcher.log; the game (UA_SETTINGS_DIR) does the sending.
 #
 # Command line: --game-dir <folder> uses (and remembers) that game folder; --add-to-menu adds UA Reforged to the
-# desktop's application menu; --help. Everything else goes to the engine.
+# desktop's application menu (also for join links, menu-entry.sh); --remove-from-menu takes it out again; --help.
+# Everything else goes to the engine. -joinlink <link> (a clicked join link) ends the options: it and everything after
+# it go to the engine as they are, never read here (the engine checks the link, src/join_link.h).
 # Environment (for testing): UA_GAME_DIR=<folder> skips the first-launch setup, UA_CAMPAIGN=base|ghor|taer skips the
 # launcher (and, without UA_STATS_AUTO, the stats question); the switches listed in downloads.sh answer the dialogs.
 #
@@ -81,11 +83,15 @@ while [ $# -gt 0 ]; do
         --game-dir) GAME_ARG="${2:-}"; shift ;;
         --game-dir=*) GAME_ARG="${1#--game-dir=}" ;;
         --add-to-menu) MENU=1 ;;
+        --remove-from-menu) MENU=2 ;;
+        -joinlink) ARGS+=("$@"); break ;;
         -h|--help)
             cat <<'EOF'
 UA Reforged for Linux. Start it without arguments: the first start sets everything up.
   --game-dir <folder>   use your own Urban Assault folder (the one with DATA and LEVELS); remembered
-  --add-to-menu         add UA Reforged to your desktop's application menu (for this AppImage / folder)
+  --add-to-menu         add UA Reforged to your desktop's application menu (for this AppImage / folder);
+                        it also opens join links from the UA Reforged site
+  --remove-from-menu    take it out of the menu again
 Your saves, settings, the game download and the Reforge pack live in ~/.local/share/UA Reforged/
 (launcher.log there and game/ENV/ypa_log.txt are the logs).
 EOF
@@ -99,15 +105,22 @@ set -- ${ARGS[@]+"${ARGS[@]}"}
 [ "$(uname -m)" = x86_64 ] || fail "This build needs a 64-bit PC (x86_64). ARM computers are not supported."
 mkdir -p "$RUN" || fail "UA Reforged could not create its folder in your home folder. Check that your disk is not full."
 
-if [ $MENU = 1 ]; then
+if [ $MENU != 0 ]; then
+    . "$SHARE/menu-entry.sh"
+    if [ $MENU = 2 ]; then
+        menu_remove "$DATA_HOME"
+        echo "UA Reforged taken out of the application menu."
+        exit 0
+    fi
     target="${APPIMAGE:-$HERE/ua-reforged}"
-    mkdir -p "$DATA_HOME/applications" "$DATA_HOME/icons/hicolor/256x256/apps"
-    cp "$HERE/ua-reforged.png" "$DATA_HOME/icons/hicolor/256x256/apps/ua-reforged.png"
-    sed -e "s|^Exec=.*|Exec=\"$target\"|" "$HERE/ua-reforged.desktop" > "$DATA_HOME/applications/ua-reforged.desktop"
-    echo "UA Reforged added to the application menu (it starts $target)."
+    menu_add "$target" "$HERE" "$DATA_HOME" || fail "UA Reforged could not be added to the application menu."
+    echo "UA Reforged added to the application menu (it starts $target and opens join links)."
     exit 0
 fi
 
+# a launcher.log past half its cap (64 MB: engine_run_loop in downloads.sh stops writing there) is kept once as
+# launcher.old.log: every launch starts with at least half the cap for its own lines (its start-up diagnostics too)
+[ -f "$LOG" ] && [ "$(wc -c < "$LOG" | tr -d ' ')" -gt "$(( ${UA_LOG_CAP:-67108864} / 2 ))" ] && mv -f "$LOG" "$SUPPORT/launcher.old.log"
 exec >>"$LOG" 2>&1
 echo "=== $(date '+%Y-%m-%d %H:%M:%S') launch from $HERE (${XDG_SESSION_TYPE:-?} session, DISPLAY=${DISPLAY:-} WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-})"
 

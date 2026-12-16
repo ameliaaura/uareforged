@@ -4,6 +4,12 @@ Desktop only (macOS, Windows, Linux). VR and the Quest app keep "Report a bug" o
 
 ## How a player uses it
 
+Choose **Send Feedback** from Multiplayer, Co-op Campaign or the mission results screen. In a busy co-op
+lobby the action is also under **More options**. After a failed join, choose **Report this problem**. The
+form suggests editable text with the game mode, joining method and a short reason. Only predefined menu
+text can supply this suggestion. The game never copies an address, an invite, a player name or chat into
+the draft. Version and platform appear in **What is sent**. **Save technical report** writes a local file.
+
 Press **F12** on any menu screen or in a mission (or choose **Send Feedback (F12)** in the Paused menu, or **REPORT A
 BUG (F12)** in Options). The menus always name the key the profile really has; the key can be changed in Input
 Settings (**SEND FEEDBACK**). A box opens over the game:

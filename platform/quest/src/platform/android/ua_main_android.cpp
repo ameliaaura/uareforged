@@ -40,6 +40,7 @@
 #include "platform/xr/xr_platform.h"
 #include "setup/setup_flow.h"
 #include "setup/setup_core.h"
+#include "coop_flow_net.h"
 #include "usage_stats.h"
 #include "version.h"
 
@@ -187,8 +188,12 @@ void ApplyConfig(const std::string& dataDir, bool appCfg) {
 void OnAppCmd(android_app* app, int32_t cmd) {
     Host* h = static_cast<Host*>(app->userData);
     switch (cmd) {
-        case APP_CMD_RESUME: h->resumed = true; LOGI("activity resume"); break;
-        case APP_CMD_PAUSE: h->resumed = false; LOGI("activity pause"); break;
+        case APP_CMD_RESUME:
+        case APP_CMD_PAUSE:
+            h->resumed = cmd == APP_CMD_RESUME;
+            CoopFlowNet::HeadsetActive(h->resumed);
+            LOGI("activity %s", h->resumed ? "resume" : "pause");
+            break;
         case APP_CMD_DESTROY: LOGI("activity destroy"); break;
         default: break;
     }

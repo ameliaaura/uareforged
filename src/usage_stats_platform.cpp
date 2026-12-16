@@ -16,6 +16,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <vector>
 #include <bcrypt.h>
 #include <winhttp.h>
 #include <chrono>
@@ -152,6 +153,10 @@ bool FileWriteAtomic(const std::string &path, const std::string &text)
     const std::string tmp = path + ".tmp";
     FILE *f = Open(tmp, "wb");
     if ( !f ) return false;
+#ifndef _WIN32
+    // Settings may contain local invite credentials.
+    if ( fchmod(fileno(f), 0600) != 0 ) { fclose(f); FileRemove(tmp); return false; }
+#endif
     bool ok = fwrite(text.data(), 1, text.size(), f) == text.size();
     ok = (fflush(f) == 0) && ok;
     ok = (fclose(f) == 0) && ok;
@@ -307,6 +312,49 @@ long RetryAfterSeconds(const std::string &value)
     return b - a > 9 ? 999999999L : atol(value.substr(a, b - a).c_str());
 }
 
+#if defined(_WIN32) || defined(UA_CURL_CHILD)
+static int CurlResponse(std::string &got, std::string *resp, long *retryAfter)
+{
+    if ( resp )
+    {
+        const size_t nl = got.rfind('\n');
+        if ( nl == std::string::npos ) return -1;
+        std::string all = got.substr(0, nl);
+        got.erase(0, nl + 1);
+        // -i: one header block per answer received (100 Continue, a proxy's CONNECT answer, then the board's): the
+        // last block is the board's; the body follows it
+        size_t at = 0;
+        std::string head;
+        while ( all.compare(at, 5, "HTTP/") == 0 )
+        {
+            size_t end = all.find("\r\n\r\n", at), skip = 4;
+            const size_t lf = all.find("\n\n", at);
+            if ( lf != std::string::npos && (end == std::string::npos || lf < end) ) { end = lf; skip = 2; }
+            if ( end == std::string::npos ) return -1; // headers cut short
+            head = all.substr(at, end - at);
+            at = end + skip;
+        }
+        if ( head.size() > kHeadCap || all.size() - at > kReplyCap ) return -1;
+        *resp = all.substr(at);
+        if ( retryAfter )
+        {
+            std::string low = head;
+            for (char &ch : low) ch = (char)tolower((unsigned char)ch);
+            const size_t h = low.find("\nretry-after:");
+            if ( h != std::string::npos )
+            {
+                const size_t e = low.find('\n', h + 1);
+                *retryAfter = RetryAfterSeconds(head.substr(h + 13, e == std::string::npos ? std::string::npos : e - h - 13));
+            }
+        }
+    }
+    if ( got.size() != 3 ) { if ( resp ) resp->clear(); return -1; }
+    const int code = atoi(got.c_str());
+    if ( code < 100 || code > 599 ) { if ( resp ) resp->clear(); return -1; }
+    return code;
+}
+#endif
+
 #if defined(_WIN32)
 // WinHTTP, synchronous, on the caller's (worker) thread. The session never follows a redirect (policy NEVER, checked;
 // the request also disables redirects, cookies and authentication, checked), so a 3xx is returned as its status. The
@@ -440,6 +488,103 @@ int DefaultGetEx(const std::string &url, int timeoutMs, std::string *resp, const
 {
     return WinRequest(false, url, std::string(), timeoutMs, resp, cancel, retryAfter);
 }
+
+// Some Windows releases reject WinHTTP's per-request DNS override. For
+// family-specific service requests use the system curl with -4 or -6.
+// Only the fixed service endpoint goes in the command, never an invite.
+// Limit inherited handles so simultaneous wait/answer calls stay isolated.
+struct MeetPipe
+{
+    HANDLE read = nullptr, write = nullptr;
+    bool Open(bool input)
+    {
+        SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
+        return CreatePipe(&read, &write, &sa, 8192) &&
+               SetHandleInformation(input ? write : read, HANDLE_FLAG_INHERIT, 0);
+    }
+    static void Close(HANDLE &h) { if ( h ) CloseHandle(h); h = nullptr; }
+    ~MeetPipe() { Close(read); Close(write); }
+};
+
+static int WinMeet(const std::string &url, const std::string &body, int timeoutMs, std::string *resp,
+                   const std::atomic<bool> *cancel, long *retryAfter, int family)
+{
+    if ( resp ) resp->clear();
+    if ( retryAfter ) *retryAfter = -1;
+    if ( !resp || body.size() > 2048 || (family != 4 && family != 6) ||
+         url.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:/._-") != std::string::npos )
+        return -1;
+    if ( cancel && *cancel ) return -3;
+    // Numeric IPv4 loopback already has the required family.
+    if ( family == 4 && url.compare(0, 17, "http://127.0.0.1:") == 0 )
+        return WinRequest(true, url, body, timeoutMs, resp, cancel, retryAfter);
+    wchar_t sys[MAX_PATH];
+    const UINT len = GetSystemDirectoryW(sys, MAX_PATH);
+    if ( !len || len >= MAX_PATH ) return -1;
+    const std::wstring exe = std::wstring(sys) + L"\\curl.exe";
+    std::wstring cmd = L"\"" + exe + L"\" -q -" + std::to_wstring(family) +
+        L" -s -i -o - -w \"\\n%{http_code}\" --max-time " + std::to_wstring(std::max(1, timeoutMs / 1000)) +
+        L" --proto =https,http -H \"Content-Type: application/json\" -A UA-Reforged --data-binary @- \"" + Wide(url) + L"\"";
+
+    MeetPipe in, out;
+    if ( !in.Open(true) || !out.Open(false) ) return -1;
+    SIZE_T bytes = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
+    if ( !bytes ) return -1;
+    std::vector<unsigned char> attributes(bytes);
+    STARTUPINFOEXW start = {};
+    start.StartupInfo.cb = sizeof(start);
+    start.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    start.StartupInfo.hStdInput = in.read;
+    start.StartupInfo.hStdOutput = start.StartupInfo.hStdError = out.write;
+    start.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributes.data());
+    if ( !InitializeProcThreadAttributeList(start.lpAttributeList, 1, 0, &bytes) ) return -1;
+    HANDLE pass[] = {in.read, out.write};
+    PROCESS_INFORMATION child = {};
+    const bool launched = UpdateProcThreadAttribute(start.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                                   pass, sizeof(pass), nullptr, nullptr) &&
+                          CreateProcessW(exe.c_str(), &cmd[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                                         nullptr, sys, &start.StartupInfo, &child);
+    DeleteProcThreadAttributeList(start.lpAttributeList);
+    if ( !launched ) return -1;
+    CloseHandle(child.hThread);
+    MeetPipe::Close(in.read);
+    MeetPipe::Close(out.write);
+    const ULONGLONG startMs = GetTickCount64();
+    DWORD n = 0;
+    // The request fits in the empty 8 KiB pipe even if the child has not read yet.
+    int failure = WriteFile(in.write, body.data(), (DWORD)body.size(), &n, nullptr) && n == body.size() ? 0 : -1;
+    MeetPipe::Close(in.write);
+    std::string got;
+    while ( !failure )
+    {
+        if ( cancel && *cancel ) { failure = -3; break; }
+        if ( GetTickCount64() - startMs >= (ULONGLONG)timeoutMs + 1000 ) { failure = -2; break; }
+        DWORD available = 0;
+        if ( PeekNamedPipe(out.read, nullptr, 0, nullptr, &available, nullptr) && available )
+        {
+            char buf[4096];
+            if ( got.size() + available > kReplyCap + kHeadCap + 4 ||
+                 !ReadFile(out.read, buf, std::min<DWORD>(available, sizeof(buf)), &n, nullptr) || !n )
+                failure = -1;
+            else got.append(buf, n);
+            continue;
+        }
+        if ( WaitForSingleObject(child.hProcess, 25) != WAIT_OBJECT_0 ) continue;
+        if ( !PeekNamedPipe(out.read, nullptr, 0, nullptr, &available, nullptr) || !available ) break;
+    }
+    if ( failure )
+    {
+        TerminateProcess(child.hProcess, 1);
+        WaitForSingleObject(child.hProcess, 1000);
+    }
+    DWORD code = 1;
+    GetExitCodeProcess(child.hProcess, &code);
+    CloseHandle(child.hProcess);
+    if ( failure ) return failure;
+    if ( code != 0 ) return code == 28 ? -2 : -1;
+    return CurlResponse(got, resp, retryAfter);
+}
 #endif
 
 #if defined(UA_CURL_CHILD)
@@ -453,7 +598,7 @@ int DefaultGetEx(const std::string &url, int timeoutMs, std::string *resp, const
 // names the address, so the address (it holds a report's reference) is never on curl's command line. curl never repeats
 // a request by itself (macOS's NSURLSession sends a GET again, at once, when a connection closes without an answer).
 static int CurlRun(bool post, const std::string &url, const std::string &bodyIn, int timeoutMs, std::string *resp,
-                   const std::atomic<bool> *cancel, long *retryAfter)
+                   const std::atomic<bool> *cancel, long *retryAfter, int family = 0)
 {
     if ( retryAfter )
         *retryAfter = -1;
@@ -485,7 +630,7 @@ static int CurlRun(bool post, const std::string &url, const std::string &bodyIn,
     const char *argvStats[] = {curl.c_str(), "-q", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", secs.c_str(),
                                "--proto", "=https,http", "-X", "POST", "-H", "Content-Type: application/json",
                                "-H", "Accept-Language: en", "-A", "UA-Reforged", "--data-binary", "@-", url.c_str(), NULL};
-    const char *argvBody[] = {curl.c_str(), "-q", "-s", "-i", "-o", "-", "-w", "\n%{http_code}", "--max-time", secs.c_str(),
+    const char *argvBody[] = {curl.c_str(), "-q", family == 4 ? "-4" : family == 6 ? "-6" : "-s", "-s", "-i", "-o", "-", "-w", "\n%{http_code}", "--max-time", secs.c_str(),
                               "--proto", "=https,http", "-X", "POST", "-H", "Content-Type: application/json",
                               "-H", "Accept-Language: en", "-A", "UA-Reforged", "--data-binary", "@-", url.c_str(), NULL};
     const char *const *argv = !post ? argvGet : resp ? argvBody : argvStats;
@@ -575,43 +720,7 @@ static int CurlRun(bool post, const std::string &url, const std::string &bodyIn,
     if ( !WIFEXITED(st) ) return -1;
     if ( WEXITSTATUS(st) == 28 ) return -2;  // curl: operation timed out
     if ( WEXITSTATUS(st) != 0 ) return -1;   // curl failed (no connection, cut short, ...): never a partial answer
-    if ( resp )
-    {
-        const size_t nl = got.rfind('\n');
-        if ( nl == std::string::npos ) return -1;
-        std::string all = got.substr(0, nl);
-        got.erase(0, nl + 1);
-        // -i: one header block per answer received (100 Continue, a proxy's CONNECT answer, then the board's): the
-        // last block is the board's; the body follows it
-        size_t at = 0;
-        std::string head;
-        while ( all.compare(at, 5, "HTTP/") == 0 )
-        {
-            size_t end = all.find("\r\n\r\n", at), skip = 4;
-            const size_t lf = all.find("\n\n", at);
-            if ( lf != std::string::npos && (end == std::string::npos || lf < end) ) { end = lf; skip = 2; }
-            if ( end == std::string::npos ) return -1; // headers cut short
-            head = all.substr(at, end - at);
-            at = end + skip;
-        }
-        if ( head.size() > kHeadCap || all.size() - at > kReplyCap ) return -1;
-        *resp = all.substr(at);
-        if ( retryAfter )
-        {
-            std::string low = head;
-            for (char &ch : low) ch = (char)tolower((unsigned char)ch);
-            const size_t h = low.find("\nretry-after:");
-            if ( h != std::string::npos )
-            {
-                const size_t e = low.find('\n', h + 1);
-                *retryAfter = RetryAfterSeconds(head.substr(h + 13, e == std::string::npos ? std::string::npos : e - h - 13));
-            }
-        }
-    }
-    if ( got.size() != 3 ) { if ( resp ) resp->clear(); return -1; }
-    const int code = atoi(got.c_str());
-    if ( code < 100 || code > 599 ) { if ( resp ) resp->clear(); return -1; }
-    return code;
+    return CurlResponse(got, resp, retryAfter);
 }
 
 int CurlSend(const std::string &url, const std::string &body, int timeoutMs, std::string *resp,
@@ -655,5 +764,19 @@ int DefaultGetEx(const std::string &, int, std::string *resp, const std::atomic<
     return -1; // the Quest has no report box
 }
 #endif
+
+// This uses only the bounded HTTP transport. No stats record, identifier or disk queue.
+int MeetPost(const std::string &url, const std::string &body, int timeoutMs, std::string *resp,
+             const std::atomic<bool> *cancel, long *retryAfter, int family)
+{
+#ifdef UA_CURL_CHILD
+    return CurlRun(true, url, body, timeoutMs, resp, cancel, retryAfter, family);
+#elif defined(_WIN32)
+    return WinMeet(url, body, timeoutMs, resp, cancel, retryAfter, family);
+#else
+    (void)family;
+    return DefaultSendEx(url, body, timeoutMs, resp, cancel, retryAfter);
+#endif
+}
 
 } // namespace UsageStats

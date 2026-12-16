@@ -17,7 +17,7 @@ This runs four steps, each skipped when already done (`FORCE=1` redoes everythin
 
 1. **deps**: downloads and builds SDL2, SDL2_image, SDL2_ttf, SDL2_net, libogg, libvorbis,
    Lua 5.5 (static) and a decode-only, LGPL FFmpeg 8, all for macOS 11+, into
-   `build/macos/deps/prefix`. The sha256 of every downloaded tarball is recorded.
+   `build/macos/deps/prefix`. The build checks the SHA-256 of each source archive before extraction.
 2. **engine**: builds `src/` with CMake against that prefix (never against Homebrew).
 3. **app**: assembles `build/macos/UA Reforged.app` with the libraries in
    `Contents/Frameworks`, the engine's shaders and fonts, the licences, and an ad-hoc

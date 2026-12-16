@@ -68,6 +68,9 @@ namespace GFX { int UaBlit(SDL_Surface *s, const SDL_Rect *sr, SDL_Surface *d, S
 namespace GFX
 {   
 GFXEngine GFXEngine::Instance;
+static bool s_keepModeFile = false;
+void KeepModeFile(bool keep) { s_keepModeFile = keep; }
+bool ModeFileKept() { return s_keepModeFile; }
 
 int GFXEngine::can_srcblend;
 int GFXEngine::can_destblend;
@@ -75,6 +78,7 @@ int GFXEngine::can_stippling;
 uint32_t GFXEngine::FpsMaxTicks = 1000/60;
 uint32_t GFXEngine::FpsMaxHz = 60;
 bool GFXEngine::FpsCapFollowsDisplay = false;
+uint32_t GFXEngine::FpsScreenHz = 0;
 
 SDL_PixelFormat *GFXEngine::_pixfmt = NULL;
 GLint GFXEngine::_glPixfmt, GFXEngine::_glPixtype;
@@ -328,13 +332,132 @@ int GFXEngine::TextWidth(const std::string &text)
 {
     if ( !_font.ttfFont )
         return -1;
+    const int fb = FallbackFor(text);
+    TTF_Font *f = fb >= 0 ? _fbFont[fb] : _font.ttfFont;
     int cx = 0, cy = 0;
-    if ( TTF_SizeUTF8(_font.ttfFont, text.c_str(), &cx, &cy) != 0 )
+    if ( TTF_SizeUTF8(f, text.c_str(), &cx, &cy) != 0 )
         return -1;
     return cx;
 }
 
+// the code points of a UTF-8 text above ASCII (stops at a broken sequence)
+static void NonAscii(const std::string &text, std::vector<uint32_t> *out)
+{
+    size_t i = 0;
+    while ( i < text.size() )
+    {
+        const uint8_t c = (uint8_t)text[i];
+        if ( c < 0x80 )
+        {
+            i++;
+            continue;
+        }
+        const size_t len = (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 0;
+        if ( !len || i + len > text.size() )
+            return;
+        uint32_t cp = len == 2 ? (c & 0x1F) : len == 3 ? (c & 0x0F) : (c & 0x07);
+        for ( size_t k = 1; k < len; k++ )
+            cp = (cp << 6) | ((uint8_t)text[i + k] & 0x3F);
+        out->push_back(cp);
+        i += len;
+    }
+}
+
+bool GFXEngine::TextNeedsFallback(const std::string &text)
+{
+    if ( !_font.ttfFont )
+        return false;
+    std::vector<uint32_t> cps;
+    NonAscii(text, &cps);
+    for ( uint32_t cp : cps )
+        if ( !TTF_GlyphIsProvided32(_font.ttfFont, cp) )
+            return true;
+    return false;
+}
+
+int GFXEngine::FallbackFor(const std::string &text)
+{
+    if ( !TextNeedsFallback(text) )
+        return -1;
+    std::vector<uint32_t> cps;
+    NonAscii(text, &cps);
+    for ( int i = 0; i < 2; i++ )
+    {
+        if ( !EnsureFallbackFont(i) )
+            continue;
+        bool all = true;
+        for ( uint32_t cp : cps )
+            if ( !TTF_GlyphIsProvided32(_fbFont[i], cp) )
+            {
+                all = false;
+                break;
+            }
+        if ( all || i == 1 )   // (Textar as the last resort)
+            return i;
+    }
+    return -1;
+}
+
+bool GFXEngine::EnsureFallbackFont(int i)
+{
+    if ( _fbFont[i] && _fbHeight[i] == _font.height )
+        return true;
+    if ( _fbMissing[i] && _fbHeight[i] == _font.height )
+        return false;
+    if ( _fbFont[i] )
+        TTF_CloseFont(_fbFont[i]);
+    if ( _fbFontHi[i] )
+        TTF_CloseFont(_fbFontHi[i]);
+    _fbFontHi[i] = NULL;
+    _fbHiHeight[i] = 0;
+    _fbHeight[i] = _font.height;
+    _fbFont[i] = System::LoadFont(i == 0 ? "Liberation Sans" : "Textar", _font.height);
+    _fbMissing[i] = !_fbFont[i];
+    if ( _fbFont[i] )
+        TTF_SetFontHinting(_fbFont[i], _solidFont ? TTF_HINTING_MONO : TTF_HINTING_LIGHT);
+    return _fbFont[i] != NULL;
+}
+
+void GFXEngine::ReleaseFallbackFont()
+{
+    for ( int i = 0; i < 2; i++ )
+    {
+        if ( _fbFont[i] )
+            TTF_CloseFont(_fbFont[i]);
+        if ( _fbFontHi[i] )
+            TTF_CloseFont(_fbFontHi[i]);
+        _fbFont[i] = _fbFontHi[i] = NULL;
+        _fbHeight[i] = _fbHiHeight[i] = 0;
+        _fbMissing[i] = false;
+    }
+}
+
 void GFXEngine::DrawTextEntry(const ScreenText *txt)
+{
+    const int fb = (!_font.ttfFont || (txt->flag & 0x20) || txt->string.empty()) ? -1 : FallbackFor(txt->string);
+    if ( fb < 0 )
+    {
+        DrawTextEntryFont(txt);
+        return;
+    }
+    // this text with the fallback face: the same layout code, the fallback's faces in place of the UI font's
+    TTF_Font *f = _font.ttfFont, *fh = _font.ttfFontHi;
+    const int hh = _font.hiHeight;
+    const std::string face = _font.face;
+    _font.ttfFont = _fbFont[fb];
+    _font.ttfFontHi = _fbFontHi[fb];
+    _font.hiHeight = _fbHiHeight[fb];
+    _font.face = fb == 0 ? "Liberation Sans" : "Textar";
+    DrawTextEntryFont(txt);
+    _fbFontHi[fb] = _font.ttfFontHi;   // (EnsureHiFont may have opened it at the drawable's size)
+    _fbHiHeight[fb] = _font.hiHeight;
+    _font.ttfFont = f;
+    _font.ttfFontHi = fh;
+    _font.hiHeight = hh;
+    _font.face = face;
+}
+
+void GFXEngine::DrawTextEntryFont(const ScreenText *txt)
 {
     if ( _font.ttfFont )
     {
@@ -678,15 +801,28 @@ SDL_Surface *GFXEngine::HiTextStripFor(const std::string &text, const SDL_Color 
 
 void GFXEngine::AddScreenText(const std::string &string, int p1, int p2, int p3, int p4, int flag)
 {
-    ScreenText *v8 = new ScreenText;
-    v8->string = string;
+    ScreenText *v8;
+    if ( !_font.spare.empty() )
+    {
+        v8 = _font.spare.back();   // a record drawn before: its string keeps its room
+        _font.spare.pop_back();
+    }
+    else
+        v8 = new ScreenText;
+    v8->string.assign(string);
     v8->p1 = p1;
     v8->p2 = p2;
     v8->p3 = p3;
     v8->p4 = p4;
     v8->flag = flag;
 
-    _font.entries.push_back(v8);
+    if ( !_fontNodes.empty() )
+    {
+        _fontNodes.front() = v8;
+        _font.entries.splice(_font.entries.end(), _fontNodes, _fontNodes.begin());
+    }
+    else
+        _font.entries.push_back(v8);
 }
 
 void GFXEngine::DrawScreenText()
@@ -699,10 +835,14 @@ void GFXEngine::DrawScreenText()
     for ( std::list<ScreenText *>::iterator it = _font.entries.begin(); it != _font.entries.end(); it++ )
     {
         DrawTextEntry(*it);
-        delete (*it);
+        if ( _font.spare.size() < 4096 )
+            _font.spare.push_back(*it);   // reused by the next frame's texts
+        else
+            delete (*it);
     }
 
-    _font.entries.clear();
+    // the list's nodes: spliced into a kept list and taken back from it (no node allocated per text in a steady frame)
+    _fontNodes.splice(_fontNodes.end(), _font.entries);
 }
 
 void GFXEngine::initPolyEngine()
@@ -767,6 +907,7 @@ int GFXEngine::LoadFontByDescr(const std::string &fontname)
         ClearHiTextCache();
     }
     _font.hiHeight = 0;
+    ReleaseFallbackFont();
 
     _font.height = height;
     _font.face = facename;
@@ -1143,31 +1284,116 @@ static void uiBlitScaled(SDL_Surface *src, SDL_Rect *srcR, SDL_Surface *dst, SDL
 // The title picture of the Reforged menu style (src/title_picture.h): composed once, when the modern twin of
 // the 1998 title painting loads, from that twin and the classic twin at the same density. Returns the new
 // surface (RGBA) or NULL (then the baked modern picture is used). Logs the time it took.
-static SDL_Surface *uiTitleCompose(SDL_Surface *modern, const std::string &classicPath)
+static SDL_Surface *uiTitleCompose(SDL_Surface *modern, const std::string &classicPath, bool continueRows)
 {
     const uint64_t t0 = SDL_GetPerformanceCounter();
     SDL_Surface *craw = IMG_Load(classicPath.c_str());
     if ( !craw )
         return NULL;
     SDL_Surface *res = NULL;
-    SDL_Surface *m = SDL_ConvertSurfaceFormat(modern, SDL_PIXELFORMAT_RGBA32, 0);
+    SDL_Surface *m = TitlePicture::kUsesPanel ? SDL_ConvertSurfaceFormat(modern, SDL_PIXELFORMAT_RGBA32, 0) : NULL;
     SDL_Surface *c = SDL_ConvertSurfaceFormat(craw, SDL_PIXELFORMAT_RGBA32, 0);
     SDL_FreeSurface(craw);
-    if ( m && c && c->w == m->w && c->h == m->h && m->w * 3 == m->h * 4 )
+    if ( c && (!TitlePicture::kUsesPanel || m) && c->w == modern->w && c->h == modern->h && c->w * 3 == c->h * 4 )
     {
-        res = SDL_CreateRGBSurfaceWithFormat(0, m->w, m->h, 32, SDL_PIXELFORMAT_RGBA32);
+        res = SDL_CreateRGBSurfaceWithFormat(0, c->w, c->h, 32, SDL_PIXELFORMAT_RGBA32);
         if ( res )
-            TitlePicture::Compose((const uint8_t *)m->pixels, m->pitch, (const uint8_t *)c->pixels, c->pitch,
-                                  m->w, m->h, (uint8_t *)res->pixels, res->pitch);
+            TitlePicture::Compose(m ? (const uint8_t *)m->pixels : nullptr, m ? m->pitch : 0,
+                                  (const uint8_t *)c->pixels, c->pitch, c->w, c->h,
+                                  (uint8_t *)res->pixels, res->pitch, continueRows);
     }
-    else if ( m && c )
+    else if ( c )
         fmt::printf("title picture: %s is %dx%d, the modern twin %dx%d - keeping the baked picture\n",
-                    classicPath, c->w, c->h, m->w, m->h);
+                    HDTex::LogName(classicPath), c->w, c->h, modern->w, modern->h);
     if ( m ) SDL_FreeSurface(m);
     if ( c ) SDL_FreeSurface(c);
     if ( res )
-        fmt::printf("title picture: composed %dx%d in %.1f ms (once, at load)\n", res->w, res->h,
-                    (SDL_GetPerformanceCounter() - t0) * 1000.0 / SDL_GetPerformanceFrequency());
+        fmt::printf("title picture: composed %dx%d in %.1f ms (%s)\n", res->w, res->h,
+                    (SDL_GetPerformanceCounter() - t0) * 1000.0 / SDL_GetPerformanceFrequency(),
+                    TitlePicture::kUsesPanel && continueRows ? "with the CONTINUE slots" : "once, at load");
+    return res;
+}
+
+// where the composed title picture came from (to compose it again with the other slot layout)
+static std::string s_titleModernPath, s_titleClassicPath;
+
+// Desktop: a title painting (the base title, the two expansion titles: title_picture.h TitleKind) composed once per
+// bitmap (title_picture.h Desktop; the base painting with its own lights), so the 1998 button faces and captions baked
+// into it do not show between the live buttons. From the first pack painting that decodes at its folder's density, in
+// the order of the UI surface's (PickSource: ui-art4/ at 4x and more, then ui-art/), else from the original enlarged
+// to the surface's density (n = 1: the original itself). Returns the new surface (RGBA) or NULL (then drawn as before).
+// The log names the file and the density, never the folder it came from.
+static SDL_Surface *uiTitleDesktop(SDL_Surface *src, const std::string &name, bool baseLights, int n)
+{
+    const uint64_t t0 = SDL_GetPerformanceCounter();
+    if ( src->w != 640 || src->h != 480 || n < 1 )
+        return NULL;
+    const std::string &r = HDTex::UiRoot();
+    SDL_Surface *c = NULL;
+    const int pick = TitlePicture::PickSource(n, [&](const TitlePicture::Source &s, int *w, int *h) {
+        if ( c )
+        {
+            SDL_FreeSurface(c);
+            c = NULL;
+        }
+        const std::string path = r + s.dir + name;
+        if ( !HDTex::FileExists(path) )
+            return false;
+        SDL_Surface *raw = IMG_Load(path.c_str());
+        c = raw ? SDL_ConvertSurfaceFormat(raw, SDL_PIXELFORMAT_RGBA32, 0) : NULL;
+        if ( raw )
+            SDL_FreeSurface(raw);
+        if ( !c )
+        {
+            fmt::printf("title picture: %s (%dx folder) does not load - the next one is tried\n", name, s.density);
+            return false;
+        }
+        *w = c->w;
+        *h = c->h;
+        if ( !TitlePicture::SourceFits(s, c->w, c->h) )
+            fmt::printf("title picture: %s (%dx folder) is %dx%d, not %dx%d - the next one is tried\n", name, s.density,
+                        c->w, c->h, 640 * s.density, 480 * s.density);
+        return true;
+    });
+    std::string from;
+    if ( pick >= 0 )
+        from = name;
+    else
+    {
+        if ( c )
+            SDL_FreeSurface(c);
+        const int k = TitlePicture::OriginalDensity(n);
+        from = fmt::sprintf("the original painting %s, enlarged %dx", name, k);
+        SDL_Surface *o = SDL_ConvertSurfaceFormat(src, SDL_PIXELFORMAT_RGBA32, 0);
+        c = o ? SDL_CreateRGBSurfaceWithFormat(0, src->w * k, src->h * k, 32, SDL_PIXELFORMAT_RGBA32) : NULL;
+        int rc = -1;
+        if ( c && k == 1 )
+            rc = SDL_BlitSurface(o, NULL, c, NULL);
+        else if ( c )
+#if SDL_VERSION_ATLEAST(2, 0, 16)
+            rc = SDL_SoftStretchLinear(o, NULL, c, NULL);
+#else
+            rc = SDL_BlitScaled(o, NULL, c, NULL);
+#endif
+        if ( o )
+            SDL_FreeSurface(o);
+        if ( c && rc != 0 )
+        {
+            SDL_FreeSurface(c);
+            c = NULL;
+        }
+    }
+    if ( !c )
+        return NULL;
+    SDL_Surface *res = SDL_CreateRGBSurfaceWithFormat(0, c->w, c->h, 32, SDL_PIXELFORMAT_RGBA32);
+    if ( res )
+    {
+        TitlePicture::Desktop((const uint8_t *)c->pixels, c->pitch, c->w, c->h, (uint8_t *)res->pixels, res->pitch, baseLights);
+        fmt::printf("title picture: %s composed %dx%d in %.1f ms (once, at load)\n", baseLights ? "title" : "expansion title",
+                    res->w, res->h, (SDL_GetPerformanceCounter() - t0) * 1000.0 / SDL_GetPerformanceFrequency());
+        fmt::printf("ui-art: title composed from %s (%dx%d -> %dx)\n", from, src->w, src->h, res->w / src->w);
+    }
+    SDL_FreeSurface(c);
     return res;
 }
 
@@ -1179,15 +1405,51 @@ static SDL_Surface *uiTitleCompose(SDL_Surface *modern, const std::string &class
 // exact integer k = 2..6 times the original) is drawn instead, from k-scaled
 // source coordinates. Looked up once per bitmap on first draw, so level < 2
 // never opens a file. UA_UI_DUMP=1 also dumps the originals to hd-dump/ui-art/.
-static SDL_Surface *uiArtFor(ResBitmap *bm, SDL_Surface *like, int *k)
+// n: the UI surface's scale now (the title picture's density follows it).
+static SDL_Surface *uiArtFor(ResBitmap *bm, SDL_Surface *like, int *k, int n)
 {
     *k = 0;
     if ( !bm || !bm->swTex || HDTex::UiLevel() < 2 )
         return NULL;
 
-    if ( !bm->uiArtTried )
+    // a 1x UI surface (the interface scale or the backing lowered to 1x): no twins, but the desktop title paintings are
+    // still composed (at 1x), as the title's live buttons take their Reforged places (HDTex::TitlePictureOn)
+    if ( n < 2 )
+    {
+        if ( !bm->uiTitle1xTried && !TitlePicture::kUsesPanel && HDTex::TitlePictureOn() )
+        {
+            bm->uiTitle1xTried = true;
+            std::string name;
+            const int kind = TitlePicture::TitleKind(HDTex::UiFileName("art", bm->swTex), &name);
+            SDL_Surface *tl = kind != TitlePicture::TITLE_NONE && !bm->uiArt
+                            ? uiTitleDesktop(bm->swTex, name, kind == TitlePicture::TITLE_BASE, 1) : NULL;
+            SDL_Surface *cv = tl ? SDL_ConvertSurfaceFormat(tl, like->format->format, 0) : NULL;
+            if ( tl )
+                SDL_FreeSurface(tl);
+            if ( cv )
+            {
+                uint8_t am = 255;
+                SDL_BlendMode bmode = SDL_BLENDMODE_NONE;
+                SDL_GetSurfaceAlphaMod(bm->swTex, &am);
+                SDL_GetSurfaceBlendMode(bm->swTex, &bmode);
+                SDL_SetSurfaceAlphaMod(cv, am);
+                SDL_SetSurfaceBlendMode(cv, bmode);
+                bm->uiArt = cv;
+                bm->uiArtScale = 1;
+            }
+        }
+        if ( !bm->uiArt || bm->uiArtScale != 1 )
+            return NULL;
+    }
+    else if ( !bm->uiArtTried )
     {
         bm->uiArtTried = true;
+        if ( bm->uiArt && bm->uiArtScale == 1 )
+        {
+            SDL_FreeSurface(bm->uiArt);   // a 1x title from a smaller surface before: composed again at this density
+            bm->uiArt = NULL;
+            bm->uiArtScale = 0;
+        }
 
         SDL_Surface *src = bm->swTex;
         const std::string base = HDTex::UiFileName("art", src);
@@ -1201,9 +1463,33 @@ static SDL_Surface *uiArtFor(ResBitmap *bm, SDL_Surface *like, int *k)
                 IMG_SavePNG(src, dp.c_str());
         }
 
+        // the title paintings on the desktop: composed (from a pack painting or the original); the baked modern picture
+        // (base) or the original (expansions) when that fails
+        std::string name;
+        const int kind = TitlePicture::TitleKind(base, &name);
+        if ( !TitlePicture::kUsesPanel && kind != TitlePicture::TITLE_NONE && HDTex::TitlePictureOn() )
+        {
+            SDL_Surface *tl = uiTitleDesktop(src, name, kind == TitlePicture::TITLE_BASE, n);
+            SDL_Surface *cv = tl ? SDL_ConvertSurfaceFormat(tl, like->format->format, 0) : NULL;
+            if ( tl )
+                SDL_FreeSurface(tl);
+            if ( cv )
+            {
+                uint8_t am = 255;
+                SDL_BlendMode bmode = SDL_BLENDMODE_NONE;
+                SDL_GetSurfaceAlphaMod(src, &am);
+                SDL_GetSurfaceBlendMode(src, &bmode);
+                SDL_SetSurfaceAlphaMod(cv, am);
+                SDL_SetSurfaceBlendMode(cv, bmode);
+                bm->uiArt = cv;
+                bm->uiArtScale = cv->w / src->w;
+            }
+        }
+
         std::string path;
-        for ( const std::string &dir : HDTex::UiArtDirs() )
-            if ( HDTex::FileExists(dir + base) ) { path = dir + base; break; }
+        if ( !bm->uiArt )
+            for ( const std::string &dir : HDTex::UiArtDirs() )
+                if ( HDTex::FileExists(dir + base) ) { path = dir + base; break; }
         if ( !path.empty() )
         {
             SDL_Surface *raw = IMG_Load(path.c_str());
@@ -1213,19 +1499,34 @@ static SDL_Surface *uiArtFor(ResBitmap *bm, SDL_Surface *like, int *k)
                 if ( kx >= 2 && kx <= 6 && raw->w == src->w * kx && raw->h == src->h * kx )
                 {
                     SDL_Surface *cv = NULL;
+                    int artK = kx;
                     const size_t mpos = path.find("ui-modern/");
-                    if ( HDTex::TitlePictureOn() && base == "art_640x480_9782a39a.png" && mpos != std::string::npos )
+                    if ( TitlePicture::kUsesPanel && HDTex::TitlePictureOn() && base == "art_640x480_9782a39a.png" &&
+                         mpos != std::string::npos )
                     {
-                        // the classic twin at the same density: ui-modern/art4/ -> ui-art4/, ui-modern/art/ -> ui-art/
+                        // the headset's panel: the classic twin at the modern twin's density
+                        // (ui-modern/art4/ -> ui-art4/, ui-modern/art/ -> ui-art/); the desktop composed it above
                         const std::string cpath = path.substr(0, mpos) + "ui-" + path.substr(mpos + 10);
-                        SDL_Surface *tl = HDTex::FileExists(cpath) ? uiTitleCompose(raw, cpath) : NULL;
+                        const bool rows = HDTex::TitleContinueRows();
+                        SDL_Surface *tl = HDTex::FileExists(cpath) ? uiTitleCompose(raw, cpath, rows) : NULL;
                         if ( tl )
                         {
                             cv = SDL_ConvertSurfaceFormat(tl, like->format->format, 0);
                             SDL_FreeSurface(tl);
+                            if ( cv )
+                            {
+                                bm->uiTitle = true;
+                                bm->uiTitleRows = rows;
+                                s_titleModernPath = path;
+                                s_titleClassicPath = cpath;
+                                artK = cv->w / src->w;   // the classic painting's density (uiTitleCompose checked it)
+                                // which painting the title was made from, so a player's log shows it
+                                fmt::printf("ui-art: title composed from %s (%dx%d -> %dx)\n", HDTex::LogName(cpath),
+                                            src->w, src->h, artK);
+                            }
                         }
                         else
-                            fmt::printf("title picture: no classic twin %s - keeping the baked picture\n", cpath);
+                            fmt::printf("title picture: no classic twin %s - keeping the baked picture\n", HDTex::LogName(cpath));
                     }
                     if ( !cv )
                         cv = SDL_ConvertSurfaceFormat(raw, like->format->format, 0);
@@ -1238,16 +1539,41 @@ static SDL_Surface *uiArtFor(ResBitmap *bm, SDL_Surface *like, int *k)
                         SDL_SetSurfaceAlphaMod(cv, am);
                         SDL_SetSurfaceBlendMode(cv, bmode);
                         bm->uiArt = cv;
-                        bm->uiArtScale = kx;
-                        fmt::printf("ui-art: %s (%dx%d -> %dx)\n", path, src->w, src->h, kx);
+                        bm->uiArtScale = artK;
+                        fmt::printf("ui-art: %s (%dx%d -> %dx)\n", HDTex::LogName(path), src->w, src->h, kx);
                     }
                 }
                 else
                     fmt::printf("ui-art: %s IGNORED - %dx%d is not an integer multiple of %dx%d\n",
-                                path, raw->w, raw->h, src->w, src->h);
+                                HDTex::LogName(path), raw->w, raw->h, src->w, src->h);
                 SDL_FreeSurface(raw);
             }
         }
+    }
+
+    // The title picture with the other slot layout (CONTINUE shown or gone): composed again, once per change.
+    if ( TitlePicture::kUsesPanel && bm->uiArt && bm->uiTitle && bm->uiTitleRows != HDTex::TitleContinueRows() )
+    {
+        const bool rows = HDTex::TitleContinueRows();
+        bm->uiTitleRows = rows;   // also when it fails: never tried again every frame
+        SDL_Surface *raw = IMG_Load(s_titleModernPath.c_str());
+        SDL_Surface *tl = (raw && raw->w == bm->uiArt->w && raw->h == bm->uiArt->h) ? uiTitleCompose(raw, s_titleClassicPath, rows) : NULL;
+        SDL_Surface *cv = tl ? SDL_ConvertSurfaceFormat(tl, like->format->format, 0) : NULL;
+        if ( tl ) SDL_FreeSurface(tl);
+        if ( raw ) SDL_FreeSurface(raw);
+        if ( cv )
+        {
+            uint8_t am = 255;
+            SDL_BlendMode bmode = SDL_BLENDMODE_NONE;
+            SDL_GetSurfaceAlphaMod(bm->uiArt, &am);
+            SDL_GetSurfaceBlendMode(bm->uiArt, &bmode);
+            SDL_SetSurfaceAlphaMod(cv, am);
+            SDL_SetSurfaceBlendMode(cv, bmode);
+            SDL_FreeSurface(bm->uiArt);
+            bm->uiArt = cv;
+        }
+        else
+            fmt::printf("title picture: could not compose it again (%s slots); keeping the one there\n", rows ? "CONTINUE" : "eight");
     }
 
     // The game may change the alpha mod of a picture between draws (fades).
@@ -1266,8 +1592,8 @@ static SDL_Surface *uiArtFor(ResBitmap *bm, SDL_Surface *like, int *k)
 static void uiBlitArt(ResBitmap *bm, SDL_Rect *srcR, SDL_Surface *dst, SDL_Rect *dstR, int n)
 {
     int k = 0;
-    SDL_Surface *hi = ( n > 1 ) ? uiArtFor(bm, dst, &k) : NULL;
-    if ( hi && k > 1 )
+    SDL_Surface *hi = uiArtFor(bm, dst, &k, n);   // (n = 1: only a composed title, k = 1)
+    if ( hi && k >= 1 )
     {
         SDL_Rect s2 = { srcR->x * k, srcR->y * k, srcR->w * k, srcR->h * k };
         if ( s2.w == dstR->w && s2.h == dstR->h )
@@ -1731,8 +2057,12 @@ void GFXEngine::SetRenderStates(int setAll)
             glBlendFunc(newStates->SrcBlend, newStates->DstBlend);
     }
 
-#ifndef UA_GLES // texture environment is fixed-function only (a no-op error on desktop core too)
-    if (setAll || (newStates->TexBlend != _lastStates.TexBlend))
+#ifndef UA_GLES
+    // Texture environment: only for the engine's legacy draw branch (gfx.vbo = false) and only where the context
+    // has one (_texEnv, asked in Init). The shader renderer combines texture and colour in its shaders; its 4.1
+    // core context refused every call with GL_INVALID_OPERATION, several times a frame. The legacy branch on a
+    // core context (entry points missing) has no texture environment either: the calls would only fail there.
+    if (!_vbo && _texEnv && (setAll || (newStates->TexBlend != _lastStates.TexBlend)))
     {
         if (newStates->TexBlend == 0)
             glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
@@ -2671,12 +3001,10 @@ void GFXEngine::ProcessDrawSeq(const CmdStream &drawSeq, const CmdIncludes *incl
                 
                 int32_t sz = FontUA::get_u16(*curStream, &curPos);
 
-                std::string txt;
-                txt.assign((const char *)(curStream->data()) + curPos, sz);
-                
+                _textRecord.assign((const char *)(curStream->data()) + curPos, sz);   // (kept: no allocation per text)
 
                 curPos += sz + 1;
-                AddScreenText(txt, x_out_txt, y_out_txt, block_width, tile->h, flag);
+                AddScreenText(_textRecord, x_out_txt, y_out_txt, block_width, tile->h, flag);
             }
             break;
 
@@ -2886,7 +3214,7 @@ void GFXEngine::raster_func218(rstr_218_arg *arg)
     if ( n > 1 )
     {
         int k = 0;
-        SDL_Surface *hi = uiArtFor(arg->bitm_intern, Screen(), &k);
+        SDL_Surface *hi = uiArtFor(arg->bitm_intern, Screen(), &k, n);
         SDL_Surface *mk = ( hi && k > 1 ) ? uiMaskFor(arg->bitm_intern2, k) : NULL;
         if ( mk )
         {
@@ -2937,6 +3265,7 @@ void GFXEngine::BeginFrame()
 
     ClearTextLayer();
     _bdSrc.BeginFrame();   // the menus' side fill: this frame's picture is noted as it is drawn
+    _bdDrawn = false;      // ... and drawn once, at the frame's first 2D composition
     
     Common::Point scrSz = System::GetResolution();
     glViewport(0, 0, scrSz.x, scrSz.y);
@@ -3031,6 +3360,10 @@ void GFXEngine::DrawBackdrop()
     return;   // the Quest / phone: STRETCH, no bars
 #else
     if ( _layoutMission || _vrMode || AspectMode() == DisplayLayout::ASPECT_STRETCH )
+        return;
+    // once a frame: a frame composed twice (the briefing flushes its 2D layer before drawing its vehicle in 3D and
+    // its overlay) would otherwise get the full-screen fill a second time, over the map and the vehicle
+    if ( _bdDrawn )
         return;
     const int mode = BackdropMode();
     if ( mode == Backdrop::MODE_OFF )
@@ -3152,6 +3485,7 @@ void GFXEngine::DrawBackdrop()
     }
     else
         quad(0, 0, scrSz.x, scrSz.y, Backdrop::Cover(pic ? pic->w : _bdPicW, pic ? pic->h : _bdPicH, scrSz.x, scrSz.y));
+    _bdDrawn = true;
     _states = save;
     SetRenderStates(0);
     if ( !_bdLogged )
@@ -3729,7 +4063,11 @@ void GFXEngine::draw2DandFlush()
         MarkScreen(0, 0, ScreenSurface->w, ScreenSurface->h);   // software widgets: whole surface
     TimedEndFrame2D();
 
-    MaybeSaveShot();
+    // UA_SHOT_PRESENTED=1 (test runs): shots only from the frame as presented (EndFrame), never from this intermediate
+    // flush (the briefing flushes once before its 3D vehicle and its overlay are drawn)
+    static const bool presentedOnly = [] { const char *v = getenv("UA_SHOT_PRESENTED"); return v && v[0] == '1'; }();
+    if ( !presentedOnly )
+        MaybeSaveShot();
 
     RegionFrameEnd();     // retained region: keep its tiles for the next frame when nothing else touched them
     {
@@ -3742,6 +4080,17 @@ void GFXEngine::draw2DandFlush()
 
     if (_colorEffects)
         Glext::GLBindFramebuffer(GL_FRAMEBUFFER, _fbo);
+
+    // what is drawn after this flush (the briefing's 3D vehicle) goes into the frame's box as at BeginFrame: the 2D
+    // tail (the side fill, the 2D layer) left the whole drawable as the viewport. Desktop only (VR sets its own per eye)
+#ifndef __ANDROID__
+    if ( !_vrMode )
+    {
+        int vp[4];
+        FrameViewport(vp);
+        glViewport(vp[0], vp[1], vp[2], vp[3]);
+    }
+#endif
 }
 
 void GFXEngine::matrixAspectCorrection(mat3x3 &inout, bool invert)
@@ -3976,13 +4325,16 @@ void GFXEngine::fpsLimitter(int value, bool exact)
     if ( value == 60 && !exact && !getenv("UA_MAXFPS") )
         value = -1;
     FpsCapFollowsDisplay = value < 0;
-    if ( value < 0 )
     {
         SDL_DisplayMode dm;
         int disp = 0;
         if ( SDL_Window *w = SDL_GL_GetCurrentWindow() )
             disp = std::max(0, SDL_GetWindowDisplayIndex(w));
-        const int refresh = (SDL_GetCurrentDisplayMode(disp, &dm) == 0 && dm.refresh_rate > 0) ? dm.refresh_rate : 60;
+        FpsScreenHz = (SDL_GetCurrentDisplayMode(disp, &dm) == 0 && dm.refresh_rate > 0) ? dm.refresh_rate : 0;
+    }
+    if ( value < 0 )
+    {
+        const int refresh = FpsScreenHz ? (int)FpsScreenHz : 60;
         // With vsync the swap paces the frames; the cap sits one above the refresh rate as a
         // backstop. Displays report whole Hz (Windows says 59 for 59.94 Hz, 143 for 143.98):
         // a cap exactly at that number would fall just below the real refresh and drop a
@@ -4173,7 +4525,24 @@ void GFXEngine::DisplayChanged()
     // The window moved to another display: a cap that follows the refresh rate follows it there.
     if ( FpsCapFollowsDisplay && !_vrMode && !GfxSettings::BenchRunning() )
         fpsLimitter(-1);
+    else
+    {
+        SDL_DisplayMode dm;
+        FpsScreenHz = (SDL_GetCurrentDisplayMode(std::max(0, System::WindowDisplay()), &dm) == 0 && dm.refresh_rate > 0) ? dm.refresh_rate : 0;
+    }
 #endif
+}
+
+// The rate the frames are held to: the frame cap, or with screen sync in effect (a visible window) the screen's
+// refresh rate (+1, as the cap that follows it), whichever is lower; 0 = nothing holds them (frame_rate.h RateMode).
+uint32_t GFXEngine::PacedHz() const
+{
+    uint32_t hz = FpsMaxHz;
+#ifndef __ANDROID__
+    if ( _syncInEffect != ScreenSync::OFF && !System::WindowHidden() && FpsScreenHz && (!hz || FpsScreenHz + 1 < hz) )
+        hz = FpsScreenHz + 1;
+#endif
+    return hz;
 }
 
 
@@ -4594,6 +4963,43 @@ void GFXEngine::Init()
         _maxAniso = (hwMax > 0.0f) ? std::min<float>(wantAniso, hwMax) : 0.0f;
     }
 
+#ifndef UA_GLES
+    // The texture environment exists only on a compatibility or legacy context. A core profile (the shader
+    // renderer's 4.1 request) or a forward-compatible one refuses it; the engine's legacy draw branch can still run
+    // on such a context when the entry points could not be loaded, so the context itself is asked, once.
+    {
+#ifndef GL_CONTEXT_PROFILE_MASK
+#define GL_CONTEXT_PROFILE_MASK 0x9126
+#endif
+#ifndef GL_CONTEXT_CORE_PROFILE_BIT
+#define GL_CONTEXT_CORE_PROFILE_BIT 0x00000001
+#endif
+#ifndef GL_CONTEXT_FLAGS
+#define GL_CONTEXT_FLAGS 0x821E
+#endif
+#ifndef GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT
+#define GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT 0x00000001
+#endif
+        while ( glGetError() != GL_NO_ERROR ) {}
+        const char *ver = (const char *)glGetString(GL_VERSION);
+        int major = 0, minor = 0;
+        if ( ver )
+            sscanf(ver, "%d.%d", &major, &minor);
+        GLint mask = 0, flags = 0;
+        if ( major > 3 || (major == 3 && minor >= 2) )
+            glGetIntegerv(GL_CONTEXT_PROFILE_MASK, &mask);
+        if ( major >= 3 )
+            glGetIntegerv(GL_CONTEXT_FLAGS, &flags);
+        while ( glGetError() != GL_NO_ERROR ) {}
+        _texEnv = !(mask & GL_CONTEXT_CORE_PROFILE_BIT) && !(flags & GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT);
+        // OpenGL 3.1 removed the fixed-function state; only GL_ARB_compatibility brings it back
+        if ( major == 3 && minor == 1 && !SDL_GL_ExtensionSupported("GL_ARB_compatibility") )
+            _texEnv = false;
+        printf("gfx: context %d.%d%s; texture environment %s\n", major, minor,
+               (mask & GL_CONTEXT_CORE_PROFILE_BIT) ? " core" : "", _texEnv ? "available" : "not available");
+    }
+#endif
+
     printf("gfx: mipmaps=%d anisotropy=%.0f msaa=%d\n",
            (int)_mipMaps, _maxAniso, System::IniConf::GfxMSAA.Get<int32_t>());
 #ifdef UA_TEST_HOOKS
@@ -4821,6 +5227,7 @@ void GFXEngine::Deinit()
         ClearHiTextCache();
     }
     _font.hiHeight = 0;
+    ReleaseFallbackFont();
 
     if (ScreenSurface)
         SDL_FreeSurface(ScreenSurface);
@@ -5188,7 +5595,7 @@ bool GFXEngine::SetResolution(const Common::Point &res, bool windowed, bool miss
 
     GfxSelectedMode = picked;
     
-    FSMgr::FileHandle *fil = uaOpenFileAlloc("env/vid.def", "w");
+    FSMgr::FileHandle *fil = ModeFileKept() ? NULL : uaOpenFileAlloc("env/vid.def", "w");
     if ( fil )
     {
         if (picked.windowed)
@@ -6269,13 +6676,13 @@ void GFXEngine::AttachUiSheet(TileMap *tileset, const std::string &sheetName)
             {
                 hi = uiFromPackPng(raw, src, key);
                 if ( hi )
-                    fmt::printf("ui-hd: %s (%dx%d -> %dx%d)\n", path,
+                    fmt::printf("ui-hd: %s (%dx%d -> %dx%d)\n", HDTex::LogName(path),
                                 src->w, src->h, hi->w, hi->h);
             }
             else
             {
                 fmt::printf("ui-hd: %s IGNORED - %dx%d is not %dx sheet %dx%d\n",
-                            path, raw->w, raw->h, n, src->w, src->h);
+                            HDTex::LogName(path), raw->w, raw->h, n, src->w, src->h);
             }
             SDL_FreeSurface(raw);
         }
@@ -11019,9 +11426,11 @@ int GFXEngine::AspectMode()
 #ifdef __ANDROID__
     return _aspectMode == DisplayLayout::ASPECT_AUTO ? (int)DisplayLayout::ASPECT_STRETCH : _aspectMode;   // as in 22868e5
 #endif
-    // AUTO (not chosen): STRETCH, but the menus keep their shape on a screen wider than 16:9
+    // AUTO (not chosen): STRETCH, but the menus keep their shape on a screen wider than 16:9, and in the Reforged
+    // look this run started with on any screen wider than 4:3 (TV mode too: the box sits inside the safe area)
     const Common::Point drw = System::GetResolution();
-    return DisplayLayout::EffectiveAspect(_aspectMode, DisplayLayout::Size(drw.x, drw.y), _layoutMission);
+    return DisplayLayout::EffectiveAspect(_aspectMode, DisplayLayout::Size(drw.x, drw.y), _layoutMission,
+                                          !_layoutMission && GfxSettings::StartLookReforged());
 }
 
 int GFXEngine::UiSizeSetting()

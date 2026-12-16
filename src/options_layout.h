@@ -1,30 +1,38 @@
 #ifndef OPTIONS_LAYOUT_H_INCLUDED
 #define OPTIONS_LAYOUT_H_INCLUDED
 
-// The Options page (desktop, flat) and its "Display and compatibility" page: where every
-// control sits. Header only, no game or SDL headers, so tests/options_layout_test.cpp can
-// check that nothing overlaps, nothing sits below the OK / Cancel / Help row and every
-// control of the page is placed exactly once.
+// The Options pages (desktop, flat): where every control sits. Header only, no game or SDL headers, so
+// tests/options_layout_test.cpp can check that nothing overlaps, nothing sits below the OK / Cancel / Help row and
+// every control is placed exactly once.
 //
-// Both pages are the same button set (yw.cpp CreateVideoControls builds every control
-// once, with the ids and click codes it always had); a page shows its own controls and
-// hides the others, so every control keeps its setting, its OK / Cancel handling and its
-// restart prompt exactly as before. The VR page keeps its own layout (none of this runs there).
+// Every page is the same button set (yw.cpp CreateVideoControls builds every control once, with the ids and click
+// codes it always had); a page shows its own controls and hides the others, so every control keeps its setting,
+// its OK / Cancel handling and its restart prompt exactly as before. The VR page keeps its own layout (none of this
+// runs there). What each row is and does (caption, hint, value, when it applies, keyboard and controller focus) is
+// in src/options_pages.h.
 //
-// Options (top to bottom): the title and one help line; LOOK | QUALITY; Display
-// Resolution with TV MODE and Windowed Mode under it; the full-width ADVANCED button; Sound (volumes,
-// music, speakers); Game (explosions, enemy indicators, wall signatures, frame rate, Enemy
-// commanders with its help line, beginner tips beside the frame rate; Reset tips right of
-// the Game heading); usage stats | REPORT A BUG; OK / Cancel / Help.
+// Options (top to bottom): the title and one help line; LOOK | QUALITY; Display Resolution with TV MODE and
+// Windowed Mode under it; the full-width ADVANCED button; SOUND | GAME (the two pages below); rows 7-15 free;
+// usage stats | REPORT A BUG; OK / Cancel / Help.
+// Sound: its title; Sound volume, Music volume, Music | Swap left and right; rows 5-15 free; Back.
+// Game: its title with Reset tips at its right; explosions; enemy indicators | wall signatures; frame rate |
+// beginner tips; Enemy commanders with its help line; rows 7-15 free; Back.
+// OK on the Options page applies what was changed on any page (Back only goes back, as on the Display page).
 // Display and compatibility (opened from the ADVANCED page): the graphics device, the
 // 1998 renderer's switches, fullscreen movies, Aspect | Interface size, High-DPI | Screen sync, Frame rate
 // limit, In background, Monitor (two displays or more), Edit tuning file (src/aituning.h); Back.
+//
+// Adding a row to the Sound, Game or Options page: one line in src/options_pages.h kRows (the recipe is there); it
+// takes a free row below (kFreeRows) and ids from that page's spare block, and places its own controls.
 
 #include <cstddef>
 
 namespace OptionsLayout
 {
-enum Page { PAGE_MAIN = 0, PAGE_DISPLAY = 1, PAGE_NONE = 2 };
+// PAGE_NONE keeps its number (2): optionsPage is an int, test hooks print it
+// PAGE_ADVANCED is the ADVANCED page: a button set of its own (gfxadv_button), opened from ADVANCED; kItems never uses it
+enum Page { PAGE_MAIN = 0, PAGE_DISPLAY = 1, PAGE_NONE = 2, PAGE_SOUND = 3, PAGE_GAME = 4, PAGE_ADVANCED = 5 };
+static const int PAGE_COUNT = 6;
 
 // how a control is sized on its row
 enum Kind
@@ -94,7 +102,9 @@ enum Id
     ID_SYNC = 1295,                              // SCREEN SYNC: ON / OFF (code = id; desktop flat builds, src/screen_sync.h)
     ID_FPSLIMIT = 1296,                          // FRAME RATE LIMIT (code = id; desktop flat builds, src/frame_limit.h)
     ID_BACKGROUND = 1297,                        // IN BACKGROUND (code = id; desktop flat builds, src/background_mode.h)
-    ID_MONITOR = 1298                            // MONITOR (code = id; desktop flat builds, two displays or more, src/monitor_choice.h)
+    ID_MONITOR = 1298,                           // MONITOR (code = id; desktop flat builds, two displays or more, src/monitor_choice.h)
+    // the Sound and Game pages (click code = id): their buttons on the Options page, their Back buttons
+    ID_TOSOUND = 1310, ID_TOGAME = 1311, ID_SOUNDBACK = 1312, ID_GAMEBACK = 1313
 };
 static const int CODE_SHOWFPS_ON = 1280;
 static const int CODE_SHOWFPS_OFF = 1281;
@@ -105,6 +115,27 @@ static const int CODE_SYNC = ID_SYNC;
 static const int CODE_FPSLIMIT = ID_FPSLIMIT;
 static const int CODE_BACKGROUND = ID_BACKGROUND;
 static const int CODE_MONITOR = ID_MONITOR;
+static const int CODE_TOSOUND = ID_TOSOUND;
+static const int CODE_TOGAME = ID_TOGAME;
+static const int CODE_SOUNDBACK = ID_SOUNDBACK;
+static const int CODE_GAMEBACK = ID_GAMEBACK;
+
+// Room for the next rows: on each page the rows nobody uses (top to bottom) and a block of button ids (and click
+// codes, code = id) nobody uses, for a new row's controls. 1314-1319 stay free for more page buttons.
+struct FreeRows
+{
+    int page;
+    int first, last;          // rows first..last are empty on the page
+    int firstId, lastId;      // spare button ids / click codes
+};
+static const FreeRows kFreeRows[] = {
+    {PAGE_MAIN,  7, 15, 1340, 1349},
+    {PAGE_SOUND, 5, 15, 1320, 1329},
+    {PAGE_GAME, 11, 16, 1352, 1359},  // row 7 (ids 1330-1331): Help stuck aircraft; rows 8-9 and ids 1332-1337: the
+                                      // co-op rows; row 10: Show pings (1338-1339), Turn the Host Station (1350-1351)
+                                      // (options_pages.h). Row 16 still ends above the stats row at 640x480
+};
+static const size_t kFreeRowsCount = sizeof(kFreeRows) / sizeof(kFreeRows[0]);
 
 // codes of the page buttons (click = up code; same as the ids)
 static const int CODE_TOGFX = ID_TOGFX;
@@ -126,41 +157,45 @@ static const Item kItems[] = {
     {ID_WINDOWED,     PAGE_MAIN, 4,  K_BOX, 2},
     {ID_CAP_WINDOWED, PAGE_MAIN, 4,  K_BOXCAP, 2},
     {ID_ADVANCED,     PAGE_MAIN, 5,  K_FULL, 0},
-    {ID_SOUNDHEAD,    PAGE_MAIN, 6,  K_TEXT, 0},
-    {ID_CAP_VOL,      PAGE_MAIN, 7,  K_SLIDLAB, 0},
-    {ID_VOL,          PAGE_MAIN, 7,  K_SLIDER, 0},
-    {ID_VOLVAL,       PAGE_MAIN, 7,  K_SLIDVAL, 0},
-    {ID_CAP_MVOL,     PAGE_MAIN, 8,  K_SLIDLAB, 0},
-    {ID_MVOL,         PAGE_MAIN, 8,  K_SLIDER, 0},
-    {ID_MVOLVAL,      PAGE_MAIN, 8,  K_SLIDVAL, 0},
-    {ID_MUSIC,        PAGE_MAIN, 9,  K_BOX, 0},
-    {ID_CAP_MUSIC,    PAGE_MAIN, 9,  K_BOXCAP, 0},
-    {ID_STEREO,       PAGE_MAIN, 9,  K_BOX, 1},
-    {ID_CAP_STEREO,   PAGE_MAIN, 9,  K_BOXCAP, 1},
-    // Game: two rows more than before (Enemy commanders + its help line). The page has 17 rows at
-    // 640x480 with the largest font: its one free row is the gap above the stats row (the help line
-    // right on that row read as its caption), so the groups follow each other, their headings set apart
-    {ID_GAMEHEAD,     PAGE_MAIN, 10, K_TITLE, 0},  // "Game", with Reset tips at its right
-    {ID_TIPSRESET,    PAGE_MAIN, 10, K_TITLEBTN, 0},
-    {ID_CAP_FX,       PAGE_MAIN, 11, K_SLIDLAB, 0},
-    {ID_FX,           PAGE_MAIN, 11, K_SLIDER, 0},
-    {ID_FXVAL,        PAGE_MAIN, 11, K_SLIDVAL, 0},
-    {ID_ENEMYIND,     PAGE_MAIN, 12, K_BOX, 0},
-    {ID_CAP_ENEMYIND, PAGE_MAIN, 12, K_BOXCAP, 0},
-    {ID_WALLSIG,      PAGE_MAIN, 12, K_BOX, 1},
-    {ID_CAP_WALLSIG,  PAGE_MAIN, 12, K_BOXCAP, 1},
-    {ID_SHOWFPS,      PAGE_MAIN, 13, K_BOX, 0},
-    {ID_CAP_SHOWFPS,  PAGE_MAIN, 13, K_BOXCAP, 0},
-    {ID_TIPS,         PAGE_MAIN, 13, K_BOX, 1},     // Beginner tips (per profile: SAVE/<profile>/tips.txt)
-    {ID_CAP_TIPS,     PAGE_MAIN, 13, K_BOXCAP, 1},
-    {ID_CAP_CMDR,     PAGE_MAIN, 14, K_LABEL, 0},   // "Enemy commanders:" | 1998 / Smarter / Custom (tuning file)
-    {ID_CMDR,         PAGE_MAIN, 14, K_VALUE, 0},
-    {ID_CMDR_HELP,    PAGE_MAIN, 15, K_TEXT, 0},    // what it changes; single player only
+    {ID_TOSOUND,      PAGE_MAIN, 6,  K_HALF, 0},   // SOUND: opens the Sound page
+    {ID_TOGAME,       PAGE_MAIN, 6,  K_HALF, 1},   // GAME: opens the Game page
+    // rows 7-15: free (kFreeRows)
     {ID_STATS,        PAGE_MAIN, ROW_BOTTOM, K_HALF, 0},
     {ID_BUG,          PAGE_MAIN, ROW_BOTTOM, K_HALF, 1},
     {ID_OK,           PAGE_MAIN, ROW_OK, K_FULL, 0},   // the OK / Cancel / Help row keeps its own places
     {ID_CANCEL,       PAGE_MAIN, ROW_OK, K_FULL, 0},
     {ID_HELP,         PAGE_MAIN, ROW_OK, K_FULL, 0},
+    // Sound (rows 5-15 free)
+    {ID_SOUNDHEAD,    PAGE_SOUND, 0, K_TEXT, 0},
+    {ID_CAP_VOL,      PAGE_SOUND, 2, K_SLIDLAB, 0},
+    {ID_VOL,          PAGE_SOUND, 2, K_SLIDER, 0},
+    {ID_VOLVAL,       PAGE_SOUND, 2, K_SLIDVAL, 0},
+    {ID_CAP_MVOL,     PAGE_SOUND, 3, K_SLIDLAB, 0},
+    {ID_MVOL,         PAGE_SOUND, 3, K_SLIDER, 0},
+    {ID_MVOLVAL,      PAGE_SOUND, 3, K_SLIDVAL, 0},
+    {ID_MUSIC,        PAGE_SOUND, 4, K_BOX, 0},
+    {ID_CAP_MUSIC,    PAGE_SOUND, 4, K_BOXCAP, 0},
+    {ID_STEREO,       PAGE_SOUND, 4, K_BOX, 1},
+    {ID_CAP_STEREO,   PAGE_SOUND, 4, K_BOXCAP, 1},
+    {ID_SOUNDBACK,    PAGE_SOUND, ROW_OK, K_HALF, 1},
+    // Game (row 7: Help stuck aircraft, a row built in options_pages.h; rows 8-15 free)
+    {ID_GAMEHEAD,     PAGE_GAME, 0, K_TITLE, 0},    // "Game", with Reset tips at its right
+    {ID_TIPSRESET,    PAGE_GAME, 0, K_TITLEBTN, 0},
+    {ID_CAP_FX,       PAGE_GAME, 2, K_SLIDLAB, 0},
+    {ID_FX,           PAGE_GAME, 2, K_SLIDER, 0},
+    {ID_FXVAL,        PAGE_GAME, 2, K_SLIDVAL, 0},
+    {ID_ENEMYIND,     PAGE_GAME, 3, K_BOX, 0},
+    {ID_CAP_ENEMYIND, PAGE_GAME, 3, K_BOXCAP, 0},
+    {ID_WALLSIG,      PAGE_GAME, 3, K_BOX, 1},
+    {ID_CAP_WALLSIG,  PAGE_GAME, 3, K_BOXCAP, 1},
+    {ID_SHOWFPS,      PAGE_GAME, 4, K_BOX, 0},
+    {ID_CAP_SHOWFPS,  PAGE_GAME, 4, K_BOXCAP, 0},
+    {ID_TIPS,         PAGE_GAME, 4, K_BOX, 1},      // Beginner tips (per profile: SAVE/<profile>/tips.txt)
+    {ID_CAP_TIPS,     PAGE_GAME, 4, K_BOXCAP, 1},
+    {ID_CAP_CMDR,     PAGE_GAME, 5, K_LABEL, 0},    // "Enemy commanders:" | 1998 / Smarter / Custom (tuning file)
+    {ID_CMDR,         PAGE_GAME, 5, K_VALUE, 0},
+    {ID_CMDR_HELP,    PAGE_GAME, 6, K_TEXT, 0},     // what it changes; single player only
+    {ID_GAMEBACK,     PAGE_GAME, ROW_OK, K_HALF, 1},
     // Display and compatibility
     {ID_DISPTITLE,    PAGE_DISPLAY, 0, K_TITLE, 0},
     {ID_TOGFX,        PAGE_DISPLAY, 0, K_TITLEBTN, 0},

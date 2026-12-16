@@ -38,6 +38,7 @@ const char *StageName(WriteStage s)
     case WS_WRITE: return "writing failed (disk full?)";
     case WS_SYNC: return "flushing to disk failed (disk full?)";
     case WS_RENAME: return "putting the new file in place failed (file in use?)";
+    case WS_VERIFY: return "the new file did not read back as written";
     }
     return "?";
 }
@@ -66,6 +67,18 @@ WriteResult WriteSaveEx(const std::string &path, const std::string &data)
 }
 
 WriteResult WriteSaveEx(const std::string &path, const std::string &data, bool privateFile)
+{
+    return WriteSaveEx(path, data, privateFile, nullptr);
+}
+
+#if !SS_WIN
+// the process's file creation mask, read once while the program starts (one thread): umask() cannot be read without
+// setting it, and a save written off the main thread must not change it while other threads create files
+static const mode_t s_startUmask = []() { const mode_t u = umask(0); umask(u); return u; }();
+#endif
+
+WriteResult WriteSaveEx(const std::string &path, const std::string &data, bool privateFile,
+                        const std::function<bool(const std::string &tmpPath)> &verify)
 {
     WriteResult r;
     if ( path.empty() || data.empty() )
@@ -125,11 +138,7 @@ WriteResult WriteSaveEx(const std::string &path, const std::string &data, bool p
     else if ( haveMode )
         m = tst.st_mode & 07777;
     else
-    {
-        const mode_t um = umask(0);
-        umask(um);
-        m = 0666 & ~um;
-    }
+        m = 0666 & ~s_startUmask;
     fchmod(fd, m);
     FILE *f = fdopen(fd, "wb");
     if ( !f )
@@ -170,6 +179,14 @@ WriteResult WriteSaveEx(const std::string &path, const std::string &data, bool p
     {
         r.stage = WS_SYNC;
         r.err = syncErr ? syncErr : (errno ? errno : EIO);
+        remove(tmp.c_str());
+        return r;
+    }
+    // the caller's check of the synced file, before anything is replaced
+    if ( verify && !verify(tmp) )
+    {
+        r.stage = WS_VERIFY;
+        r.err = EIO;
         remove(tmp.c_str());
         return r;
     }
@@ -222,6 +239,63 @@ bool IsSaveFileName(const std::string &name)
     for (char &c : ext)
         c = (char)tolower((unsigned char)c);
     return ext == ".sgm" || ext == ".rst" || ext == ".fin" || ext == ".def";
+}
+
+RemoveCheck CheckRemovable(const std::string &diskPath, const std::string &name)
+{
+    const size_t slash = diskPath.find_last_of(SS_WIN ? "/\\" : "/");
+    const std::string own = slash == std::string::npos ? diskPath : diskPath.substr(slash + 1);
+    if ( name.empty() || own.size() != name.size() )
+        return RC_OTHER_NAME;
+    for ( size_t i = 0; i < own.size(); i++ )
+        if ( tolower((unsigned char)own[i]) != tolower((unsigned char)name[i]) )
+            return RC_OTHER_NAME;
+#if SS_WIN
+    const DWORD a = GetFileAttributesA(diskPath.c_str());
+    if ( a == INVALID_FILE_ATTRIBUTES )
+        return RC_MISSING;
+    if ( a & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE) )
+        return RC_NOT_FILE;
+#else
+    struct stat st;
+    if ( lstat(diskPath.c_str(), &st) != 0 )
+        return RC_MISSING;
+    if ( !S_ISREG(st.st_mode) )
+        return RC_NOT_FILE;
+#endif
+    return RC_OK;
+}
+
+const char *RemoveCheckName(RemoveCheck c)
+{
+    switch ( c )
+    {
+    case RC_OK: return "ok";
+    case RC_MISSING: return "not there";
+    case RC_NOT_FILE: return "not a plain file";
+    case RC_OTHER_NAME: return "another name";
+    }
+    return "?";
+}
+
+bool RemoveThen(const std::function<bool()> &remove, const std::function<void()> &afterRemoved)
+{
+    if ( !remove() )
+        return false;
+    if ( afterRemoved )
+        afterRemoved();
+    return true;
+}
+
+DeleteKeyStep DeleteKey(int asked, int level, bool deleteKey, bool repeat, bool otherKey)
+{
+    if ( deleteKey && repeat )
+        return DK_NONE;
+    if ( deleteKey && level > 0 )
+        return asked == level ? DK_DELETE : DK_ASK;
+    if ( asked && (deleteKey || otherKey) )
+        return DK_GIVE_UP;
+    return DK_NONE;
 }
 
 std::string TextModeBytes(const std::string &text, bool windows)

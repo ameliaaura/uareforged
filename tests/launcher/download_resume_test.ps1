@@ -172,7 +172,8 @@ $p0 = -1; foreach ($l in $script:STATUS) { if ($l -match '^(\d+)\tDownloading') 
 $st = @($srv.Log.ToArray() | Where-Object { $_ -match '^ok game\.zip range=([1-9]\d*) ' } | ForEach-Object { [long]$Matches[1] })
 if ($rc -eq 130 -and $h -gt 0 -and (LogHas 'cancel' 'carrying on from') -and $st -contains $h -and (Sha (Got 'cancel' 'game.zip')) -eq $GSUM) { Ok "Cancel: partial download kept ($h bytes), the next run carried on from there, file right" } else { Bad "Cancel ($rc, $h)" "$T\cancel.log" }
 if ($p0 -gt 0 -and $p0 -ge [int]($h * 90 / 3000000)) { Ok "progress after the restart starts at $p0 % (not 0 %)" } else { Bad "progress after the restart starts at $p0 %" }
-# 11. the launcher process killed half way, started again
+# 11. the launcher process killed half way (TerminateProcess, as Task Manager does), started again: its curl stops with
+# it (the job object), the partial download stays as it was, the next start carries on from it
 $kid = "$T\kid.ps1"
 [IO.File]::WriteAllText($kid, @"
 `$script:HERE = '$HERE'; `$script:SUPPORT = '$T\sup-kill'; `$script:LOG = '$T\kill-kid.log'; `$script:INST = '$T'; `$script:ICON = `$null
@@ -184,9 +185,15 @@ if (Dl-Precheck '$U/slow/game.zip' 0 0 3000000) { [void](Dl-Fetch '$U/slow/game.
 $kp = Microsoft.PowerShell.Management\Start-Process powershell.exe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $kid) -WindowStyle Hidden -PassThru
 for ($i = 0; $i -lt 150 -and (Size (Part 'kill' 'game.zip')) -lt 600000; $i++) { Start-Sleep -Milliseconds 100 }
 Microsoft.PowerShell.Management\Stop-Process -Id $kp.Id -Force
-Get-CimInstance Win32_Process -Filter "Name = 'curl.exe'" | Where-Object { $_.CommandLine -like "*$U/slow/game.zip*" } | ForEach-Object { Microsoft.PowerShell.Management\Stop-Process -Id $_.ProcessId -Force }
-Start-Sleep -Milliseconds 500
-$h = Size (Part 'kill' 'game.zip')
+$kp.WaitForExit(5000) | Out-Null
+function Kid-Curls { return @(Get-CimInstance Win32_Process -Filter "Name = 'curl.exe'" | Where-Object { $_.CommandLine -like "*$U/slow/game.zip*" }) }
+for ($i = 0; $i -lt 20 -and @(Kid-Curls).Count -gt 0; $i++) { Start-Sleep -Milliseconds 100 }
+$left = @(Kid-Curls)
+$h1 = Size (Part 'kill' 'game.zip'); Start-Sleep -Milliseconds 1000; $h = Size (Part 'kill' 'game.zip')
+if ($left.Count -eq 0 -and $h1 -gt 0 -and $h1 -eq $h) { Ok "launcher killed half way: its curl stopped with it, partial kept at $h bytes" }
+else { Bad "launcher killed half way: $($left.Count) curl left, partial $h1 -> $h" "$T\kill-kid.log" }
+$left | ForEach-Object { Microsoft.PowerShell.Management\Stop-Process -Id $_.ProcessId -Force }   # (so a failure here does not spoil the cases after it)
+Start-Sleep -Milliseconds 300; $h = Size (Part 'kill' 'game.zip')
 [void](Fetch 'kill' "$U/ok/game.zip" 'game.zip' 3000000 $GSUM)
 $st = @($srv.Log.ToArray() | Where-Object { $_ -match '^ok game\.zip range=([1-9]\d*) ' } | ForEach-Object { [long]$Matches[1] })
 if ($h -gt 0 -and $st -contains $h -and (Sha (Got 'kill' 'game.zip')) -eq $GSUM) { Ok "launcher killed half way: the next start carried on ($h bytes), file right" } else { Bad "killed launcher ($h)" "$T\kill.log" }

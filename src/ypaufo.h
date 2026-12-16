@@ -39,6 +39,9 @@ public:
     virtual void setUFO_togo(int);
 
     virtual int getUFO_togo();
+    virtual float UnstickHeadingError(float gx, float gz) const override;
+    virtual void UnstickTurnToGoal(float gx, float gz) override;
+    bool UnstickUfoStep(int frameTime);
 
     //Data
     static constexpr const char * __ClassName = "ypaufo.class";
