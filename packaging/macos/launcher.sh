@@ -79,15 +79,42 @@ fail() { alert "$1"; exit 1; }
 
 [ "$(uname -m)" = arm64 ] || fail "This build needs a Mac with Apple Silicon (M1 or later). Intel Macs are not supported."
 mkdir -p "$RUN" || fail "UA Reforged could not create its folder in your Library. Check that your disk is not full."
+# a launcher.log past half its cap (64 MB: engine_run_loop in downloads.sh stops writing there) is kept once as
+# launcher.old.log: every launch starts with at least half the cap for its own lines (its start-up diagnostics too)
+[ -f "$LOG" ] && [ "$(wc -c < "$LOG" | tr -d ' ')" -gt "$(( ${UA_LOG_CAP:-67108864} / 2 ))" ] && mv -f "$LOG" "$SUPPORT/launcher.old.log"
 exec >>"$LOG" 2>&1
 echo "=== $(date '+%Y-%m-%d %H:%M:%S') launch from $CONTENTS"
 
 # the Option key held while opening the app, or --quest: offer "Install on my Quest" this time
 QUEST_ASKED=0
 ARGS=()
-for a in "$@"; do if [ "$a" = --quest ]; then QUEST_ASKED=1; else ARGS+=("$a"); fi; done
+# -joinlink <link> (a clicked join link, from the link helper) ends the options: it and everything after it go to the
+# engine as they are, never read here (the engine checks the link, src/join_link.h)
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -joinlink) ARGS+=("$@"); break ;;
+        --quest) QUEST_ASKED=1 ;;
+        *) ARGS+=("$1") ;;
+    esac
+    shift
+done
 set -- ${ARGS[@]+"${ARGS[@]}"}
 [ "$(/usr/bin/osascript -l JavaScript -e 'ObjC.import("AppKit"); ($.NSEvent.modifierFlags & 524288) ? "1" : "0"' 2>/dev/null)" = 1 ] && QUEST_ASKED=1
+
+# join links (uareforged://join/<code>, from the site's join page) open the small helper inside this app
+# (Contents/Helpers/UA Reforged Link.app), which starts the game with the link. macOS learns about the helper here, once
+# per app version and place (not from a temporary copy macOS runs a downloaded app from: that place goes away).
+link_helper_register() {
+    local h="$CONTENTS/Helpers/UA Reforged Link.app" mark="$SUPPORT/link-helper.txt" want
+    [ -d "$h" ] || return 0
+    case "$CONTENTS" in */AppTranslocation/*) echo "join links: not registered (the app runs from a temporary copy)"; return 0 ;; esac
+    want="$(/usr/bin/defaults read "$CONTENTS/Info" CFBundleShortVersionString 2>/dev/null) $h"
+    [ -f "$mark" ] && [ "$(cat "$mark")" = "$want" ] && return 0
+    if /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$h" >/dev/null 2>&1; then
+        printf '%s\n' "$want" > "$mark"; echo "join links: helper registered"
+    else echo "join links: the helper could not be registered"; fi
+}
+[ -n "${UA_LINK_REGISTER_OFF:-}" ] || link_helper_register
 
 is_game_dir() { [ -d "$1/DATA" ] && [ -d "$1/LEVELS" ]; }
 

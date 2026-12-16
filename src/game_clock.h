@@ -47,6 +47,8 @@ uint32_t FrameTicks(State &st, uint32_t measured, Mode mode);
 Mode CurrentMode();                 // from UA_GAME_CLOCK (unset = fixed rate)
 uint32_t FrameTicks(uint32_t measured);
 void Reset();                       // a new mission / shell start: drop the carry
+State Current();                    // the process-wide carry (test runs line a later mission up with the first)
+void Set(const State &st);
 
 // Whole seconds to SHOW for a span of game ticks (mission time, overall time, the
 // play time in the save list). With the fixed-rate clock a real second is exactly

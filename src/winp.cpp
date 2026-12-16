@@ -1,3 +1,4 @@
+#include <array>
 #include <inttypes.h>
 #include <cstdlib>
 #include <cstring>
@@ -5,12 +6,15 @@
 #include "nucleas.h"
 #include "system/inpt.h"
 #include "winp.h"
+#include "look_logic.h"
 #include "utils.h"
 #include "log.h"
 #include "gui/widget.h"
 #include "usage_stats.h"
 #include "pad_remap.h"
 #include "pad_script.h"
+#include "invite_code.h"
+#include "campaign_mask.h"
 #ifndef __ANDROID__
 #include <cmath>
 #include "joy_devices.h"
@@ -64,11 +68,15 @@ bool                 NC_STACK_winp::_padThrottle = false;
 
 // Pad button remapping (src/pad_remap.h): the actions the last poll gave, and what the CONTROLLER BUTTONS page has not read yet.
 static PadRemap::Output s_padOut;
+static NC_STACK_winp::TextSinkFn s_textSink = NULL;
+static NC_STACK_winp::KeySinkFn s_keySink = NULL;   // a co-op chat field's key presses in event order (SetKeySink) // a co-op chat field's whole-text input (SetTextSink)
+static CampaignUI::PointerPresence s_pointer;   // the pointer is in the window, not in a bar of a boxed menu (PointerInside)
 static uint32_t s_padEdges = 0;      // down edges since the page last read them (bit = button, 23/24 = left stick up/down)
 static int s_padVehicle = 0;        // PadRemap::Vehicle the player sits in (SetPadVehicle), 0 = the 1998 stick mapping
 static uint32_t s_padHeldMask = 0;   // buttons held now (same bits)
 static bool     s_padPage = false;   // the page is open: no button does its action
 static uint32_t s_padSuppress = 0;   // buttons held when the page closed: no action until released
+static uint32_t s_padOwned = 0;      // buttons a menu reads itself (SetPadOwned): their bindings do not fire
 static std::queue<int> s_padHotkeys; // hotkey ids pressed on the pad, not yet handed to the game
 static bool     s_padPtrWant = false; // TV mode's pad pointer: a menu that wants it is up (SetPadPointer)
 static uint32_t s_padPtrWantAt = 0;   // ticks of the last SetPadPointer(true)
@@ -82,6 +90,11 @@ std::array<bool, 32> NC_STACK_winp::_joyAxisMapInv;
 std::array<int, 32>  NC_STACK_winp::_joyButtonMap;
 std::array<int, 4>   NC_STACK_winp::_joyHatMap;
 
+static bool     s_textCapture = false;  // SetTextCapture: a text line over the game has the input
+static bool     s_padPageBefore = false;
+static uint8_t  s_ptrHeldBack = 0;     // mouse buttons held when the text line closed (1 left, 2 right, 4 middle): no
+                                        // pointer press, hold or release of theirs reaches the game until let go
+static std::array<uint8_t, Input::KC_MAX> s_keyHeldBack = {};   // keys held when the text line closed: no action until up
 #ifndef __ANDROID__
 // Joystick-class devices (src/joy_devices.h). s_sticks: the new path is in use (desktop outside a
 // VR session); otherwise everything below stays idle and the 1998 single-device path runs as before.
@@ -90,6 +103,7 @@ static float    s_stickLever = -1.0f;   // JoyThrottleLever(): 0..1, -1 = no lev
 static float    s_stickLeverMid = 0.0f;
 static JoyBind::ThrottleArb s_arb;      // lever vs relative throttle inputs (JoyBind::Arbitrate)
 static bool     s_stickPage = false;    // the STICK AND THROTTLE page is open
+static bool     s_stickPageBefore = false;
 static bool     s_stickEsc = false, s_stickPause = false;
 static uint64_t s_stickHot = 0;         // hotkeys held through a stick
 static uint32_t s_stickInp = 0;         // input buttons held through a stick
@@ -497,6 +511,9 @@ void NC_STACK_winp::JoyPickAndOpen()
 
 void NC_STACK_winp::KeyDown(int16_t vk)
 {
+    // a key held since a text line over the game closed: its repeats do nothing until it is let go
+    if ( vk > Input::KC_NONE && vk < Input::KC_MAX && s_keyHeldBack[vk] )
+        return;
     if ( vk != Input::KC_NONE )
         Input::Engine.KeyMatrix.at(vk).down = true;
 
@@ -506,6 +523,8 @@ void NC_STACK_winp::KeyDown(int16_t vk)
 
 void NC_STACK_winp::KeyUp(int16_t vk)
 {
+    if ( vk > Input::KC_NONE && vk < Input::KC_MAX )
+        s_keyHeldBack[vk] = 0;
     if ( vk != Input::KC_NONE )
         Input::Engine.KeyMatrix.at(vk).down = false;
 
@@ -513,13 +532,31 @@ void NC_STACK_winp::KeyUp(int16_t vk)
         _kbdLastDown = Input::KC_NONE;
 }
 
-static int s_lookKeyPress = 0; // TakeLookKeyPress
+static LookLogic::LookKeyLatch s_lookKey; // TakeLookKeyPress: the press and when it happened
 
-int NC_STACK_winp::TakeLookKeyPress()
+int NC_STACK_winp::TakeLookKeyPress(bool *stale)
 {
-    const int p = s_lookKeyPress;
-    s_lookKeyPress = 0;
-    return p;
+    return s_lookKey.Take(stale);
+}
+
+void NC_STACK_winp::NoteMissionStarted()
+{
+    s_lookKey.MissionStarted();
+}
+
+void NC_STACK_winp::NoteMissionEntered(bool lookReload)
+{
+    s_lookKey.MissionEntered(SDL_GetTicks(), lookReload);
+#ifdef UA_TEST_HOOKS
+    // test aid UA_LOOK_KEY_ON_ENTRY=1|2: an F10 (1) or Shift+F10 (2) press made while the mission loads, so it is
+    // already waiting when gameplay begins (synthetic key events reach the latch only after a frame). Inert unless set.
+    static const int onEntry = getenv("UA_LOOK_KEY_ON_ENTRY") ? atoi(getenv("UA_LOOK_KEY_ON_ENTRY")) : 0;
+    if ( (onEntry == 1 || onEntry == 2) && !lookReload )
+    {
+        s_lookKey.Key(onEntry, SDL_GetTicks());
+        printf("look switch: test aid UA_LOOK_KEY_ON_ENTRY: %s pressed while the mission loads\n", onEntry == 2 ? "Shift+F10" : "F10");
+    }
+#endif
 }
 
 static bool s_hitRepeat = false;      // the last keydown event was an auto-repeat
@@ -535,6 +572,8 @@ static uint32_t s_helpKeyAt = 0; // TakeHelpKeyPress: SDL ticks of F1's last fir
 // release) / inside the frame (its drag follows the pointer even into a bar)
 static unsigned s_barPress = 0;
 static unsigned s_framePress = 0;
+// the pointer rests in a bar beside a boxed menu with no button held from inside: no widget is under it (QueryPointer)
+static bool s_hoverInBar = false;
 
 bool NC_STACK_winp::TakeHelpKeyPress()
 {
@@ -544,6 +583,31 @@ bool NC_STACK_winp::TakeHelpKeyPress()
 }
 
 static bool s_keymapChanged = false; // TakeKeymapChanged
+
+// the paste chord, judged on the key-down event itself (src/invite_code.h PasteChord): the logical key of the current
+// layout and the event's own modifiers, so a layout that moves V and a Ctrl let go before the next frame both work
+static uint32_t s_pasteAt = 0;   // when the last paste chord went down (0: none waiting)
+static uint32_t s_focusGains = 0; // FocusGains
+
+uint32_t NC_STACK_winp::FocusGains()
+{
+    return s_focusGains;
+}
+
+static float s_wheelPending = 0;
+static int s_wheelFrame = 0;
+
+int NC_STACK_winp::WheelRows()
+{
+    return s_wheelFrame;
+}
+
+bool NC_STACK_winp::TakePasteChord()
+{
+    const uint32_t at = s_pasteAt;
+    s_pasteAt = 0;
+    return at && SDL_GetTicks() - at < 1000;   // a chord older than 1 s (pressed while no page took it) is dropped
+}
 
 bool NC_STACK_winp::TakeKeymapChanged()
 {
@@ -565,9 +629,28 @@ int NC_STACK_winp::InputWatch(void *, SDL_Event *event)
             if ( !event->key.repeat )
                 UsageStats::NoteInput(UsageStats::INPUT_KBM); // usage stats: what kind of controls (a counter)
             if ( !event->key.repeat && event->key.keysym.scancode == SDL_SCANCODE_F10 )
-                s_lookKeyPress = (event->key.keysym.mod & KMOD_SHIFT) ? 2 : 1; // look switch: first keydown only
+                s_lookKey.Key((event->key.keysym.mod & KMOD_SHIFT) ? 2 : 1, // look switch: first keydown only,
+                              event->key.timestamp ? event->key.timestamp : SDL_GetTicks()); // and when it happened
             if ( !event->key.repeat && event->key.keysym.scancode == SDL_SCANCODE_F1 )
                 s_helpKeyAt = SDL_GetTicks() ? SDL_GetTicks() : 1; // Help (shell screens only read it)
+            if ( !event->key.repeat )
+            {
+                const SDL_Keycode sym = event->key.keysym.sym;
+                const uint16_t mod = event->key.keysym.mod;
+#ifdef __APPLE__
+                const bool mac = true;
+#else
+                const bool mac = false;
+#endif
+                if ( InviteCode::PasteChord(sym == SDLK_v, sym > 127 && !(sym & SDLK_SCANCODE_MASK) && event->key.keysym.scancode == SDL_SCANCODE_V,
+                                            (mod & KMOD_CTRL) != 0, (mod & KMOD_GUI) != 0, (mod & KMOD_ALT) != 0, mac) )
+                {
+                    const uint32_t now = SDL_GetTicks();
+                    s_pasteAt = now ? now : 1;
+                }
+            }
+            if ( s_keySink )
+                s_keySink(event->key.keysym.scancode, event->key.repeat != 0);
             auto it = KBDMapping.find(event->key.keysym.scancode);
             if (it != KBDMapping.end())
             {
@@ -587,6 +670,8 @@ int NC_STACK_winp::InputWatch(void *, SDL_Event *event)
 
     case SDL_TEXTINPUT:
     {
+        if ( s_textSink && s_textSink(1, event->text.text) )
+            break;   // a co-op chat field took the whole text (the byte queue is unchanged for every other field)
         for( char c : event->text.text)
         {
             if (!c || _inputText.size() >= MAXCHARQUEUE)
@@ -612,6 +697,7 @@ int NC_STACK_winp::InputWatch(void *, SDL_Event *event)
             break;
         }
         s_framePress |= bit;
+        s_hoverInBar = false;
         Common::Point pos = GFX::GFXEngine::Instance.ConvertPosTo2DStuff( drw );
         if ( !Gui::Root::Instance.MouseDown(pos, event->button.button, event->button.clicks) )
             OnMouseDown(pos, event->button.button, event->button.clicks);
@@ -633,11 +719,34 @@ int NC_STACK_winp::InputWatch(void *, SDL_Event *event)
     }
     break;
 
+    case SDL_TEXTEDITING:
+        if ( s_textSink )
+            s_textSink(2, event->edit.text);
+        break;
+
+    case SDL_WINDOWEVENT:
+        if ( event->window.event == SDL_WINDOWEVENT_LEAVE || event->window.event == SDL_WINDOWEVENT_FOCUS_LOST )
+        {
+            s_wheelPending = 0;
+            s_pointer.WindowLeft();   // (focus lost: an app switch need not send a leave)
+        }
+        else if ( event->window.event == SDL_WINDOWEVENT_ENTER )
+            s_pointer.WindowEntered();
+        else if ( event->window.event == SDL_WINDOWEVENT_FOCUS_GAINED )
+        {
+            s_pointer.FocusGained(SDL_GetMouseFocus() != nullptr);   // the next move refines it (bars of a boxed menu)
+            s_focusGains++;
+        }
+        break;
+
     case SDL_MOUSEMOTION:
     {
         const Common::Point drw = System::WindowToDrawable(Common::Point(event->motion.x, event->motion.y));
-        // hover in a black bar reaches nothing; a drag that started inside keeps following the pointer
-        if ( !s_framePress && !SDL_GetRelativeMouseMode() && GFX::GFXEngine::Instance.PointerInBar(drw) )
+        s_pointer.MouseMoved(GFX::GFXEngine::Instance.PointerInBar(drw));
+        // hover in a black bar reaches nothing (and ends the hover of what was under the pointer before: QueryPointer);
+        // a drag that started inside keeps following the pointer
+        s_hoverInBar = !s_framePress && !SDL_GetRelativeMouseMode() && GFX::GFXEngine::Instance.PointerInBar(drw);
+        if ( s_hoverInBar )
             break;
         Common::Point pos = GFX::GFXEngine::Instance.ConvertPosTo2DStuff( drw );
         Common::Point rel = Common::Point(event->motion.xrel, event->motion.yrel);
@@ -700,7 +809,16 @@ int NC_STACK_winp::InputWatch(void *, SDL_Event *event)
     break;
 
     case SDL_MOUSEWHEEL:
+    {
+        float steps = (float)event->wheel.y;
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+        // Trackpads may send several small deltas before a full row has passed.
+        if ( event->wheel.preciseY != 0 ) steps = event->wheel.preciseY;
+#endif
+        if ( event->wheel.direction == SDL_MOUSEWHEEL_FLIPPED ) steps = -steps;
+        s_wheelPending = std::max(-12.0f, std::min(12.0f, s_wheelPending + steps));
         UsageStats::NoteInput(UsageStats::INPUT_KBM);
+    }
         break;
 
     case SDL_JOYBUTTONDOWN: // plain joysticks only (a game controller also sends SDL_CONTROLLERBUTTONDOWN)
@@ -1101,6 +1219,8 @@ float NC_STACK_winp::GetSlider()
 
 void NC_STACK_winp::QueryKeyboard(TInputState *arg)
 {
+    s_wheelFrame = (int)s_wheelPending;
+    s_wheelPending -= s_wheelFrame;
     arg->HotKeyID = -1;
     arg->KbdLastDown = _kbdLastDown;
     arg->KbdLastHit = _kbdLastHit;
@@ -1254,7 +1374,7 @@ void NC_STACK_winp::CheckGameController(uint32_t *btnState)
     {
         bool live[PadRemap::BTN_COUNT];
         for (int b = 0; b < PadRemap::BTN_COUNT; b++)
-            live[b] = pressed[b] && !(s_padSuppress & (1u << b));
+            live[b] = pressed[b] && !(s_padSuppress & (1u << b)) && !(s_padOwned & (1u << b));
         out = PadRemap::Evaluate(PadRemap::Active(), live);
     }
 
@@ -1328,6 +1448,11 @@ void NC_STACK_winp::CheckGameController(uint32_t *btnState)
             s_padHotkeys.push(id);
 
     s_padOut = out;
+}
+
+bool NC_STACK_winp::PadPointerOn()
+{
+    return s_padPtrOn;
 }
 
 void NC_STACK_winp::SetPadPointer(bool want)
@@ -1469,6 +1594,44 @@ void NC_STACK_winp::SuppressHeldPad()
     s_padSuppress |= s_padHeldMask & ((1u << PadRemap::BTN_COUNT) - 1);
 }
 
+void NC_STACK_winp::SetPadOwned(uint32_t mask)
+{
+    mask &= (1u << PadRemap::BTN_COUNT) - 1;
+    // given back: a button still held does its binding only after a release; taken: presses from before do not count
+    s_padSuppress |= s_padHeldMask & (s_padOwned & ~mask);
+    s_padEdges &= ~(mask & ~s_padOwned);
+    s_padOwned = mask;
+}
+
+uint32_t NC_STACK_winp::PadOwned()
+{
+    return s_padOwned;
+}
+
+void NC_STACK_winp::SetTextSink(TextSinkFn fn)
+{
+    s_textSink = fn;
+}
+
+int NC_STACK_winp::TakeChar()
+{
+    if ( _inputText.empty() )
+        return 0;
+    const int c = _inputText.front();
+    _inputText.pop();
+    return c;
+}
+
+void NC_STACK_winp::SetKeySink(KeySinkFn fn)
+{
+    s_keySink = fn;
+}
+
+bool NC_STACK_winp::PointerInside()
+{
+    return s_pointer.inside;
+}
+
 void NC_STACK_winp::SetPadPage(bool open)
 {
     if ( s_padPage && !open )
@@ -1478,6 +1641,56 @@ void NC_STACK_winp::SetPadPage(bool open)
     while ( !s_padHotkeys.empty() )
         s_padHotkeys.pop();
 }
+
+void NC_STACK_winp::SetTextCapture(bool on)
+{
+    if ( on == s_textCapture )
+        return;
+    if ( on )
+    {
+        s_padPageBefore = s_padPage;
+        SetPadPage(true);      // no pad button does its action
+#ifndef __ANDROID__
+        s_stickPageBefore = s_stickPage;
+        SetStickPage(true);    // no stick control (the lever included) does its action
+#endif
+    }
+    else
+    {
+        // pad buttons and stick controls held now wait for their own release (the pages' rule); keys and mouse buttons
+        // held now likewise
+        SetPadPage(s_padPageBefore);
+#ifndef __ANDROID__
+        SetStickPage(s_stickPageBefore);
+#endif
+        for ( int k = Input::KC_NONE + 1; k < Input::KC_MAX; k++ )
+            if ( Input::Engine.KeyMatrix.at(k).down )
+            {
+                Input::Engine.KeyMatrix.at(k).down = false;
+                s_keyHeldBack[k] = 1;
+            }
+        if ( _kbdLastDown != Input::KC_NONE && s_keyHeldBack[_kbdLastDown] )
+            _kbdLastDown = Input::KC_NONE;
+        s_ptrHeldBack = (_mLstate ? 1 : 0) | (_mRstate ? 2 : 0) | (_mMstate ? 4 : 0);   // the pointer's side of them
+        _kbdLastHit = Input::KC_NONE;
+    }
+    s_textCapture = on;
+    Input::Engine.ResetSliders();   // no steering or throttle built up before stays
+}
+
+bool NC_STACK_winp::TextCapture()
+{
+    return s_textCapture;
+}
+
+int NC_STACK_winp::HeldBackKeys()
+{
+    int n = 0;
+    for ( uint8_t b : s_keyHeldBack )
+        n += b != 0;
+    return n + ((s_ptrHeldBack & 1) != 0) + ((s_ptrHeldBack & 2) != 0) + ((s_ptrHeldBack & 4) != 0);
+}
+
 
 #ifndef __ANDROID__
 static int TakeStickHotkey()
@@ -1699,6 +1912,7 @@ void NC_STACK_winp::CheckVRControllers(uint32_t *btnState)
             ReleaseVRPointer(); // theatre <-> cockpit switch while holding
         if ( ptr || (held && raw) )
         {
+            s_pointer.LaserAimed();   // the laser points into the picture: window focus and the system cursor do not matter
             Common::Point pos = GFX::GFXEngine::Instance.ConvertPosTo2DStuff( ptr ? Common::Point(ppx, ppy) : Common::Point(rx, ry) );
             // hold still around a fresh left press (double-click window), see kVRDblMs
             if ( SDL_GetTicks() - s_vrLDownT <= kVRDblMs + 150
@@ -1995,6 +2209,11 @@ void NC_STACK_winp::QueryPointer(TClickBoxInf *arg)
     CheckJoy();
 
     arg->move.ScreenPos = _mPos;
+    // the pointer rests beside a boxed menu: no button or row is under it, so their hover (and a tooltip) ends; the
+    // choice the keys made stays as it is, and a drag from inside (a button held) keeps its last position
+    // (the menus only: a mission's pointer is left as it was)
+    if ( s_hoverInBar && !_mLstate && !_mMstate && !_mRstate && !GFX::GFXEngine::Instance.LayoutMission() )
+        arg->move.ScreenPos = Common::Point(-1, -1);
     _mMove = _mMoveQuery;
     
     _mMoveQuery = Common::Point();
@@ -2044,6 +2263,30 @@ void NC_STACK_winp::QueryPointer(TClickBoxInf *arg)
     _mRUcnt = 0;
     _mMDcnt = 0;
     _mMUcnt = 0;
+
+    // a mouse button held since a text line over the game closed: none of its pointer events (press, hold, double
+    // click, release) reaches the game; the frame it is let go is the last one held back
+    if ( s_ptrHeldBack )
+    {
+        if ( s_ptrHeldBack & 1 )
+        {
+            arg->flag &= ~(TClickBoxInf::FLAG_LM_HOLD | TClickBoxInf::FLAG_LM_DOWN | TClickBoxInf::FLAG_LM_UP | TClickBoxInf::FLAG_DBL_CLICK);
+            if ( !_mLstate )
+                s_ptrHeldBack &= ~1;
+        }
+        if ( s_ptrHeldBack & 2 )
+        {
+            arg->flag &= ~(TClickBoxInf::FLAG_RM_HOLD | TClickBoxInf::FLAG_RM_DOWN | TClickBoxInf::FLAG_RM_UP);
+            if ( !_mRstate )
+                s_ptrHeldBack &= ~2;
+        }
+        if ( s_ptrHeldBack & 4 )
+        {
+            arg->flag &= ~(TClickBoxInf::FLAG_MM_HOLD | TClickBoxInf::FLAG_MM_DOWN | TClickBoxInf::FLAG_MM_UP);
+            if ( !_mMstate )
+                s_ptrHeldBack &= ~4;
+        }
+    }
 }
 
 void NC_STACK_winp::InitFirst()
@@ -2244,12 +2487,12 @@ SDL_Haptic *NC_STACK_winp::GetJoyHaptic()
 
 float NC_STACK_winp::JoyThrottleLever()
 {
-    return s_sticks ? s_stickLever : -1.0f;
+    return (s_sticks && !s_textCapture) ? s_stickLever : -1.0f;
 }
 
 float NC_STACK_winp::JoyThrottleLeverMid()
 {
-    return s_stickLeverMid;
+    return s_textCapture ? 0.0f : s_stickLeverMid;
 }
 
 void NC_STACK_winp::SetStickPage(bool open)

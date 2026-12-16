@@ -13,6 +13,7 @@
 #include <string>
 #include "includes.h"
 #include "yw.h"
+#include "station_log.h"
 #include "gfxsettings.h"
 #include "reforge_marks.h"
 
@@ -22,6 +23,12 @@
 #include "newcomer.h"
 #include "cinema_page.h"
 #include "pad_script.h"
+#include "flyer_watch.h"
+#include "test_reliability.h"
+#include "skirmish.h"
+#include "coop_page.h"
+#include "coop_save_net.h"
+#include "coop_map.h"
 #ifndef __ANDROID__
 #include "joy_script.h"
 #include "winp.h"
@@ -31,9 +38,12 @@
 
 #include "button.h"
 #include "font.h"
+#include "handover_rule.h"
+#include "mg_sight.h"
 #include "yparobo.h"
 #include "windp.h"
 #include "yw_net.h"
+#include "log.h"
 #include "gui/uacommon.h"
 #include "gui/uamsgbox.h"
 #include "env.h"
@@ -43,18 +53,35 @@
 #include "version.h"
 #include "usage_stats.h"
 #include "system/radio.h"
+#include "order_queue.h"
+#include "teammate_link.h"
+#include "ally_keys.h"
+#include "coop_ping.h"
 #include "system/perf.h"
 #include "reforge_sky.h"
 #include "bitmap.h"
 #include "title_picture.h"
 #include "options_layout.h"
+#include "options_pages.h"
+std::string OptionsRowText(const OptionsPages::Text &t); // yw_func2.cpp
 #include "screen_sync.h"
 #include "frame_limit.h"
 #include "background_mode.h"
 #include "monitor_choice.h"
 #include "save_safety.h"
 #include "report_box.h"
+#include "remote_orders.h"
+#include "shared_play.h"
+#include "station_flight_game.h"
+#include "coop_chat.h"
+#include "coop_combat.h"
+#include "coop_diag.h"
+#include "coop_flow_net.h"
+#include "coop_tactical.h"
+#include "join_run_net.h"
+#include "coop_flow.h"
 #include "title_boxes.h"
+#include "frame_rate.h"
 #include <functional>
 #include <map>
 
@@ -466,19 +493,36 @@ size_t NC_STACK_ypaworld::Process(base_64arg *arg)
         arg->field_8->HotKeyID = -1;
     }
 
-    if ( !ypaworld_func64__sub4(this, arg) )
+    _fireFrame++;   // every world frame, paused and held ones too (minigun burst and contact continuity)
+    if ( ypaworld_func64__sub4(this, arg) )
+    {
+        // the Pause key or the background pause took this frame: as on a menu hold, the rate is measured again after
+        // it (the mission clock does not move)
+        FrameRate::RateRestart(_rateMode);
+    }
+    else
     {
         uint32_t v92 = profiler_begin();
 
         _netChatSystem = false;
+
+        // a shared co-op mission: the Pause key asks for the shared pause (any player; the host decides, src/coop_flow_net.h)
+        if ( _isNetGame && CoopFlowNet::PauseAvailable(this) &&
+             (arg->field_8->HotKeyID == 32 || arg->field_8->KbdLastHit == Input::KC_PAUSE) )
+        {
+            CoopFlowNet::TogglePause(this);
+            arg->field_8->HotKeyID = -1;
+            arg->field_8->KbdLastHit = Input::KC_NONE;
+        }
 
         // Single player: while the in-mission menu (or its confirm box) is open the
         // mission holds. The menu, the map and the frame are still drawn from the
         // current state, but no unit moves, no timer runs (game clock and the clock
         // the renderer sees both stand still), world sounds go quiet (as in the 1998
         // pause) and no script, radio or recorder step runs. Closing the menu goes on
-        // from the same moment.
-        const bool hold = !_doNotRender && _userUnit && yw_MenuHoldsMission(this);
+        // from the same moment. A shared co-op mission holds the same way on the host and every mirror while the shared
+        // pause is on (the network is still read and sent below: nobody times out, the pause can be lifted).
+        bool hold = !_doNotRender && _userUnit && (yw_MenuHoldsMission(this) || CoopFlowNet::Held());
         if ( hold )
         {
             if ( !_menuHoldActive )
@@ -572,7 +616,13 @@ size_t NC_STACK_ypaworld::Process(base_64arg *arg)
             Newcomer::HandleInput(this, arg->field_8);       // a tip card on screen: a fresh key / click lets it go (input kept)
             LookSwitch::BenchInput(this, arg->field_8);      // the first-start benchmark: Esc skips it
 
-            ypaworld_func64__sub1(arg->field_8); //Precompute input (add mouse turn)
+            // Precompute input (add mouse turn); not on a frame the co-op chat line holds (src/coop_chat.h): no stick,
+            // lever, brake or pointer input is made from its masked input
+            if ( !CoopChat::HeldThisFrame() )
+                ypaworld_func64__sub1(arg->field_8);
+#ifdef UA_TEST_HOOKS
+            CoopChat::TestWatchInput(arg->field_8);   // test aid UA_TEST_CHAT "watch": what the vehicle gets
+#endif
 #ifndef __ANDROID__
             JoyScript::GameInput(arg->field_8); // dev aid UA_JOY_SCRIPT: what the vehicle gets (inert unless set)
 #endif
@@ -635,13 +685,43 @@ size_t NC_STACK_ypaworld::Process(base_64arg *arg)
         _FPS = 1024 / arg->DTime;
         _profileVals[PFID_FPS] = _FPS;
 
-        if ( !hold )
+        const bool sharedHistory = g_netShared.Active();   // a shared co-op mission: the marker waits for the hold decision
+        if ( !hold && !sharedHistory )
             HistoryEventAdd(World::History::Frame(_timeStamp));
 
         uint32_t v22 = profiler_begin();
         
         if ( _isNetGame )
             yw_NetMsgHndlLoop(this);
+
+        // a shared pause that came in this frame's messages holds this very frame, before any gameplay work (the frame's
+        // time step is taken back, no unit, order or timer moves)
+        if ( !hold && _isNetGame && !_doNotRender && _userUnit && CoopFlowNet::Held() )
+        {
+            hold = true;
+            _timeStamp -= arg->DTime;
+            _updateMessage.gTime = _timeStamp;
+            if ( !_menuHoldActive )
+            {
+                _menuHoldActive = true;
+                _menuHoldTimeStamp = arg->TimeStamp - arg->DTime;
+            }
+            arg->TimeStamp = _menuHoldTimeStamp;
+        }
+        if ( _isNetGame )
+            CoopFlowNet::NoteHold(this, hold);   // test builds: the world's fingerprint when a shared hold begins and ends
+        if ( _isNetGame && CoopTactical::g_on )
+            CoopTactical::NoteHold(this, CoopFlowNet::Held());   // players' marks, gauges and messages (src/coop_tactical.h)
+        if ( _isNetGame && g_netShared.Active() )
+        {
+            CoopDiag::Frame(arg->DTime, CoopFlowNet::Held());   // the local diagnostics' frame times and pauses (src/coop_diag.h)
+            CoopDiag::MissionPoll(this);                        // ... an export written meanwhile: said in the message lines
+        }
+
+        // a shared mission: the history's frame marker once the hold is decided (a frame taken back by a shared pause
+        // writes none, so the markers never go back), before this frame's gameplay events
+        if ( !hold && sharedHistory )
+            HistoryEventAdd(World::History::Frame(_timeStamp));
 
         if ( !_isNetGame || _levelInfo.State != TLevelInfo::STATE_ABORTED )
         {
@@ -693,8 +773,20 @@ size_t NC_STACK_ypaworld::Process(base_64arg *arg)
                 _profileVals[PFID_GUITIME] = profiler_end(v33);
             }
 
+            // the 1998 or the high-rate rules for this frame (frame_rate.h): chosen after the menus' live settings (a cap
+            // or sync change in the network game menu, where the battle runs on, applies on its own frame) and before
+            // the power sweep and the units; a hold (menu, pause) starts the choice over
+            if ( hold )
+                FrameRate::RateRestart(_rateMode);
+            else
+                FrameRate::RateUpdate(_rateMode, arg->DTime, GFX::Engine.PacedHz());
+
             if ( _doEnergyRecalc && !hold )
-                DoSectorsEnergyRecalc();
+            {
+                // one step of the power sweep per 60 fps frame of game time (1998: per rendered frame)
+                for ( int n = FrameRate::SweepSteps(_powerSweepAcc, arg->DTime, _rateMode.high); n > 0; n-- )
+                    DoSectorsEnergyRecalc();
+            }
 
             if ( _replayRecorder->do_record && !hold )
                 recorder_update_time(this, arg->DTime);
@@ -712,22 +804,48 @@ size_t NC_STACK_ypaworld::Process(base_64arg *arg)
             // Do user commands before any unit state can be changed
             if (_userRobo && !hold)
             {
-                if (_userRobo->_bact_type == BACT_TYPES_ROBO)
+                // a shared-station guest sends its click to the host instead (src/remote_orders.h; inert unless bound),
+                // and the drive lease runs (src/shared_play.h; inert outside a shared mission)
+                SharedPlay::Frame(this);
+                RemoteOrders::TestFrame(this);
+                // a shared station's guest executes no order here: its clicks went to the host above, and an interface
+                // action that is not an order is dropped (src/net_shared.h)
+                const bool sharedGuest = yw_NetSharedSwallowOrders(this);
+                RemoteOrders::BeforeUserCommands(this, &_updateMessage);
+                yw_NetSharedDropLeftover(this);
+                if (!sharedGuest && _userRobo->_bact_type == BACT_TYPES_ROBO)
                     ((NC_STACK_yparobo *)_userRobo)->HandleUserCommands(&_updateMessage);
+                RemoteOrders::HostRun(this);   // the host: guests' orders in arrival order, through the same click path
             }
+            // orders that are not the player's clicks (src/order_queue.h), then the allied station as a teammate
+            // (src/teammate_link.h): both do nothing in a mission without them
+            Teammate::BeforeOrders(this, hold);   // the player's requests first: a hold holds back the queue below
+            if ( !hold )
+            {
+                Orders::ScriptUpdate(this);
+                Orders::Run(this);
+            }
+            Teammate::Frame(this, hold);
 
+#ifdef UA_TEST_HOOKS
+            if ( !hold && _isNetGame )
+                CoopSaveNet::TestStep(this);   // test aid UA_TEST_RESUME_WEAK: a hit due on the first simulation step
+#endif
             for ( NC_STACK_ypabact *unit : _unitsList.safe_iter() )
             {
                 if ( hold )
                     break;
 
-                if (_isNetGame && unit != _userRobo && unit->_bact_type == BACT_TYPES_ROBO)
+                // a station another machine simulates is a copy here (versus: every station but this machine's own;
+                // shared station: none on the host, all of them on a guest)
+                if (_isNetGame && unit->_bact_type == BACT_TYPES_ROBO && !NetSimulatesRobo(unit))
                     unit->NetUpdate(&_updateMessage);
                 else
                     unit->Update(&_updateMessage);
 
                 _updateMessage.units_count++;
             }
+            yw_NetSharedGuestView(this, hold);   // a shared station's guest, or a held shared host: the camera (src/net_shared.h)
 
             _profileVals[PFID_UPDATETIME] = profiler_end(v37);
 #ifdef UA_TEST_HOOKS
@@ -735,6 +853,10 @@ size_t NC_STACK_ypaworld::Process(base_64arg *arg)
             {
                 ypaworld_SpeedProbe(this);
                 ypaworld_SaveLoadProbe(this);
+                ypaworld_FlyerWatch(this);
+                StationLog::Frame(this);   // test aid UA_STATION_LOG (src/station_log.h)
+                ypaworld_ReliabilityProbe(this);
+                Skirmish::Update(this);
             }
 #endif
 
@@ -772,6 +894,13 @@ size_t NC_STACK_ypaworld::Process(base_64arg *arg)
                 }
             }
             _profileVals[PFID_NETTIME] += profiler_end(v41);
+
+            // a skirmish (skirmish.h): its start line and its end rule
+            if ( !hold )
+                Skirmish::Frame(this);
+            // a co-op host: the shared station's real destruction ends the mission as lost (src/coop_page.h)
+            if ( !hold )
+                CoopPage::MissionFrame(this);
 
             if ( _userUnit )
             {
@@ -839,6 +968,8 @@ size_t NC_STACK_ypaworld::Process(base_64arg *arg)
                 
                 debug_info_draw(arg->field_8);
                 yw_DrawSaveNotice(this);
+                CoopChat::DrawInMission(this); // the co-op chat over the game (nothing outside a shared session)
+                CoopFlowNet::DrawPause(this); // a shared co-op pause: who paused (nothing otherwise)
                 ReportBox::Draw(this); // Send Feedback (src/report_box.h): last, over everything; nothing unless open
 
                 GFX::Engine.EndFrame();
@@ -1025,8 +1156,11 @@ void ypaworld_func129__sub1(NC_STACK_ypaworld *yw, cellArea *cell, int a3)
     cell->PurposeType = cellArea::PT_NONE;
 }
 
-void NC_STACK_ypaworld::yw_ActivateWunderstein(cellArea *cell, int gemid)
+void NC_STACK_ypaworld::yw_ActivateWunderstein(cellArea *cell, int gemid, bool quiet)
 {
+    // a quiet replay leaves what the interface shows of the last technology as it was
+    const int keepV = _upgradeVehicleId, keepB = _upgradeBuildId, keepW = _upgradeWeaponId, keepId = _upgradeId;
+    const uint32_t keepT = _upgradeTimeStamp;
     _upgradeVehicleId = 0;
     _upgradeBuildId = 0;
     _upgradeWeaponId = 0;
@@ -1053,6 +1187,17 @@ void NC_STACK_ypaworld::yw_ActivateWunderstein(cellArea *cell, int gemid)
 
         ScriptParser::ParseStringList(gem.ActionsList, parsers, ScriptParser::FLAG_NO_SCOPE_SKIP);
         Common::Env.SetPrefix("rsrc", tmp);
+    }
+
+    if ( quiet )
+    {
+        _upgradeVehicleId = keepV;
+        _upgradeBuildId = keepB;
+        _upgradeWeaponId = keepW;
+        _upgradeId = keepId;
+        _upgradeTimeStamp = keepT;
+        cell->PurposeType = cellArea::PT_TECHDEACTIVE;
+        return;
     }
 
     yw_arg159 arg159;
@@ -1141,7 +1286,7 @@ void ypaworld_func129__sub0(NC_STACK_ypaworld *yw, const cellArea &cell, yw_arg1
         {
             if ( arg->unit )
             {
-                if ( yw->_userRobo->_owner != arg->unit->_owner && yw->_timeStamp - yw->_msgTimestampPSUnderAtk > 5000 )
+                if ( !Relations::Friendly(yw->_userRobo->_owner, arg->unit->_owner) && yw->_timeStamp - yw->_msgTimestampPSUnderAtk > 5000 )
                 {
                     yw->_msgTimestampPSUnderAtk = yw->_timeStamp;
 
@@ -1209,7 +1354,9 @@ void NC_STACK_ypaworld::ypaworld_func129(yw_arg129 *arg)
 
             int v16 = cell.buildings_health.At(bldX, bldY);
 
-            int v34 = v16 - arg->field_10 * (100 - _legoArray[  GetLegoBld(&cell, bldX, bldY)  ].Shield ) / 100 / 400;
+            // in 64 bits: a large hit energy times the shield factor must not overflow (then kept to 0-255 below)
+            const long long dmg = (long long)arg->field_10 * (100 - _legoArray[  GetLegoBld(&cell, bldX, bldY)  ].Shield ) / 100 / 400;
+            int v34 = (int)std::max<long long>(-1, std::min<long long>(256, (long long)v16 - dmg));
 
             if ( v34 < 0 )
                 v34 = 0;
@@ -1248,17 +1395,19 @@ void NC_STACK_ypaworld::ypaworld_func129(yw_arg129 *arg)
             {
                 if ( _userRobo && _userRobo->_owner == cell.owner )
                 {
-                    if ( _isNetGame )
+                    const int gem = cell.PurposeIndex;
+                    if ( NetVersus() )
                         sub_47C29C(this, &cell, cell.PurposeIndex);
                     else
                         yw_ActivateWunderstein(&cell, cell.PurposeIndex);                  
+                    yw_NetSharedUpgrade(this, sec.x, sec.y, gem);   // a shared host: the guests take it too
 
                     HistoryEventAdd( World::History::Upgrade(sec.x, sec.y, cell.owner, _techUpgrades[ _upgradeId ].Type, _upgradeVehicleId, _upgradeWeaponId, _upgradeBuildId) );
                 }
             }
             else if ( cell.PurposeType == cellArea::PT_TECHDEACTIVE )
             {
-                if ( _isNetGame )
+                if ( NetVersus() )
                 {
                     int v27 = 0;
 
@@ -1521,6 +1670,8 @@ void NC_STACK_ypaworld::ypaworld_func143(void *arg)
 
 void NC_STACK_ypaworld::ypaworld_func144(NC_STACK_ypabact *bacto)
 {
+    SharedPlay::UnitGone(bacto);   // a drive lease on it ends (src/shared_play.h; inert without one)
+
     if ( bacto->_bact_type == BACT_TYPES_MISSLE )
     {
         if ( bacto->_primTtype )
@@ -1919,6 +2070,7 @@ NC_STACK_ypamissile * NC_STACK_ypaworld::ypaworld_func147(ypaworld_arg146 *arg)
 size_t NC_STACK_ypaworld::ypaworld_func148(ypaworld_arg148 *arg)
 {
     if (  !arg->field_C 
+       && !arg->fromHost
        && !_allowMultiBuildLevel 
        && IsAnyBuildingProcess(arg->owner))
             return false;
@@ -1930,7 +2082,8 @@ size_t NC_STACK_ypaworld::ypaworld_func148(ypaworld_arg148 *arg)
     for ( NC_STACK_ypabact* &node : cell.unitsList )
     {
         
-        if ( _userUnit == node || node->_bact_type == BACT_TYPES_ROBO)
+        // (a shared station's host: a vehicle or gun a guest drives counts as a player's unit too)
+        if ( _userUnit == node || node->_bact_type == BACT_TYPES_ROBO || SharedPlay::DrivenByGuest(node) )
         {
             UserInSec = true;
             break;
@@ -1940,18 +2093,26 @@ size_t NC_STACK_ypaworld::ypaworld_func148(ypaworld_arg148 *arg)
     if ( _userUnit  &&  &cell == _userUnit->_pSector )
         UserInSec = true;
 
+    // a shared station's host: a vehicle a guest drives counts where it stands now (a report moves it at once; the
+    // sector lists follow only in the unit update)
+    if ( SharedPlay::g_copyCount && SharedPlay::AnyLeaseAt(SharedPlay::LeaseCells(), arg->CellId.x, arg->CellId.y) )
+        UserInSec = true;
+    // a shared station that flies: not under its hull either (it may stand near a sector's edge; src/station_flight_game.h)
+    if ( StationFlightGame::HullOver(this, arg->CellId.x, arg->CellId.y) )
+        UserInSec = true;
+
     if (cell.IsBorder())
         return 0;
     
     if ( cell.PurposeType == cellArea::PT_CONSTRUCTING )
         return 0;
-    else if ( UserInSec  && !arg->field_C )
+    else if ( UserInSec  && !arg->field_C && !arg->fromHost )
         return 0;
     else if ( cell.PurposeType == cellArea::PT_POWERSTATION )
         PowerStationErase(&cell);
     else if ( (cell.PurposeType == cellArea::PT_TECHUPGRADE || cell.PurposeType == cellArea::PT_GATECLOSED || cell.PurposeType == cellArea::PT_GATEOPENED) && !arg->field_C )
         return 0;
-    else if ( cell.PurposeType == cellArea::PT_TECHDEACTIVE && _isNetGame )
+    else if ( cell.PurposeType == cellArea::PT_TECHDEACTIVE && NetVersus() )
         return 0;
 
     if ( arg->field_C )
@@ -1969,6 +2130,34 @@ size_t NC_STACK_ypaworld::ypaworld_func148(ypaworld_arg148 *arg)
     return 1;
 }
 
+
+// The first terrain or building hit on the straight segment from `from` to `to`: true and its distance from `from`.
+// Every 300-unit collision tile the segment crosses is tested (mg_sight.h ForEachTile), also both side tiles where it
+// passes a tile corner (the long ray below steps 75 units at a time and can step past such a tile).
+bool NC_STACK_ypaworld::SceneryTrace(const vec3d &from, const vec3d &to, float *dist)
+{
+    ypaworld_arg136 arg;
+    arg.vect = to - from;
+    arg.flags = 0;
+    arg.tVal = 2.0;
+    arg.isect = false;
+    const int sx = (int)floor((from.x + 150.0) / 300.0);
+    const int sz = (int)floor((-from.z + 150.0) / 300.0);
+    MgSight::ForEachTile(from.x, from.z, to.x, to.z, [&](int tx, int tz)
+    {
+        TSectorCollision c = sub_44DBF8(sx, sz, tx, tz, arg.flags);
+        if ( !c.CollisionType )
+            return;
+        if ( c.CollisionType != 1 )
+            sub_44E07C(c);
+        arg.stPos = from - c.pos;
+        sub_44D8B8(&arg, c);
+    });
+    if ( !arg.isect )
+        return false;
+    *dist = arg.tVal * arg.vect.length();
+    return true;
+}
 
 void NC_STACK_ypaworld::ypaworld_func149(ypaworld_arg136 *arg)
 {
@@ -2184,6 +2373,33 @@ void NC_STACK_ypaworld::ypaworld_func150(yw_arg150 *arg)
 }
 
 
+// Level end: every unit is about to be freed, in no fixed order (the dead cache first, then the rest). Drop the
+// links between units first (who attacks whom, who killed whom, a station gun's station) so that no unit's last
+// clean-up reads another unit already freed, and mark each as being cleaned up so that clean-up places no messages.
+static void DisposalUnlink(NC_STACK_ypabact *b)
+{
+    b->_status_flg |= BACT_STFLAG_CLEAN;
+    b->_attackersList.clear();
+    b->_primTtype = BACT_TGT_TYPE_NONE;
+    b->_primT.pbact = NULL;
+    b->_secndTtype = BACT_TGT_TYPE_NONE;
+    b->_secndT.pbact = NULL;
+    b->_killer = NULL;
+
+    if ( b->_bact_type == BACT_TYPES_GUN )
+        b->_host_station = NULL;
+    else if ( NC_STACK_yparobo *robo = dynamic_cast<NC_STACK_yparobo *>(b) )
+    {
+        for (World::TRoboGun &gun : robo->GetGuns())
+            gun.gun_obj = NULL;
+    }
+
+    for (NC_STACK_ypamissile *misl : b->_missiles_list)
+        DisposalUnlink(misl);
+    for (NC_STACK_ypabact *kid : b->_kidList)
+        DisposalUnlink(kid);
+}
+
 void NC_STACK_ypaworld::DeleteLevel()
 {
 #ifdef UA_VR_ENABLED
@@ -2191,6 +2407,8 @@ void NC_STACK_ypaworld::DeleteLevel()
     extern void VRDioBatchClear();
     VRDioBatchClear(); // the diorama's merged sector meshes belong to this level
 #endif
+    Teammate::MissionEnd(this); // the allied teammate's chat line, orders and link end with the mission
+    RemoteOrders::MissionReset(); // guests' queued orders, rate limits and squad claims end with the mission
     EnableLevelPasses();
 
     if ( _levelInfo.State == TLevelInfo::STATE_COMPLETED )
@@ -2209,8 +2427,9 @@ void NC_STACK_ypaworld::DeleteLevel()
         if ( _GameShell )
         {
             // a practice replay (save_safety.h) changes nothing on disk: no older-save
-            // marker, no profile write (its progress is undone when the mission ends)
-            if ( SaveSafety::EndRules(_practiceReplay, true, false, false).saveProfile )
+            // marker, no profile write (its progress is undone when the mission ends); a co-op host's win is saved once
+            // its score is in, before the debriefing (src/coop_page.h)
+            if ( SaveSafety::EndRules(_practiceReplay, true, false, false).saveProfile && !CoopPage::HostCommitsWin() )
             {
             FSMgr::FileHandle *fil = uaOpenFileAlloc(fmt::sprintf("save:%s/sgisold.txt", _GameShell->UserName), "w");
 
@@ -2225,7 +2444,7 @@ void NC_STACK_ypaworld::DeleteLevel()
 
             SaveSettings(_GameShell, fmt::sprintf("%s/user.txt", _GameShell->UserName), World::SDF_ALL);
 
-            if ( !uaReplaceFile("env:user.def", _GameShell->UserName) )
+            if ( !_GameShell->KeepStartDefault && !uaReplaceFile("env:user.def", _GameShell->UserName) )
                 SaveSafety::NoteFailure("env:user.def", SDL_GetTicks());
             }
         }
@@ -2233,13 +2452,37 @@ void NC_STACK_ypaworld::DeleteLevel()
 
     if ( _isNetGame )
     {
-        if ( !_GameShell->sentAQ )
-            NetSendExitMsg(0);
+        if ( g_netShared.Active() )
+        {
+            // first, while the mission's time, pause and seats are as they were at its end (src/coop_diag.h)
+            CoopDiag::Event(CoopDiag::EV_MISSION_END, _levelInfo.LevelID, 0);
+            CoopDiag::FreezeMission(this);   // kept for the debriefing and the screen after it
+        }
+        yw_NetSharedMissionEnd(this);   // shared station: the guests' missions end with the host's (src/net_shared.h)
+        SharedPlay::MissionStop(this);  // the guest's orders and the drive lease end with the mission (src/shared_play.h)
+        CoopFlowNet::MissionStopped(this);
+        JoinRunNet::MissionStopped(this);   // joins of this mission end with it (src/join_run_net.h)
+        CoopCombat::MissionStopped(this);   // the friendly-fire option is the lobby's again (src/coop_combat.h)
+        CoopChat::MissionStopped();         // the chat line closes, no control stays held back (src/coop_chat.h)
+        // a shared co-op session whose mission ended by the host's word (won, lost, Exit, restart, return) is kept:
+        // everyone goes back to the same lobby in the same seat without reconnecting (src/coop_flow_net.h); otherwise the
+        // session closes as every network game's does
+        const bool keep = CoopFlowNet::KeepsSession(this);
+        if ( keep )
+        {
+            _GameShell->ypaworld_func151__sub7();
+            CoopFlowNet::KeepSession(this);
+        }
+        else
+        {
+            if ( !_GameShell->sentAQ )
+                NetSendExitMsg(0);
 
-        _GameShell->ypaworld_func151__sub7();
-        _GameShell->yw_netcleanup();
+            _GameShell->ypaworld_func151__sub7();
+            _GameShell->yw_netcleanup();
+        }
 
-        _prepareDebrief = true;
+        _prepareDebrief = !keep || CoopFlowNet::ShowsDebriefing();   // a restart, a return: straight back
         _gameWasNetGame = true;
 
         if ( _userUnit )
@@ -2285,6 +2528,12 @@ void NC_STACK_ypaworld::DeleteLevel()
     else
         plowner = 0;
 
+    _disposingLevel = true;
+    for (NC_STACK_ypabact *bct : _deadCacheList)
+        DisposalUnlink(bct);
+    for (NC_STACK_ypabact *bct : _unitsList)
+        DisposalUnlink(bct);
+
     while ( !_deadCacheList.empty() )
     {
         NC_STACK_ypabact *bct = _deadCacheList.front();
@@ -2315,6 +2564,7 @@ void NC_STACK_ypaworld::DeleteLevel()
     while ( !_deadCacheList.empty() )
         _deadCacheList.front()->Delete();
 
+    _disposingLevel = false;
     ForgetSquadList(); // the squad list held the units just freed
 
     ProtosFreeSounds();
@@ -2332,10 +2582,14 @@ void NC_STACK_ypaworld::DeleteLevel()
     if ( _GameShell )
         _GameShell->samples1_info.Position = vec3d();
 
-    if ( _gameWasNetGame )
+    // a co-op campaign host's won mission keeps the definitions it won with, as a single-player win does (they are in
+    // the profile it just saved; src/coop_page.h)
+    if ( _gameWasNetGame && !CoopPage::HostWonNow(this) )
     {
         LoadProtosScript(_initScriptFilePath);
     }
+    else if ( Skirmish::DefinitionsPending() )
+        Skirmish::ReloadDefinitions(this); // nothing of a multiplayer map's definitions stays (skirmish.h)
 }
 
 
@@ -2460,6 +2714,15 @@ bool NC_STACK_ypaworld::InitGameShell(UserData *usr)
     usr->InputConfig[World::INPUT_BIND_SET_COMM]    = UserData::TInputConf(World::INPUT_BIND_TYPE_HOTKEY, 45, Input::KC_NONE);
     usr->InputConfig[World::INPUT_BIND_ANALYZER]    = UserData::TInputConf(World::INPUT_BIND_TYPE_HOTKEY, 46, Input::KC_NONE);
     usr->InputConfig[World::INPUT_BIND_REPORT]      = UserData::TInputConf(World::INPUT_BIND_TYPE_HOTKEY, ReportBox::kHotkeyId, Input::KC_F12);
+#ifndef __ANDROID__
+    // the allied station's keys (src/ally_keys.h): 6, 7, 8, T (Reset Defaults gives these too)
+    usr->InputConfig[World::INPUT_BIND_ALLY_HELP]   = UserData::TInputConf(World::INPUT_BIND_TYPE_HOTKEY, AllyKeys::HotkeyId(AllyKeys::HELP), Input::KC_6);
+    usr->InputConfig[World::INPUT_BIND_ALLY_ATTACK] = UserData::TInputConf(World::INPUT_BIND_TYPE_HOTKEY, AllyKeys::HotkeyId(AllyKeys::ATTACK), Input::KC_7);
+    usr->InputConfig[World::INPUT_BIND_ALLY_HOLD]   = UserData::TInputConf(World::INPUT_BIND_TYPE_HOTKEY, AllyKeys::HotkeyId(AllyKeys::HOLD), Input::KC_8);
+    usr->InputConfig[World::INPUT_BIND_ALLY_TALK]   = UserData::TInputConf(World::INPUT_BIND_TYPE_HOTKEY, AllyKeys::HotkeyId(AllyKeys::TALK), Input::KC_T);
+    // the co-op ping (src/coop_ping.h): 9
+    usr->InputConfig[World::INPUT_BIND_COOP_PING]   = UserData::TInputConf(World::INPUT_BIND_TYPE_HOTKEY, CoopPing::kHotkeyId, Input::KC_9);
+#endif
 
     usr->sub_46D2B4();
 
@@ -2536,6 +2799,7 @@ void NC_STACK_ypaworld::DeinitGameShell()
 
 void TMapRegionsNet::UnloadImages()
 {
+    campaignArt.reset();
     if ( MenuImage )
     {
         MenuImage->Delete();
@@ -2784,6 +3048,61 @@ void sb_0x4e75e8__sub0(NC_STACK_ypaworld *yw)
     }
 }
 
+// CONTINUE on the title (src/continue_logic.h): which levels the campaign map shows. The map's mask picture (the one
+// the map itself uses to find the area under the pointer) is read once and freed; a level with pixels in it is on the
+// map. Not readable: empty (every level of the campaign table then counts).
+const std::vector<unsigned char> &NC_STACK_ypaworld::CampaignMapLevels()
+{
+    if ( _campaignMapLevelsTried )
+        return _campaignMapLevels;
+    _campaignMapLevelsTried = true;
+    if ( !_globalMapRegions.NumSets )
+        return _campaignMapLevels;
+    int best = 0, bestD = 65535;
+    for ( int i = 0; i < _globalMapRegions.NumSets; i++ )
+    {
+        const int xx = _globalMapRegions.background_map[i].Size.x - _screenSize.x;
+        const int yy = _globalMapRegions.background_map[i].Size.y - _screenSize.y;
+        const int d = sqrt(xx * xx + yy * yy);
+        if ( d < bestD )
+        {
+            best = i;
+            bestD = d;
+        }
+    }
+    const std::string name = _globalMapRegions.mask_map[best].PicName;
+    if ( name.empty() )
+        return _campaignMapLevels;
+    const std::string oldRsrc = Common::Env.SetPrefix("rsrc", "levels:");
+    NC_STACK_bitmap *mask = Utils::ProxyLoadImage({{NC_STACK_rsrc::RSRC_ATT_NAME, name}});
+    Common::Env.SetPrefix("rsrc", oldRsrc);
+    if ( !mask )
+    {
+        ypa_log_out("Continue: the campaign map's mask %s could not be read; every campaign level counts\n", name.c_str());
+        return _campaignMapLevels;
+    }
+    ResBitmap *bm = mask->GetBitmap();
+    if ( bm && bm->swTex )
+    {
+        _campaignMapLevels.assign(256, 0);
+        SDL_LockSurface(bm->swTex);
+        for ( int y = 0; y < bm->height; y++ )
+        {
+            const uint8_t *ln = (const uint8_t *)bm->swTex->pixels + y * bm->swTex->pitch;
+            for ( int x = 0; x < bm->width; x++ )
+                _campaignMapLevels[ln[x]] = 1;
+        }
+        SDL_UnlockSurface(bm->swTex);
+        _campaignMapLevels[0] = 0;
+    }
+    mask->Delete();
+    int n = 0;
+    for (unsigned char v : _campaignMapLevels)
+        n += v;
+    printf("[SEQ] continue: the campaign map shows %d levels\n", n);
+    return _campaignMapLevels;
+}
+
 void NC_STACK_ypaworld::GameShellInitBkgMode(int mode)
 {
     sb_0x4e75e8__sub1(this, mode);
@@ -2791,9 +3110,13 @@ void NC_STACK_ypaworld::GameShellInitBkgMode(int mode)
     {
         _firstContactFaction = 0;
         _briefScreen.Stage = TBriefengScreen::STAGE_NONE;
-        _globalMapRegions.SelectedRegion = 0;
+        // (the shared co-op map keeps its own view and region rectangles: this computer's campaign table is not touched)
+        if ( !CoopMap::Shown() )
+        {
+            _globalMapRegions.SelectedRegion = 0;
 
-        sb_0x4e75e8__sub0(this);
+            sb_0x4e75e8__sub0(this);
+        }
 
         _tipOfDayId = loadTOD(this, "tod.def");
 
@@ -2801,7 +3124,8 @@ void NC_STACK_ypaworld::GameShellInitBkgMode(int mode)
 
         if ( (v6 + 2490) > 2512 )
             v6 = 0;
-        writeTOD(this, "tod.def", v6);
+        if ( !CoopPage::KeepsTipOfDay() )   // a co-op session's briefing leaves the profile's tip of the day (coop_page.h)
+            writeTOD(this, "tod.def", v6);
     }
 }
 
@@ -2827,8 +3151,8 @@ bool NC_STACK_ypaworld::CreateTitleControls(){
 
     int v70 = 0;
     NC_STACK_button::button_64_arg btn_64arg;
-    // The Reforged title picture (HDTex::TitlePictureOn, src/title_picture.h) has a slot under each of the
-    // eight buttons, evenly spaced; else the 1998 places.
+    // Use even spacing for the Reforged title. The 1998 layout keeps
+    // SKIRMISH in the original gap after NETWORK.
     const bool evenTitle = HDTex::TitlePictureOn();
     auto titleY = [&](int i, double orig) { return _screenSize.y * (evenTitle ? TitlePicture::ButtonY(i) : orig); };
 
@@ -2862,8 +3186,39 @@ bool NC_STACK_ypaworld::CreateTitleControls(){
 
         if ( _GameShell->titel_button->Add(&btn_64arg) )
         {
+            // Port addition: SKIRMISH (src/skirmish_page.h), right after NETWORK; desktop only (the Quest and the VR
+            // builds have no page for it, TitlePicture::kSkirmishButton); failing to add it must not kill the shell
+            // the buttons below them move down one place for each (CO-OP CAMPAIGN, src/coop_page.h, right after
+            // SKIRMISH; in every build, right after NETWORK in the Quest and the VR builds; in the 1998 look the two share
+            // the gap before INPUT, one alone sits in its middle)
+            const int sk = TitlePicture::kSkirm + TitlePicture::kCoop;
+            if ( TitlePicture::kSkirmishButton )
+            {
+            btn_64arg.ypos = titleY(2, TitlePicture::kClassicSkirmY);
+            btn_64arg.caption = Locale::Text::Advanced(Locale::ADV_SKIRMISH);
+            btn_64arg.caption2.clear();
+            btn_64arg.upCode = UIWidgets::MAIN_MENU_EVENT_IDS::BTN_SKIRMISH_UP;
+            btn_64arg.pressedCode = 0;
+            btn_64arg.downCode = UIWidgets::MAIN_MENU_EVENT_IDS::ALL_DOWN;
+            btn_64arg.button_id = UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_SKIRMISH;
+            if ( !_GameShell->titel_button->Add(&btn_64arg) )
+                ypa_log_out("Titel: SKIRMISH button not added\n");
+            }
+            if ( TitlePicture::kCoopButton )
+            {
+                btn_64arg.ypos = titleY(2 + TitlePicture::kSkirm, TitlePicture::kClassicCoopY);
+                btn_64arg.caption = Locale::Text::Advanced(Locale::ADV_COOP);
+                btn_64arg.caption2.clear();
+                btn_64arg.upCode = UIWidgets::MAIN_MENU_EVENT_IDS::BTN_COOP_UP;
+                btn_64arg.pressedCode = 0;
+                btn_64arg.downCode = UIWidgets::MAIN_MENU_EVENT_IDS::ALL_DOWN;
+                btn_64arg.button_id = UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_COOP;
+                if ( !_GameShell->titel_button->Add(&btn_64arg) )
+                    ypa_log_out("Titel: CO-OP CAMPAIGN button not added\n");
+            }
+
             btn_64arg.xpos = _screenSize.x * 0.3328125;
-            btn_64arg.ypos = titleY(2, 0.4333333333333334);
+            btn_64arg.ypos = titleY(2 + sk, 0.4333333333333334);
             btn_64arg.width = _screenSize.x / 3;
             btn_64arg.caption = Locale::Text::Title(Locale::TITLE_INPUT);
             btn_64arg.caption2.clear();
@@ -2874,7 +3229,7 @@ bool NC_STACK_ypaworld::CreateTitleControls(){
 
             if ( _GameShell->titel_button->Add(&btn_64arg) )
             {
-                btn_64arg.ypos = titleY(3, 0.5125);
+                btn_64arg.ypos = titleY(3 + sk, 0.5125);
                 btn_64arg.caption = Locale::Text::Title(Locale::TITLE_SETTINGS);
                 btn_64arg.caption2.clear();
                 btn_64arg.upCode = UIWidgets::MAIN_MENU_EVENT_IDS::BTN_OPTIONS_UP;
@@ -2884,7 +3239,7 @@ bool NC_STACK_ypaworld::CreateTitleControls(){
 
                 if ( _GameShell->titel_button->Add(&btn_64arg) )
                 {
-                    btn_64arg.ypos = titleY(4, 0.5916666666666667);
+                    btn_64arg.ypos = titleY(4 + sk, 0.5916666666666667);
                     btn_64arg.caption = Locale::Text::Title(Locale::TITLE_PROFILE);
                     btn_64arg.caption2.clear();
                     btn_64arg.pressedCode = 0;
@@ -2911,7 +3266,7 @@ bool NC_STACK_ypaworld::CreateTitleControls(){
                             // the Quest); failing to add it must not kill the shell.
 #ifndef __ANDROID__
                             btn_64arg.xpos = _screenSize.x * 0.3328125;
-                            btn_64arg.ypos = titleY(5, 0.6541666666666667);
+                            btn_64arg.ypos = titleY(5 + sk, TitlePicture::kClassicCinemaY);
                             btn_64arg.width = _screenSize.x / 3;
                             btn_64arg.caption = Locale::Text::Advanced(Locale::ADV_CINEMA);
                             btn_64arg.caption2.clear();
@@ -2924,7 +3279,7 @@ bool NC_STACK_ypaworld::CreateTitleControls(){
 #endif
 
                             btn_64arg.xpos = _screenSize.x * 0.3328125;
-                            btn_64arg.ypos = titleY(6, 0.7166666666666667);
+                            btn_64arg.ypos = titleY(6 + sk, 0.7166666666666667);
                             btn_64arg.width = _screenSize.x / 3;
                             btn_64arg.caption = Locale::Text::Title(Locale::TITLE_HELP);
                             btn_64arg.caption2.clear();
@@ -2935,7 +3290,7 @@ bool NC_STACK_ypaworld::CreateTitleControls(){
 
                             if ( _GameShell->titel_button->Add(&btn_64arg) )
                             {
-                                btn_64arg.ypos = titleY(7, 0.7958333333333333);
+                                btn_64arg.ypos = titleY(7 + sk, 0.7958333333333333);
                                 btn_64arg.caption = Locale::Text::Title(Locale::TITLE_QUIT);
                                 btn_64arg.caption2.clear();
                                 btn_64arg.upCode = UIWidgets::MAIN_MENU_EVENT_IDS::BTN_QUIT_UP;
@@ -2996,8 +3351,121 @@ bool NC_STACK_ypaworld::CreateTitleControls(){
     }
 
     _GameShell->titel_button->HideScreen();
+    // CONTINUE (added when the profile has something to continue): looked at again before the title is used
+    _GameShell->titleContinueShown = false;
+    _GameShell->continueDirty = true;
     return true;
 }
+
+// CONTINUE on the title (src/continue_logic.h): the first button, with a caption line under it saying what it loads;
+// the other buttons move to make room (src/title_picture.h: ButtonYC in the Reforged title,
+// the kClassic* places in the 1998 look). An empty caption puts the title back
+// exactly as it is without CONTINUE.
+void NC_STACK_ypaworld::TitleSetContinue(const std::string &caption)
+{
+    UserData *u = _GameShell;
+    if ( !u || !u->titel_button )
+        return;
+    const bool show = !caption.empty();
+    const bool evenTitle = HDTex::TitlePictureOn();
+    // the buttons in title order and their 1998 places (CreateTitleControls); SKIRMISH and CO-OP CAMPAIGN only where the
+    // title has them
+    std::vector<int> kIds = {UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_SINGLE_PLAYER, UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_MULTIPLAYER,
+                             UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_INPUT_SETTINGS, UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_OPTIONS,
+                             UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_SAVE_LOAD, UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_CINEMA,
+                             UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_HELP, UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_QUIT};
+    std::vector<double> kOrigY = {0.2291666666666666, 0.3083333333333334, 0.4333333333333334, 0.5125, 0.5916666666666667,
+                                  TitlePicture::kClassicCinemaY, 0.7166666666666667, 0.7958333333333333};
+    if ( TitlePicture::kCoopButton )
+    {
+        kIds.insert(kIds.begin() + 2, UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_COOP);
+        kOrigY.insert(kOrigY.begin() + 2, TitlePicture::kClassicCoopY);
+    }
+    if ( TitlePicture::kSkirmishButton )
+    {
+        kIds.insert(kIds.begin() + 2, UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_SKIRMISH);
+        kOrigY.insert(kOrigY.begin() + 2, TitlePicture::kClassicSkirmY);
+    }
+    for ( int i = 0; i < (int)kIds.size(); i++ )
+    {
+        double y = kOrigY[i];
+        if ( evenTitle )
+            y = show ? TitlePicture::ButtonYC(i + 1) : TitlePicture::ButtonY(i);
+        else if ( show && i == 0 )
+            y = TitlePicture::kClassicGameY;
+        else if ( show && i == 1 )
+            y = TitlePicture::kClassicNetY;
+        else if ( show && kIds[i] == UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_SKIRMISH )
+            y = TitlePicture::kClassicSkirmYC;
+        else if ( show && kIds[i] == UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_COOP )
+            y = TitlePicture::kClassicCoopYC;   // (third in the Quest and the VR builds, which have no SKIRMISH)
+        NC_STACK_button::button_arg76 mv;
+        mv.butID = kIds[i];
+        mv.xpos = -1;
+        mv.ypos = _screenSize.y * y;
+        mv.width = -1;
+        u->titel_button->setXYWidth(&mv);
+    }
+
+    u->titel_button->Remove(UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_CONTINUE);
+    u->titel_button->Remove(UIWidgets::MAIN_MENU_WIDGET_IDS::LBL_CONTINUE);
+    u->titleContinueShown = false;
+    if ( show )
+    {
+        NC_STACK_button::button_64_arg b;
+        b.tileset_down = 19;
+        b.tileset_up = 18;
+        b.button_type = NC_STACK_button::TYPE_BUTTON;
+        b.field_3A = 30;
+        b.xpos = _screenSize.x * 0.3328125;
+        b.ypos = _screenSize.y * (evenTitle ? TitlePicture::ButtonYC(0) : TitlePicture::kClassicContY);
+        b.width = _screenSize.x / 3;
+        b.caption = Locale::Text::Advanced(Locale::ADV_TITLE_CONTINUE);
+        b.caption2.clear();
+        b.downCode = UIWidgets::MAIN_MENU_EVENT_IDS::ALL_DOWN;
+        b.pressedCode = 0;
+        b.button_id = UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_CONTINUE;
+        b.upCode = UIWidgets::MAIN_MENU_EVENT_IDS::BTN_CONTINUE_UP;
+        b.flags = NC_STACK_button::FLAG_BORDER | NC_STACK_button::FLAG_CENTER | NC_STACK_button::FLAG_TEXT;
+        b.txt_r = evenTitle ? TitlePicture::kCaptionR : _iniColors[68].r;
+        b.txt_g = evenTitle ? TitlePicture::kCaptionG : _iniColors[68].g;
+        b.txt_b = evenTitle ? TitlePicture::kCaptionB : _iniColors[68].b;
+        const bool added = u->titel_button->Add(&b) != 0;
+
+        // the caption line: passive (no codes, a zero-height click box), as wide as the screen allows round the
+        // centre, so a long mission name in any language stays on one line
+        NC_STACK_button::button_64_arg c;
+        c.button_type = NC_STACK_button::TYPE_CAPTION;
+        c.tileset_down = 16;
+        c.tileset_up = 16;
+        c.field_3A = 16;
+        c.xpos = _screenSize.x * 0.05;
+        c.ypos = _screenSize.y * (evenTitle ? TitlePicture::kContCapY : TitlePicture::kClassicContCapY);
+        c.width = _screenSize.x * 0.9;
+        c.caption = caption;
+        c.caption2.clear();
+        c.downCode = 0;
+        c.upCode = 0;
+        c.pressedCode = 0;
+        c.button_id = UIWidgets::MAIN_MENU_WIDGET_IDS::LBL_CONTINUE;
+        c.flags = NC_STACK_button::FLAG_TEXT | NC_STACK_button::FLAG_CENTER;
+        c.txt_r = evenTitle ? TitlePicture::kCaptionR : _iniColors[68].r;
+        c.txt_g = evenTitle ? TitlePicture::kCaptionG : _iniColors[68].g;
+        c.txt_b = evenTitle ? TitlePicture::kCaptionB : _iniColors[68].b;
+        if ( added && !u->titel_button->Add(&c) )
+            ypa_log_out("Titel: CONTINUE caption not added\n");
+        if ( added )
+            u->titleContinueShown = true;
+        else
+        {
+            ypa_log_out("Titel: CONTINUE button not added; the title stays as it is without it\n");
+            TitleSetContinue(std::string());
+            return;
+        }
+    }
+    HDTex::SetTitleContinueRows(evenTitle && u->titleContinueShown);
+}
+
 bool NC_STACK_ypaworld::CreateSubBarControls(){
     int v70 = 0;
     NC_STACK_button::button_64_arg btn_64arg;
@@ -3093,6 +3561,14 @@ bool NC_STACK_ypaworld::CreateSubBarControls(){
                 }
             }
         }
+    }
+    if ( v70 )
+    {
+        btn_64arg.xpos = dword_5A50B6_h + buttonsSpace;
+        btn_64arg.width = _screenSize.x - 2 * btn_64arg.xpos;
+        btn_64arg.button_id = btn_64arg.upCode = ReportBox::kFeedbackButton;
+        btn_64arg.caption = Locale::Text::Advanced(Locale::ADV_FB_TITLE);
+        v70 = _GameShell->sub_bar_button->Add(&btn_64arg);
     }
     if ( !v70 )
     {
@@ -3379,7 +3855,11 @@ bool NC_STACK_ypaworld::CreateInputControls()
     
     GuiList::tInit args;
     args.resizeable = false;
+#ifdef __ANDROID__
+    args.numEntries = World::INPUT_BIND_ALLY_HELP - 1;   // the Quest has no skirmish: no ally keys in its list
+#else
     args.numEntries = World::INPUT_BIND_MAX - 1;
+#endif
     args.shownEntries = 8;
     args.firstShownEntry = 0;
     args.selectedEntry = 0;
@@ -4879,6 +5359,124 @@ bool NC_STACK_ypaworld::CreateVideoControls()
         btn_64arg.button_id = OptionsLayout::ID_TOGFX;
         gfxOk = gfxOk && _GameShell->video_button->Add(&btn_64arg);
 
+        // the Sound and Game pages (src/options_layout.h): SOUND | GAME on the Options page, a Back on each page;
+        // not on the VR page (it keeps every row on its one page)
+#ifdef UA_VR_ENABLED
+        if ( !VR::Active() )
+#endif
+        {
+            const struct { int id; Locale::ADV text; } pageBtns[] = {
+                {OptionsLayout::ID_TOSOUND, Locale::ADV_OPT_SOUND},
+                {OptionsLayout::ID_TOGAME, Locale::ADV_OPT_GAME},
+                {OptionsLayout::ID_SOUNDBACK, Locale::ADV_GFX_BASIC},
+                {OptionsLayout::ID_GAMEBACK, Locale::ADV_GFX_BASIC},
+            };
+            for (const auto &pb : pageBtns)
+            {
+                btn_64arg.caption = Locale::Text::Advanced(pb.text);
+                btn_64arg.upCode = pb.id;   // click code = id
+                btn_64arg.button_id = pb.id;
+                gfxOk = gfxOk && _GameShell->video_button->Add(&btn_64arg);
+            }
+        }
+
+        // the rows that build their own controls (src/options_pages.h ROW_BUILT): caption + slider + number, box +
+        // caption, or a button, with the row's ids and codes; placed below with the others. Not on the VR page. A
+        // test build's recipe row only with UA_TEST_OPTIONS_ROW=1 (its slot stays free otherwise).
+#ifdef UA_VR_ENABLED
+        if ( !VR::Active() )
+#endif
+        for (size_t ri = 0; ri < OptionsPages::kRowCount; ri++)
+        {
+            const OptionsPages::Row &row = OptionsPages::kRows[ri];
+            if ( !(row.flags & OptionsPages::ROW_BUILT) )
+                continue;
+            if ( row.flags & OptionsPages::ROW_TEST )
+            {
+#ifdef UA_TEST_HOOKS
+                const char *tr = getenv("UA_TEST_OPTIONS_ROW");
+                if ( !tr || tr[0] != '1' )
+                    continue;
+                printf("options: test aid UA_TEST_OPTIONS_ROW: the recipe row is built (row %d)\n", row.key);
+#else
+                continue;
+#endif
+            }
+            NC_STACK_button::button_64_arg ra;
+            auto caption = [&](int id, const std::string &text, int flags) {
+                ra = NC_STACK_button::button_64_arg();
+                ra.button_type = NC_STACK_button::TYPE_CAPTION;
+                ra.tileset_down = 16;
+                ra.tileset_up = 16;
+                ra.field_3A = 16;
+                ra.width = menuWidth / 3;
+                ra.caption = text.empty() ? std::string(" ") : text;
+                ra.flags = flags;
+                ra.button_id = id;
+                ra.txt_r = _iniColors[60].r;
+                ra.txt_g = _iniColors[60].g;
+                ra.txt_b = _iniColors[60].b;
+                gfxOk = gfxOk && _GameShell->video_button->Add(&ra);
+            };
+            const std::string cap = OptionsRowText(row.caption);
+            if ( row.kind == OptionsPages::KIND_SLIDER )
+            {
+                caption(row.label, cap, NC_STACK_button::FLAG_TEXT);
+                NC_STACK_button::Slider sl;
+                sl.min = row.min;
+                sl.max = row.max;
+                sl.value = row.min;
+                ra = NC_STACK_button::button_64_arg();
+                ra.button_type = NC_STACK_button::TYPE_SLIDER;
+                ra.tileset_down = 18;
+                ra.tileset_up = 18;
+                ra.field_3A = 30;
+                ra.width = menuWidth / 2;
+                ra.caption = " ";
+                ra.downCode = row.onCode;
+                ra.upCode = row.offCode;
+                ra.pressedCode = row.moveCode;
+                ra.field_34 = &sl;
+                ra.button_id = row.control;
+                gfxOk = gfxOk && _GameShell->video_button->Add(&ra);
+                if ( row.value )
+                    caption(row.value, "0", NC_STACK_button::FLAG_CENTER | NC_STACK_button::FLAG_TEXT);
+            }
+            else if ( row.kind == OptionsPages::KIND_TOGGLE )
+            {
+                ra = NC_STACK_button::button_64_arg();
+                ra.button_type = NC_STACK_button::TYPE_CHECKBX;
+                ra.tileset_down = 19;
+                ra.tileset_up = 18;
+                ra.field_3A = 30;
+                ra.width = checkBoxWidth;
+                ra.caption = "g";
+                ra.caption2 = "g";
+                ra.downCode = row.onCode;
+                ra.upCode = row.offCode;
+                ra.button_id = row.control;
+                gfxOk = gfxOk && _GameShell->video_button->Add(&ra);
+                caption(row.label, cap, NC_STACK_button::FLAG_TEXT);
+            }
+            else
+            {
+                ra = NC_STACK_button::button_64_arg();
+                ra.button_type = NC_STACK_button::TYPE_BUTTON;
+                ra.tileset_down = 19;
+                ra.tileset_up = 18;
+                ra.field_3A = 30;
+                ra.width = menuWidth / 2;
+                ra.caption = cap.empty() ? std::string(" ") : cap;
+                ra.upCode = row.onCode;
+                ra.flags = NC_STACK_button::FLAG_BORDER | NC_STACK_button::FLAG_CENTER | NC_STACK_button::FLAG_TEXT;
+                ra.button_id = row.control;
+                ra.txt_r = _iniColors[68].r;
+                ra.txt_g = _iniColors[68].g;
+                ra.txt_b = _iniColors[68].b;
+                gfxOk = gfxOk && _GameShell->video_button->Add(&ra);
+            }
+        }
+
         // Reset tips (beginner tips, src/newcomer.h): right of the Game heading; not on the VR page
 #ifdef UA_VR_ENABLED
         if ( !VR::Active() )
@@ -5122,9 +5720,8 @@ bool NC_STACK_ypaworld::CreateVideoControls()
         m.box = checkBoxWidth;
         m.listX = buttonsSpace + v294 * 0.4;   // where the two drop-down lists were built to open
         m.listW = v294 * 0.6;
-        for (size_t i = 0; i < OptionsLayout::kItemCount; i++)
+        for (const OptionsLayout::Item &it : OptionsPages::AllItems())   // kItems and the built rows' controls
         {
-            const OptionsLayout::Item &it = OptionsLayout::kItems[i];
             if ( it.kind == OptionsLayout::K_HIDDEN || OptionsLayout::KeepsOwnPlace(it) )
                 continue;
             const OptionsLayout::Rect r = OptionsLayout::Place(it, m);
@@ -5807,6 +6404,11 @@ bool NC_STACK_ypaworld::CreateAboutControls(){
 }
 bool NC_STACK_ypaworld::CreateNetworkControls()
 {
+    // Ready takes the place of Start for a guest. Keep their widths identical.
+    const int bar = int(_screenSize.x * 0.7) - 3 * buttonsSpace;
+    const int actionWidth = bar * 22 / 100;
+    const int helpWidth = bar * 16 / 100;
+    const int helpX = 2 * (actionWidth + buttonsSpace);
     int posLeftPaddingX = (_screenSize.x * 0.3) / 2;
     
     GuiList::tInit args;
@@ -6030,7 +6632,7 @@ bool NC_STACK_ypaworld::CreateNetworkControls()
                                                 {
                                                     btn_64arg.xpos = 0;
                                                     btn_64arg.ypos = bottomButtonsY + _fontH;
-                                                    btn_64arg.width = button1LineWidth;
+                                                    btn_64arg.width = actionWidth;
                                                     btn_64arg.caption = Locale::Text::Netdlg(Locale::NETDLG_NEXT);
                                                     btn_64arg.caption2.clear();
                                                     btn_64arg.pressedCode = 0;
@@ -6039,9 +6641,9 @@ bool NC_STACK_ypaworld::CreateNetworkControls()
 
                                                     if ( _GameShell->network_button->Add(&btn_64arg) )
                                                     {
-                                                        btn_64arg.xpos = bottomThirdBtnPosX;
+                                                        btn_64arg.xpos = helpX;
                                                         btn_64arg.ypos = bottomButtonsY + _fontH;
-                                                        btn_64arg.width = button1LineWidth;
+                                                        btn_64arg.width = helpWidth;
                                                         btn_64arg.caption = Locale::Text::Common(Locale::CMN_HELP);
                                                         btn_64arg.caption2.clear();
                                                         btn_64arg.upCode = 1250;
@@ -6050,9 +6652,9 @@ bool NC_STACK_ypaworld::CreateNetworkControls()
 
                                                         if ( _GameShell->network_button->Add(&btn_64arg) )
                                                         {
-                                                            btn_64arg.xpos = bottomSecondBtnPosX;
+                                                            btn_64arg.xpos = actionWidth + buttonsSpace;
                                                             btn_64arg.ypos = bottomButtonsY + _fontH;
-                                                            btn_64arg.width = button1LineWidth;
+                                                            btn_64arg.width = actionWidth;
                                                             btn_64arg.caption = Locale::Text::Netdlg(Locale::NETDLG_CANCEL);
                                                             btn_64arg.caption2.clear();
                                                             btn_64arg.upCode = 1202;
@@ -6160,7 +6762,7 @@ bool NC_STACK_ypaworld::CreateNetworkControls()
                                                                                                     btn_64arg.field_3A = 16;
                                                                                                     btn_64arg.button_type = NC_STACK_button::TYPE_CAPTION;
                                                                                                     btn_64arg.xpos += buttonsSpace + checkBoxWidth;
-                                                                                                    btn_64arg.width = button1LineWidth - checkBoxWidth - buttonsSpace;
+                                                                                                    btn_64arg.width = actionWidth - checkBoxWidth - buttonsSpace;
                                                                                                     btn_64arg.caption = Locale::Text::Netdlg(Locale::NETDLG_READY);
                                                                                                     btn_64arg.caption2.clear();
                                                                                                     btn_64arg.downCode = 0;
@@ -6247,6 +6849,26 @@ bool NC_STACK_ypaworld::CreateNetworkControls()
             }
         }
     }
+    if ( v70 )
+    {
+        NC_STACK_button::button_64_arg feedback{};
+        feedback.button_type = NC_STACK_button::TYPE_BUTTON;
+        feedback.button_id = feedback.upCode = ReportBox::kFeedbackButton;
+        feedback.downCode = 1251;
+        feedback.tileset_down = 19;
+        feedback.tileset_up = 18;
+        feedback.field_3A = 30;
+        feedback.flags = NC_STACK_button::FLAG_BORDER | NC_STACK_button::FLAG_CENTER | NC_STACK_button::FLAG_TEXT;
+        feedback.txt_r = _iniColors[68].r;
+        feedback.txt_g = _iniColors[68].g;
+        feedback.txt_b = _iniColors[68].b;
+        feedback.xpos = helpX + helpWidth + buttonsSpace;
+        feedback.ypos = bottomButtonsY + _fontH;
+        feedback.width = bar - 2 * actionWidth - helpWidth;
+        feedback.caption = Locale::Text::Advanced(Locale::ADV_FB_TITLE);
+        v70 = _GameShell->network_button->Add(&feedback);
+    }
+
     if ( !v70 )
     {
         ypa_log_out("Unable to add network-button\n");
@@ -6390,6 +7012,13 @@ bool NC_STACK_ypaworld::OpenGameShell()
     _GameShell->InputConfigTitle[World::INPUT_BIND_HELP]        = Locale::Text::Inputs(Locale::INPUTS_HELP);
     _GameShell->InputConfigTitle[World::INPUT_BIND_ANALYZER]    = Locale::Text::Inputs(Locale::INPUTS_ANALYZER);
     _GameShell->InputConfigTitle[World::INPUT_BIND_REPORT]      = Locale::Text::Advanced(Locale::ADV_FB_INPUT);
+#ifndef __ANDROID__
+    _GameShell->InputConfigTitle[World::INPUT_BIND_ALLY_HELP]   = Locale::Text::Advanced(Locale::ADV_ALLY_INPUT_HELP);
+    _GameShell->InputConfigTitle[World::INPUT_BIND_ALLY_ATTACK] = Locale::Text::Advanced(Locale::ADV_ALLY_INPUT_ATTACK);
+    _GameShell->InputConfigTitle[World::INPUT_BIND_ALLY_HOLD]   = Locale::Text::Advanced(Locale::ADV_ALLY_INPUT_HOLD);
+    _GameShell->InputConfigTitle[World::INPUT_BIND_ALLY_TALK]   = Locale::Text::Advanced(Locale::ADV_ALLY_INPUT_TALK);
+    _GameShell->InputConfigTitle[World::INPUT_BIND_COOP_PING]   = Locale::Text::Advanced(Locale::ADV_PING_INPUT);
+#endif
 
  
 
@@ -6504,8 +7133,8 @@ bool NC_STACK_ypaworld::OpenGameShell()
         _GameShell->FreeFraction = (World::OWNER_GHOR_BIT | World::OWNER_MYKO_BIT | World::OWNER_TAER_BIT);
         _GameShell->SelectedFraction = World::OWNER_RESIST_BIT;
     }
-    else
-    {
+    else if ( !(CoopFlowNet::SessionKept() && _GameShell->netSelMode == UserData::NETSCREEN_INSESSION) )   // a kept co-op
+    {                                                                                                   // session stays
         _GameShell->yw_netcleanup();
         _GameShell->netSelMode = UserData::NETSCREEN_MODE_SELECT;
     }
@@ -6670,9 +7299,18 @@ void NC_STACK_ypaworld::GameShellBkgProcess()
 // A saved mission that could not be loaded after the mission was taken down: the menu comes back and says so
 // for SaveSafety::kNoticeMs (drawn by yw_DrawSaveNotice when no failed-save notice is up).
 static uint32_t s_loadFailedMs = 0;
+static int s_loadFailedText = Locale::ADV_SAVE_DAMAGED;   // what the notice says (a refused co-op save: its reason)
 void yw_NoteLoadFailed()
 {
     s_loadFailedMs = SDL_GetTicks() ? SDL_GetTicks() : 1;
+    s_loadFailedText = Locale::ADV_SAVE_DAMAGED;
+}
+
+// the same notice with another text (a saved co-op game refused in single player: src/coop_save_net.h)
+void yw_NoteLoadRefused(int textId)
+{
+    s_loadFailedMs = SDL_GetTicks() ? SDL_GetTicks() : 1;
+    s_loadFailedText = textId;
 }
 
 // The saving-failed notice's rectangle this frame (empty when none is up): the one place its rows are worked out, used
@@ -6709,7 +7347,7 @@ DisplayLayout::Box yw_LoadFailedBox(NC_STACK_ypaworld *yw)
 #else
     if ( !s_loadFailedMs || (uint32_t)(SDL_GetTicks() - s_loadFailedMs) >= SaveSafety::kNoticeMs || yw_SaveNoticeBox(yw).h > 0 )
         return DisplayLayout::Box();
-    const std::string t = Locale::Text::Advanced(Locale::ADV_SAVE_DAMAGED);
+    const std::string t = Locale::Text::Advanced(s_loadFailedText);
     const int tw = GFX::Engine.TextWidth(t);
     const int w = std::min((int)yw->_screenSize.x, tw >= 0 ? tw : (int)yw->_guiTiles[15]->GetWidth(t));
     return DisplayLayout::Box((yw->_screenSize.x - w) / 2, yw->_upScreenBorder + yw->_fontH * 2, w, yw->_guiTiles[15]->h);
@@ -6732,7 +7370,7 @@ void yw_DrawSaveNotice(NC_STACK_ypaworld *yw)
             FontUA::set_xpos(&lb, 0);
             FontUA::set_ypos(&lb, yw->_upScreenBorder + yw->_fontH * 2);
             FontUA::set_txtColor(&lb, 255, 96, 64);
-            FontUA::FormateCenteredSkipableItem(yw->_guiTiles[15], &lb, Locale::Text::Advanced(Locale::ADV_SAVE_DAMAGED), yw->_screenSize.x);
+            FontUA::FormateCenteredSkipableItem(yw->_guiTiles[15], &lb, Locale::Text::Advanced(s_loadFailedText), yw->_screenSize.x);
             FontUA::set_end(&lb);
             GFX::Engine.ProcessDrawSeq(lb);
         }
@@ -6765,9 +7403,10 @@ void yw_DrawSaveNotice(NC_STACK_ypaworld *yw)
 
 void yw_NoteTooltipBox(const DisplayLayout::Box &b); // yw_game_ui.cpp
 
-void draw_tooltip(NC_STACK_ypaworld *yw)
+void draw_tooltip(NC_STACK_ypaworld *yw, bool keyboardHint)
 {
-    if ( yw->_mouseGrabbed || (yw->_toolTipId && !yw->_mouseCursorHidden) )
+    // The idle pointer hides before a keyboard entry hint has finished.
+    if ( yw->_mouseGrabbed || (yw->_toolTipId && (keyboardHint || !yw->_mouseCursorHidden)) )
     {
         int v15 = -(yw->_fontH + yw->_downScreenBorder + yw->_fontH / 4);
         std::string v2;
@@ -6890,6 +7529,9 @@ void NC_STACK_ypaworld::ProcessGameShell()
     SFXEngine::SFXe.sb_0x424c74();
     
     ReportBox::Draw(this); // Send Feedback (src/report_box.h): over the menu screen's buttons; nothing unless open
+#ifdef UA_TEST_HOOKS
+    CoopPage::ShotAid(this); // UA_COOP_SHOT: screenshots of menu frames (src/coop_page.h)
+#endif
 
     GFX::Engine.EndFrame();
 
@@ -6922,8 +7564,60 @@ void NC_STACK_ypaworld::ProcessGameShell()
 }
 
 
+// A quiet entry (src/coop_tactical.h: a shared guest's station message that arrived late or during a shared pause): its
+// lines go into the message log only: no line over the play view, no voice, not the last sender (no blinking mark, no
+// "last message" jump to it), its time the previous entry's (no blink window moves), never written over by the next
+// low-priority message
+static void yw_LogQuiet(NC_STACK_ypaworld *yw, const std::string &txt)
+{
+    size_t at = 0;
+    while ( at < txt.size() )
+    {
+        const size_t nl = txt.find('\n', at);
+        const size_t len = (nl == std::string::npos ? txt.size() : nl) - at;
+        if ( len )
+        {
+            const int when = info_log.msgs[info_log.field_24C].field_4;
+            info_log.msg_count++;
+            if ( info_log.msg_count >= 64 )
+                info_log.msg_count = 0;
+            if ( info_log.field_254 == info_log.msg_count )
+            {
+                info_log.field_254++;
+                if ( info_log.field_254 >= 64 )
+                    info_log.field_254 = 0;
+            }
+            if ( ++info_log.numEntries > 64 )
+                info_log.numEntries = 64;
+            inflog_msg *m = &info_log.msgs[info_log.msg_count];
+            m->id = 0;
+            m->field_4 = when;
+            m->field_8 = 0;
+            const size_t n = std::min(len, sizeof(m->txt) - 1);
+            memcpy(m->txt, txt.data() + at, n);
+            m->txt[n] = 0;
+            info_log.field_24C = info_log.msg_count;
+            info_log.field_250 = 100;
+#ifdef UA_TEST_HOOKS
+            printf("[TAC] t=%u quiet log line: %s\n", yw->_timeStamp, m->txt);
+            fflush(stdout);
+#endif
+        }
+        if ( nl == std::string::npos )
+            break;
+        at = nl + 1;
+    }
+    (void)yw;
+}
+
 void NC_STACK_ypaworld::ypaworld_func159(yw_arg159 *arg)
 {
+    if ( arg->logOnly )
+    {
+        yw_LogQuiet(this, arg->txt);
+        return;
+    }
+
     // UA_RADIO=1 only: this is the engine's single chokepoint for "something
     // noteworthy happened", so one hook here covers every event the game
     // already considers radio-worthy. No-op when the variable is unset.
@@ -7083,7 +7777,12 @@ size_t NC_STACK_ypaworld::ypaworld_func161(yw_arg161 *arg)
                             if ( _levelInfo.Mode != 1 )
                             {
                                 yw_InitSquads(mapp.Squads);
-                                InitBuddies();
+                                // a skirmish starts with the chosen stations only: the campaign's carried units stay
+                                // in the campaign (their records come back with the pre-mission copy) (skirmish.h)
+                                // (and none without a player station: a damaged mission whose station could not be made; the
+                                // caller refuses such a mission)
+                                if ( !Skirmish::Active() && _userRobo )
+                                    InitBuddies();
 
                                 for (int yy = 0; yy < _mapSize.y; yy++)
                                 {
@@ -7628,8 +8327,29 @@ int NC_STACK_ypaworld::LoadingParseSaveFile(const std::string &filename)
 
     // a saved game: no included files, a number that cannot be read is an error (no message box)
     World::Parsers::SaveBact::ResetLoadState();
-    return ScriptParser::ParseFile(filename, parsers, ScriptParser::FLAG_NO_SCOPE_SKIP | ScriptParser::FLAG_NO_INCLUDE |
+    return ParseSaveSource(filename, parsers, ScriptParser::FLAG_NO_SCOPE_SKIP | ScriptParser::FLAG_NO_INCLUDE |
                                    ScriptParser::FLAG_STRICT_NUMBERS);
+}
+
+// the save file, or the bytes LoadGameText gave (a CR before a LF left out, as a text-mode read leaves it)
+bool NC_STACK_ypaworld::ParseSaveSource(const std::string &saveFile, ScriptParser::HandlersList &parsers, int flags)
+{
+    if ( !_loadSaveText )
+        return ScriptParser::ParseFile(saveFile, parsers, flags);
+    std::string text;
+    text.reserve(_loadSaveText->size());
+    for ( size_t i = 0; i < _loadSaveText->size(); i++ )
+        if ( !((*_loadSaveText)[i] == '\r' && i + 1 < _loadSaveText->size() && (*_loadSaveText)[i + 1] == '\n') )
+            text += (*_loadSaveText)[i];
+    return ScriptParser::ParseStringList(SaveSafety::SplitLines(text), parsers, flags);
+}
+
+size_t NC_STACK_ypaworld::LoadGameText(const std::string &name, const std::string &text)
+{
+    _loadSaveText = &text;
+    const size_t r = LoadGame(name);
+    _loadSaveText = nullptr;
+    return r;
 }
 
 void NC_STACK_ypaworld::LoadingUnitsRefresh()
@@ -7667,7 +8387,7 @@ size_t NC_STACK_ypaworld::LoadGame(const std::string &saveFile)
 {
     bool loadOK = false;
 
-    if ( !uaFileExist(saveFile) )
+    if ( !_loadSaveText && !uaFileExist(saveFile) )
         return _loadLookSnapshot ? 0 : 1; // the look snapshot must be there; the 1998 slots keep their old meaning
 
     if ( saveFile.find(".sgm") != std::string::npos || saveFile.find(".SGM") != std::string::npos )
@@ -7683,7 +8403,7 @@ size_t NC_STACK_ypaworld::LoadGame(const std::string &saveFile)
         new World::Parsers::SaveLevelNumParser(this, &lvlnum),
     };
 
-    ScriptParser::ParseFile(saveFile, parsers, ScriptParser::FLAG_NO_INCLUDE | ScriptParser::FLAG_STRICT_NUMBERS);
+    ParseSaveSource(saveFile, parsers, ScriptParser::FLAG_NO_INCLUDE | ScriptParser::FLAG_STRICT_NUMBERS);
 
     // a file without a level number (damaged, cut off, a 4-byte file) is not a save: building a level from
     // an unset number crashed the game
@@ -7760,6 +8480,25 @@ size_t NC_STACK_ypaworld::LoadGame(const std::string &saveFile)
         return 0;
     }
 
+    // a training lesson saved after its question was put (the comment line SaveGame writes): not asked again. A
+    // mission save only (not the look switch's snapshot, nor a restart from the mission's start)
+    if ( !_loadLookSnapshot && (saveFile.find(".sgm") != std::string::npos || saveFile.find(".SGM") != std::string::npos) )
+    {
+        std::string text;
+        if ( _loadSaveText )
+            text = *_loadSaveText;
+        else if ( FSMgr::FileHandle *f = uaOpenFileAlloc(saveFile, "r") )
+        {
+            char buf[16384];
+            size_t n;
+            while ( (n = f->read(buf, sizeof(buf))) > 0 )
+                text.append(buf, n);
+            delete f;
+        }
+        if ( text.find(fmt::sprintf("\n; lesson question asked %d", _levelInfo.LevelID)) != std::string::npos )
+            Newcomer::LessonAskedInSave(this);
+    }
+
     dword_5A7A80++;
     bact_id++;
 
@@ -7800,6 +8539,9 @@ size_t NC_STACK_ypaworld::LoadGame(const std::string &saveFile)
 size_t NC_STACK_ypaworld::SaveGame(const std::string &saveFile)
 {
     bool write_ok = true;
+    // a skirmish is never written anywhere: no save, restart, look snapshot or resume file (skirmish.h)
+    if ( Skirmish::RefuseSave(saveFile.c_str()) )
+        return 0;
 
     // the look switch's snapshot (SaveLookSnapshot) is not the player's save: it never
     // touches the profile's "older save" marker or any other profile file
@@ -7882,6 +8624,11 @@ size_t NC_STACK_ypaworld::SaveGame(const std::string &saveFile)
         write_ok = yw_write_masks(this, fil) && write_ok;
     }
     
+    // a training lesson saved after the game asked how to go on (Newcomer::LessonGoalMet): a comment line, which every
+    // reader of saves skips (older builds too); the load reads it back so the loaded lesson does not ask again
+    if ( !_saveLookSnapshot && Newcomer::LessonEndAsked() )
+        fil->printf("\n; lesson question asked %d\n", _levelInfo.LevelID);
+
     if (_script)
     {
         std::string buf = _script->GetSaveString();
@@ -7922,6 +8669,15 @@ size_t NC_STACK_ypaworld::SaveGame(const std::string &saveFile)
         return 0;
     }
 
+    // a saved co-op game (src/coop_save_net.h): its co-op header in front of the 1998 body; it is not the profile's
+    // mission save, so the older-save marker stays as it is
+    const bool coopSave = CoopSaveNet::Wrapping();
+    if ( coopSave )
+    {
+        // the bytes only, taken in this frame: the host's save writes, syncs and reads them back off the frame
+        CoopSaveNet::Capture(memFile.Data());
+        return 1;
+    }
     if ( !uaReplaceFile(saveFile, memFile.Data()) )
     {
         SaveSafety::NoteFailure(saveFile, SDL_GetTicks());
@@ -7929,7 +8685,7 @@ size_t NC_STACK_ypaworld::SaveGame(const std::string &saveFile)
     }
 
     // the older-save marker goes only once the new mission save is on disk
-    if ( issgm_save && uaFileExist(fmt::sprintf("save:%s/sgisold.txt", _GameShell->UserName))
+    if ( issgm_save && !coopSave && uaFileExist(fmt::sprintf("save:%s/sgisold.txt", _GameShell->UserName))
          && !uaDeleteFile( fmt::sprintf("save:%s/sgisold.txt", _GameShell->UserName) ) )
         ypa_log_out("Note: sgisold.txt could not be removed; the older-save warning stays\n");
 
@@ -7949,14 +8705,10 @@ bool NC_STACK_ypaworld::SaveLookSnapshot(const std::string &saveFile)
 // The name of the pre-mission snapshot (UserData::SaveBuildProtoState).
 static const char *const kBuildProtoSnapshotName = "settings.tmp";
 
-bool NC_STACK_ypaworld::SaveSettings(UserData *usr, const std::string &fileName, uint32_t sdfMask)
+// The settings text of the given parts, built in memory (no file is touched; the callsign file is written by the user
+// part only when a profile is saved, src/coop_page.h). `name` is only for the log and the saving-failed notice.
+bool NC_STACK_ypaworld::SettingsText(UserData *usr, uint32_t sdfMask, std::string *out, const std::string &fileName)
 {
-    if ( fileName.empty() )
-    {
-        ypa_log_out("No names for save action\n");
-        return false;
-    }
-
     // Built in memory and written to disk in one step once every part is complete
     // (save_safety.h). Before, the file was opened (emptied) first, so a save that
     // failed part way, or a folder that refused the write, could leave the profile
@@ -8026,11 +8778,46 @@ bool NC_STACK_ypaworld::SaveSettings(UserData *usr, const std::string &fileName,
         SaveSafety::NoteFailure(fileName, SDL_GetTicks());
         return false;
     }
+    *out = memFile.Data();
+    return true;
+}
+
+// Start-up: put back the clean state taken before the first profile was read, so that a profile that failed half way
+// leaves nothing in the next attempt (main.cpp). Parsed as the pre-mission snapshot is, from memory.
+bool NC_STACK_ypaworld::RestoreSettingsText(const std::string &text)
+{
+    const std::string keep = _GameShell->BuildProtoSnapshot;
+    _GameShell->BuildProtoSnapshot = text;
+    _GameShell->IgnoreScoreSaving = true; // (nothing is saved on the way)
+    const bool ok = LoadSettings(kBuildProtoSnapshotName, _GameShell->UserName, World::SDF_ALL, false, false) != 0;
+    _GameShell->BuildProtoSnapshot = keep;
+    return ok;
+}
+
+bool NC_STACK_ypaworld::SaveSettings(UserData *usr, const std::string &fileName, uint32_t sdfMask)
+{
+    if ( fileName.empty() )
+    {
+        ypa_log_out("No names for save action\n");
+        return false;
+    }
+
+    // a co-op session's live campaign state may hold a briefing's, a mission's or a debriefing's rules, or could not be
+    // put back: no profile file is written from it (src/coop_page.h)
+    if ( !CoopPage::ProfileWriteAllowed(fileName) )
+    {
+        SaveSafety::NoteFailure(fileName, SDL_GetTicks());   // reported as a save that failed (the notice is shown)
+        return false;
+    }
+
+    std::string data;
+    if ( !SettingsText(usr, sdfMask, &data, fileName) )
+        return false;
 
 #ifdef __ANDROID__
     // Quest: unchanged for this desktop release (the snapshot is the settings.tmp file)
     if ( fileName == kBuildProtoSnapshotName )
-        return uaReplaceFile(fmt::sprintf("save:%s", fileName), memFile.Data());
+        return uaReplaceFile(fmt::sprintf("save:%s", fileName), data);
 #endif
 
     // The state an aborted mission goes back to: kept in memory, so it never depends
@@ -8038,13 +8825,13 @@ bool NC_STACK_ypaworld::SaveSettings(UserData *usr, const std::string &fileName,
     if ( fileName == kBuildProtoSnapshotName )
     {
         if ( usr )
-            usr->BuildProtoSnapshot = memFile.Data();
-        if ( !uaReplaceFile(fmt::sprintf("save:%s", fileName), memFile.Data()) )
+            usr->BuildProtoSnapshot = data;
+        if ( !uaReplaceFile(fmt::sprintf("save:%s", fileName), data) )
             ypa_log_out("Note: %s not written (save folder not writable?); the copy in memory is used\n", fileName.c_str());
         return true;
     }
 
-    if ( !uaReplaceFile(fmt::sprintf("save:%s", fileName), memFile.Data()) )
+    if ( !uaReplaceFile(fmt::sprintf("save:%s", fileName), data) )
     {
         SaveSafety::NoteFailure(fileName, SDL_GetTicks());
         return false;
@@ -8184,6 +8971,10 @@ size_t NC_STACK_ypaworld::LoadSettings(const std::string &fileName, const std::s
     if ( updateGameShell )
         UpdateGameShell(); // Update menu values
 
+    // a profile loaded again after a co-op session could not put its campaign back (src/coop_page.h)
+    if ( (sdfMask & World::SDF_PROTO) && fileName != kBuildProtoSnapshotName )
+        CoopPage::ProfileLoaded(this, userName);
+
     return 1;
 }
 
@@ -8196,6 +8987,11 @@ bool NC_STACK_ypaworld::ReloadInput(size_t id)
         return false;
 
     UserData::TInputConf &kconf = _GameShell->InputConfig.at(id);
+
+    // the ally's keys (src/ally_keys.h) and the co-op ping are not in the engine's hotkey table: only their own code
+    // reads their rows
+    if ( id >= (size_t)World::INPUT_BIND_ALLY_HELP && id <= (size_t)World::INPUT_BIND_COOP_PING )
+        return true;
 
     if ( Input::Engine.KeyNamesTable.at(kconf.PKeyCode).Name.empty() )
         return false;
@@ -8354,17 +9150,38 @@ void NC_STACK_ypaworld::ypaworld_func177(yw_arg177 *arg)
     if ( arg->bact == _userRobo )
         _playerHSDestroyed = true;
 
+    // a station destroyed by its own ally (blast, crossfire): the kill stays the ally's, but it wins nothing: no
+    // beam bonus and no sectors; they stay with the dead owner as after a kill by no one (relations.h)
+    if ( Relations::Allied(arg->bact->_owner, arg->field_4) )
+    {
+#ifdef UA_TEST_HOOKS
+        Skirmish::NoteDropped("an allied station's death: no sectors, no bonus for its ally");
+#endif
+        return;
+    }
+
     if ( _userRobo )
     {
         if ( _userRobo->_owner == arg->field_4 )
             _beamEnergyCapacity += _beamEnergyAdd;
     }
 
+    // a shared station's guest works out neither the hand-over nor its technology awards: the host does, its sectors
+    // arrive through the sector sync and each award through the shared upgrade message (src/net_shared.h)
+    if ( NetIsSharedGuest() )
+        return;
+
+    // another station of the same owner keeps the sectors, but not a wreck of one (handover_rule.h)
     for ( NC_STACK_ypabact* &unit : _unitsList )
     {
-        if ( unit->_bact_type == BACT_TYPES_ROBO && unit != arg->bact && arg->bact->_owner == unit->_owner )
+        const Handover::Station other = { unit->_bact_type == BACT_TYPES_ROBO, unit == arg->bact, unit->_owner,
+                                          unit->_status == BACT_STATUS_DEAD,
+                                          (unit->_status_flg & (BACT_STFLAG_DEATH1 | BACT_STFLAG_DEATH2)) != 0 };
+        if ( Handover::KeepsSectors(other, arg->bact->_owner) )
             return;
     }
+
+    _sectorsHandedTo[arg->bact->_owner & 7] = arg->field_4;
 
     for (int i = 0; i < _mapSize.y; i++)
     {
@@ -8392,16 +9209,36 @@ void NC_STACK_ypaworld::ypaworld_func177(yw_arg177 *arg)
             if ( v15.PurposeType == cellArea::PT_TECHUPGRADE && v15.owner == _userRobo->_owner )
             {
 
-                if ( _isNetGame )
+                const int gem = v15.PurposeIndex;
+                if ( NetVersus() )
                     sub_47C29C(this, &v15, v15.PurposeIndex);
                 else
                     yw_ActivateWunderstein(&v15, v15.PurposeIndex);
+                yw_NetSharedUpgrade(this, j, i, gem);   // a shared host: the guests take it too (as a captured one)
                 
                 HistoryEventAdd( World::History::Upgrade(j, i, v15.owner, _techUpgrades[ _upgradeId ].Type, _upgradeVehicleId, _upgradeWeaponId, _upgradeBuildId) );
             }
 
         }
     }
+}
+
+// A sector hit from another machine (UAMSG_SECTORENERGY) may have been sent before that machine learnt of a station's
+// death and still name the dead owner: it stands for the one the sectors went to here, unless the owner has a living
+// station again (handover_rule.h)
+int NC_STACK_ypaworld::LateHitOwner(int sectOwner)
+{
+    if ( sectOwner <= 0 || sectOwner >= World::FRACTION_MAXCOUNT || !_sectorsHandedTo[sectOwner] )
+        return sectOwner;
+
+    for ( NC_STACK_ypabact *unit : _unitsList )
+    {
+        const Handover::Station s = { unit->_bact_type == BACT_TYPES_ROBO, false, unit->_owner, unit->_status == BACT_STATUS_DEAD,
+                                      (unit->_status_flg & (BACT_STFLAG_DEATH1 | BACT_STFLAG_DEATH2)) != 0 };
+        if ( Handover::KeepsSectors(s, sectOwner) )
+            return sectOwner;
+    }
+    return Handover::LateHitOwner(sectOwner, _sectorsHandedTo);
 }
 
 //179 method in yw_net
@@ -8454,9 +9291,42 @@ void NC_STACK_ypaworld::ypaworld_func180(yw_arg180 *arg)
 }
 
 
+// Shared station (src/net_shared.h): every message carries the sender's seat; a guest sends nothing that speaks for
+// the world (it simulates nothing); the start message says the mode. Outside a shared session nothing changes.
+bool yw_NetSharedOutgoing(NC_STACK_ypaworld *yw, uamessage_base *data)
+{
+    if ( !g_netShared.Active() )
+    {
+        // the reserved bytes a shared session writes are 0 in every other game (reused buffers included)
+        data->p[0] = 0;
+        data->p[1] = 0;
+        data->p[2] = 0;   // the phase byte a shared session writes (no 1998 message writes it)
+#ifdef UA_TEST_HOOKS
+        yw_NetTestCountHeader(data);   // the reserved header bytes as they leave (a versus game after a shared one)
+#endif
+        return true;
+    }
+    if ( g_netShared.Guest() && !NetShared::GuestMayOriginate(data->msgID, g_netShared.PhaseNow(yw->_isNetGameStarted)) )
+    {
+        static uint32_t dropped = 0;
+        if ( ++dropped <= 5 || (dropped % 500) == 0 )
+            log_netlog("[SHARED] a guest does not send message %u (it simulates nothing; %u held back)\n", data->msgID, dropped);
+        return false;
+    }
+    NetShared::PutSeat(data, g_netShared.mySeat);
+    // byte 14: the start message says the mode; every other shared message carries this start's tag (src/coop_flow.h
+    // StartTag; 0 before the first start), so a message of an earlier start is dropped before its handler
+    NetShared::PutMode(data, (data->msgID == UAMSG_LOAD && g_netShared.Host()) ? NetShared::kModeShared
+                                                                             : CoopFlow::StartTag(g_netShared.startId));
+    NetMsgCheck::PutPhase(data, g_netShared.PhaseNow(yw->_isNetGameStarted));   // byte 15: the sender's phase
+    return true;
+}
+
 bool NC_STACK_ypaworld::NetSendMessage(uamessage_base *data, size_t dataSize, const std::string &recvID, bool garantee)
 {
     if (_GameShell->noSent)
+        return false;
+    if ( !yw_NetSharedOutgoing(this, data) )
         return false;
 
     return _netDriver->Send(data, dataSize, recvID, garantee);
@@ -8466,9 +9336,16 @@ bool NC_STACK_ypaworld::NetBroadcastMessage(uamessage_base *data, size_t dataSiz
 {
     if (_GameShell->noSent)
         return false;
+    if ( !yw_NetSharedOutgoing(this, data) )
+        return false;
     
     if ( _GameShell->netPlayerOwner != 0 && data->msgID != UAMSG_VHCLENERGY )
         _GameShell->msgcount++; 
+
+    // a shared station's guest: only the host uses what a guest says (ready, receipts, checksums, summaries), so it
+    // goes to the host's connection alone instead of being relayed to every other guest (chat still goes to all)
+    if ( g_netShared.Guest() && data->msgID != UAMSG_MESSAGE && _netDriver->HostId() )
+        return _netDriver->SendTo(_netDriver->HostId(), data, dataSize, garantee);
 
     return _netDriver->Broadcast(data, dataSize, garantee);
 }
@@ -8561,7 +9438,9 @@ size_t NC_STACK_ypaworld::ypaworld_func183(yw_arg161 *arg)
             ypa_log_out("Warning: in YWM_ADVANCEDCREATELEVEL: YWM_CREATELEVEL %d failed!\n", arg->lvlID);
     }
 
-    if ( v6 )
+    bool restartFile = v6 != 0;
+    restartFile = restartFile && !Skirmish::RefuseSave("the restart file"); // skirmish.h: never in the campaign slots
+    if ( restartFile )
     {
         if ( !SaveGame(fmt::sprintf("save:%s/%d.rst", _GameShell->UserName, _levelInfo.LevelID)) )
             ypa_log_out("Warning: could not create restart file for level %d, user %s.\n", _levelInfo.LevelID, _GameShell->UserName.c_str());
@@ -9006,7 +9885,8 @@ void NC_STACK_ypaworld::SetMapSize(const Common::Point &sz)
 
 bool NC_STACK_ypaworld::IsGamePlaySector(const Common::Point &sz) const
 {
-    return sz.x > 0 && sz.x < (_mapSize.x - 1) && sz.y > 0 && sz.y < (_mapSize.y - 1);
+    return sz.x > 0 && sz.x < (_mapSize.x - 1) && sz.y > 0 && sz.y < (_mapSize.y - 1)
+        && (uint32_t)sz.x < _cells.Width() && (uint32_t)sz.y < _cells.Height(); // and the sectors still exist
 }
 
 bool NC_STACK_ypaworld::IsSectorBorder(const Common::Point &sz, int border) const
@@ -9016,7 +9896,9 @@ bool NC_STACK_ypaworld::IsSectorBorder(const Common::Point &sz, int border) cons
 
 bool NC_STACK_ypaworld::IsSector(const Common::Point &sz) const
 {
-    return sz.x >= 0 && sz.x < _mapSize.x  && sz.y >= 0 && sz.y < _mapSize.y;
+    // the map size can outlive the sectors (a late call after the level is freed): check the sectors too
+    return sz.x >= 0 && sz.x < _mapSize.x  && sz.y >= 0 && sz.y < _mapSize.y
+        && (uint32_t)sz.x < _cells.Width() && (uint32_t)sz.y < _cells.Height();
 }
 
 Common::PlaneVector<cellArea> &NC_STACK_ypaworld::Sectors()

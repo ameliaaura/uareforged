@@ -2,9 +2,97 @@
 
 What changed for players in each release. The format follows [Keep a Changelog](https://keepachangelog.com/);
 versions follow [Semantic Versioning](https://semver.org/) loosely (0.x: anything may still change).
-Desktop apps (macOS, Windows) and the Quest app have their own version numbers.
+Desktop apps (macOS, Windows and Linux) and the Quest app have their own version numbers.
 
 ## [Unreleased]
+
+## [0.9.3] - Desktop - 2026-12-16
+
+### Added
+- **Multiplayer invite codes.** Host a versus match with a private code or connect by IP, including a Tailscale address.
+- **In-game feedback.** Report a problem or suggest an idea from a lobby or the results screen. Check Your reports for replies.
+- **Lobby chat.** Read three lines at a time and scroll through earlier messages. The host’s Start mission button lights up when everyone is ready.
+- **A campaign for up to four players.** Open **Co-op Campaign** and choose **Invite a friend** or
+  **Join a friend**. Use the same build on every computer. The host chooses the mission. Each guest
+  chooses **I'm ready** before the host starts the briefing.
+- **Choose the name your friends see.** Select **Change** beside **Your co-op name** on the first
+  co-op screen, type your name and choose **Done**. Each profile remembers its own name. You can
+  change it on **Join a friend** without losing an invitation. Outlined boxes show where to type
+  a code, an address, a chat message or a manual reply.
+- **Short invitations on desktop.** When the invitation service is available, the host can send a link
+  or share a six-character code. Guests choose **Connect** before the game looks up the invite. The two
+  games exchange connection details automatically. Game traffic travels directly between the players.
+  Send invites privately. Anyone with a valid code can use it.
+- **Play again with the same host.** Choose **Copy a return link** to share a reusable invitation.
+  Guests who join through it can choose **Save for next time** in the lobby. Next time, choose
+  **Play again with** the saved name, then **Connect**. The host decides whether to let someone in
+  on every visit. Accept only requests you expect. A link cannot tell you who is asking.
+- **Control saved links.** Each profile can store up to four hosts on this device. Open
+  **Join a friend → Network → Forget saved link** to remove one. Hosts can use
+  **Network → Turn off my return link** to retire a link and replace the current invitation.
+- **Games on your home network.** The host can turn on **Show to people on this network**.
+  Nearby players can then select the game from a list. The host chooses **Let in** or **Refuse**.
+  Network listing starts off.
+- **Connection help.** The menu highlights the next action. If a short code cannot be used,
+  the host can copy a long invite from **Network**. Send a manual reply only if the game asks for it.
+  Connections can still fail if a router, firewall or network provider blocks direct game traffic.
+- **Remove a player.** The host can remove a guest and stop their automatic rejoin. The guest can
+  still come back with a working invitation.
+- **Delete a co-op save.** Select the save and press Delete, Backspace or X on a controller.
+  Confirm to remove just that co-op save. Single-player progress is separate.
+
+### Changed
+- With Modern controls, use W and S to tilt a helicopter and R and F to climb and descend.
+- **Network games: safer to host over the internet.** Joining now takes one extra quick exchange with the host
+  before a seat is given, and every packet from a joined player carries a private code only that player and the host
+  know, so someone else cannot knock a player out or send moves in their name. A host also limits how many joins it
+  takes from one address (up to four players from one home connection still work), ignores half-sent messages that
+  never finish, and stops passing on oversized or flooding messages to the other players. Games of this version
+  cannot join games of older versions and the other way round; both show *Cannot join: different version*.
+- **Log files stay small.** Lines caused by bad or repeated network messages are printed only a few times, and the
+  network log stops at 16 MB a session. The launcher keeps the engine log under 64 MB a launch (on Windows it stops
+  writing at the limit; on macOS and Linux it stops writing at the limit and moves an oversized launcher log aside to
+  `launcher.old.log`).
+
+### Fixed
+- **Versus lobby: two players can no longer end up with the same faction.** A player's faction change is applied only
+  when the faction is on the map and nobody else holds it, and the faction it gives up is the one the lobby knows it
+  had, so a late or odd message cannot free another player's faction.
+- **Logs stay bounded on every platform.** The game's own log (`ypa_log.txt`) now has a size cap for each run as a
+  whole, not only for its network lines. In the launchers' logs the line that says the cap was reached now fits inside
+  the cap, appears once even when the game restarts itself, and nothing slips in after it. On macOS and Linux a
+  `launcher.log` past half its cap is set aside at the next launch, so the game's start-up lines are always kept.
+  Versus diagnostics about late or out-of-order messages are written for the first 20 and then one in 1000.
+- **Network games: a host flooded with join packets stays calm.** Before a player has joined, the host now keeps only
+  the packets a join is made of (and the receipt of a disconnect it asked for), each of a size a join can have, and
+  answers everyone together at most a few hundred times a second. A flood from many addresses can no longer make it
+  queue answers without end; a real friend whose answer was held simply gets one when their game asks again a second
+  later.
+- **Co-op: typing a code on a slow computer.** Typing an invite code, a reply code, an address or a callsign faster
+  than the game draws its frames could lose characters (the game kept only 8 waiting and took one a frame). Every
+  typed character now arrives, in order. A reply code pasted while "Internet without router setup" is Off turns it On
+  for this session only and says so; before, it also saved On in the profile without telling you.
+- **Co-op: hosting from a computer with several network addresses.** A host on a computer with more than one address
+  (two on the home network, or the home network and a VPN tool) now answers each friend from the address that
+  friend's game sent to. Before, an answer could leave from another of the computer's addresses, and the friend's game
+  (or router) threw it away: the join ended with *No answer from the host*. Computers with one address behave as
+  before.
+- **Co-op: a friend on a slow connection stays in after the mission.** At the end of a mission the host waited about
+  1 second for each friend's game to confirm the end before going on, and released a friend that had not confirmed it
+  10 seconds later. The host now waits as long as that friend's connection needs (three of its measured round trips,
+  at most 6 seconds in all), and keeps sending the end to a friend on a slow connection for up to 30 seconds before
+  releasing the seat. Friends on a quick connection see no change.
+- **Propeller planes no longer glow.** With the Reforge pack, the propeller blur of the Hetzel and the other
+  propeller planes is a faint translucent disc like the helicopter rotors since 0.8.6, and Glow leaves it alone. The
+  1998 look is unchanged. With Reforge pack 0.8.2 the propellers of the Hetzel, FLUG1, TFLUG and the Zeppelin
+  also turn (a new blade-blur picture in the pack; the fixed blades show only while a plane waits).
+- **Network games on a lossy connection.** Joining no longer stalls when one of the host's first replies is lost or
+  arrives out of order, a message sent again after its receipt was lost is no longer applied twice (a unit could
+  appear twice), and a large message whose pieces arrive out of order is no longer thrown away.
+- **Co-op: hosting again after a crash keeps the router forwarding.** When the game ended without cleaning up (a
+  crash, or the game was killed) and you host again within 15 minutes, the router row now says **Forwarded** instead
+  of **Rule exists**: the game takes over the forwarding it set up earlier for this computer, keeps it renewed while
+  you host and removes it when the session ends. Rules set up by hand or for another computer are still left alone.
 
 ## [0.8.9] - Desktop - 2026-12-07
 
@@ -509,7 +597,8 @@ The first public release of the desktop apps.
   SmartScreen needs *Run anyway*.
 - Intel Macs and Linux are not supported in this release.
 
-[Unreleased]: https://github.com/ameliaaura/uareforged/compare/v0.8.9...HEAD
+[Unreleased]: https://github.com/ameliaaura/uareforged/compare/v0.9.3...HEAD
+[0.9.3]: https://github.com/ameliaaura/uareforged/releases/tag/v0.9.3
 [0.8.9]: https://github.com/ameliaaura/uareforged/releases/tag/v0.8.9
 [0.8.8]: https://github.com/ameliaaura/uareforged/releases/tag/v0.8.8
 [0.8.7]: https://github.com/ameliaaura/uareforged/releases/tag/v0.8.7

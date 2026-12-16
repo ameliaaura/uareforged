@@ -196,8 +196,14 @@ bool uaReplaceFile(const std::string &src_path, const std::string &data)
         ypa_log_out("uaOpenFile('%s','w') failed!\n", path.c_str());
         return false;
     }
-    f->write(data.data(), data.size());
+    // a short write is a failed write (the caller says so; a partial file is not reported as saved)
+    const size_t wrote = f->write(data.data(), data.size());
     delete f;
+    if ( wrote != data.size() )
+    {
+        ypa_log_out("uaReplaceFile('%s'): %zu of %zu bytes written\n", path.c_str(), wrote, data.size());
+        return false;
+    }
     return true;
 #else
     // the saves were written in text mode before: keep their bytes (CRLF on Windows)

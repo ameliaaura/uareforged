@@ -26,6 +26,156 @@ static std::string TempPath(const char *name)
 }
 
 // one mission's hint: counted on its first frame on screen, never when it found no room (the profile keeps the show)
+// the look key latch: a press from before a mission's entry is stale, a fresh one counts on any frame
+static void TestLookPress()
+{
+    using LookLogic::LookKeyLatch;
+    bool stale = false;
+    {   // carried over: pressed on the last frame of the mission before, read after the next one was entered
+        LookKeyLatch l;
+        l.MissionEntered(1000, false);
+        l.Key(1, 74000);
+        l.MissionEntered(76500, false);
+        l.MissionStarted();                        // the mission start work has run
+        CHECK(l.Take(&stale) == 0 && stale);
+        CHECK(l.Take() == 0);                      // taken once
+    }
+    {   // the same with Shift (compare screenshot)
+        LookKeyLatch l;
+        l.Key(2, 500);
+        l.MissionEntered(900, false);
+        l.MissionStarted();                        // the mission start work has run
+        CHECK(l.Take(&stale) == 0 && stale);
+    }
+    {   // fresh F10 polled after the entry, read on the mission's first frame
+        LookKeyLatch l;
+        l.Key(1, 500);
+        l.MissionEntered(900, false);
+        l.Key(1, 905);
+        l.MissionStarted();                        // the mission start work has run
+        CHECK(l.Take(&stale) == 1 && !stale);
+    }
+    {   // fresh Shift+F10 at the very millisecond of the entry
+        LookKeyLatch l;
+        l.MissionEntered(900, false);
+        l.Key(2, 900);
+        l.MissionStarted();                        // the mission start work has run
+        CHECK(l.Take(&stale) == 2 && !stale);
+    }
+    {   // a look switch's reload keeps a press made before it
+        LookKeyLatch l;
+        l.MissionEntered(100, false);
+        l.Key(1, 2000);
+        l.MissionEntered(2500, true);
+        l.MissionStarted();                        // the mission start work has run
+        CHECK(l.Take() == 1);
+    }
+    {   // tick wrap: entry just before the wrap, press just after
+        LookKeyLatch l;
+        l.MissionEntered(0xFFFFFF00u, false);
+        l.Key(1, 0x20u);
+        l.MissionStarted();                        // the mission start work has run
+        CHECK(l.Take() == 1);
+    }
+    {   // nothing before any mission was entered
+        LookKeyLatch l;
+        l.Key(1, 5);
+        CHECK(l.Take() == 1);
+        CHECK(l.Take() == 0);
+    }
+}
+
+// the order at a mission's entry: a fresh press waiting before the start work is kept, then handed out once
+static void TestLookPressOrder()
+{
+    using LookLogic::LookKeyLatch;
+    bool stale = true;
+    {   // F10 pressed while the mission loads: not acted on in the frame before the start work, kept, then used
+        LookKeyLatch l;
+        l.MissionEntered(1000, false);
+        l.Key(1, 1200);
+        CHECK(l.Take(&stale) == 0 && !stale);      // frame 0: the start work has not run
+        CHECK(l.press == 1);                       // still latched
+        l.MissionStarted();
+        CHECK(l.Take(&stale) == 1 && !stale);      // frame 1, after the start work
+        CHECK(l.Take() == 0);
+    }
+    {   // Shift+F10 the same way: the compare begins only after the start (and its cleanup)
+        LookKeyLatch l;
+        l.MissionEntered(1000, false);
+        l.Key(2, 1000);
+        CHECK(l.Take() == 0);
+        l.MissionStarted();
+        CHECK(l.Take() == 2);
+    }
+    {   // carried over: still dropped, after the start work
+        LookKeyLatch l;
+        l.Key(1, 900);
+        l.MissionEntered(1000, false);
+        CHECK(l.Take(&stale) == 0 && !stale);      // kept until the start ...
+        l.MissionStarted();
+        CHECK(l.Take(&stale) == 0 && stale);       // ... then found stale
+    }
+    {   // a look switch's reload is not a new start: a press is handed out at once
+        LookKeyLatch l;
+        l.MissionEntered(1000, false);
+        l.MissionStarted();
+        l.MissionEntered(5000, true);
+        l.Key(1, 5100);
+        CHECK(l.Take() == 1);
+    }
+    {   // a press made after the start counts at once
+        LookKeyLatch l;
+        l.MissionEntered(1000, false);
+        l.MissionStarted();
+        l.Key(2, 3000);
+        CHECK(l.Take() == 2);
+    }
+}
+
+// the reload marker: taken by the reloaded mission, never left armed by a failed reload
+static void TestReloadMark()
+{
+    using LookLogic::ReloadMark;
+    using LookLogic::LookKeyLatch;
+    {   // target load (or the second attempt) succeeds: the reloaded mission's start takes it once
+        ReloadMark m;
+        m.Arm();
+        m.Arm();                                   // the second attempt arms again
+        CHECK(m.Take());
+        CHECK(!m.Take());
+    }
+    {   // both attempts fail: cleared, the next mission is a new start
+        ReloadMark m;
+        m.Arm();
+        m.Arm();
+        m.Clear();
+        CHECK(!m.Take());
+    }
+    {   // the failed reload, then a stale press and an unrelated mission: the press is dropped
+        ReloadMark m;
+        LookKeyLatch l;
+        l.MissionEntered(1000, false);
+        m.Arm();
+        l.MissionEntered(30000, m.armed);          // the reload attempts load the level (no new entry)
+        m.Clear();                                 // no attempt loaded
+        l.Key(1, 31000);                           // pressed in the menu after the lost mission
+        l.MissionEntered(40000, m.armed);          // the next mission: a new entry
+        bool stale = false;
+        l.MissionStarted();                        // the mission start work has run
+        CHECK(l.Take(&stale) == 0 && stale);
+        CHECK(!m.Take());
+    }
+    {   // without the clear (the defect): the next mission would wrongly keep the stale press
+        ReloadMark m;
+        LookKeyLatch l;
+        m.Arm();
+        l.Key(1, 31000);
+        l.MissionEntered(40000, m.armed);
+        CHECK(l.Take() == 1);                      // shows why the marker must be cleared
+    }
+}
+
 static void TestHintRun()
 {
     Prefs p;
@@ -571,6 +721,9 @@ int main()
     TestPictures();
     TestPrefsAndHint();
     TestHintRun();
+    TestLookPress();
+    TestReloadMark();
+    TestLookPressOrder();
     TestCompose();
     TestCinema();
     std::printf("look_logic_test: %d checks, %d failures\n", checks, failures);

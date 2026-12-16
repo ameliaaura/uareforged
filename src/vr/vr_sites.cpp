@@ -23,6 +23,7 @@
 #include "vr_sites_logic.h"
 #include "vr_overlay.h"
 #include "../yw.h"
+#include "../coop_tactical.h"
 #include "../yw_internal.h"
 #include "../ypabact.h"
 #include "../yparobo.h"
@@ -497,9 +498,12 @@ void Gameplay(NC_STACK_ypaworld *yw)
 
     // energy (display units = energy / 100, as the HUD / bridge)
     NC_STACK_ypabact *robo = yw->_userRobo;
-    g_energy = std::max(0, robo->_energy) / 100;
-    g_energyMax = std::max(1, robo->_energy_max / 100);
-    TrendAdd(g_trend, (uint32_t)yw->_timeStamp, std::max(0, robo->_energy));
+    CoopTactical::GaugeView gauges;
+    const bool shared = CoopTactical::GuestGauges(&gauges);
+    const int energy = std::max(0, shared ? gauges.energy : robo->_energy);
+    g_energy = energy / 100;
+    g_energyMax = std::max(1, (shared ? gauges.maxEnergy : robo->_energy_max) / 100);
+    TrendAdd(g_trend, (uint32_t)yw->_timeStamp, energy);
     g_live = true;
     g_liveTicks = now;
 

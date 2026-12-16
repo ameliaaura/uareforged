@@ -98,6 +98,8 @@ public:
     int _gunFireCount;
     int _energyStepTime = 0; // game time not yet turned into recharge (EnergyInteract)
     uint8_t _gunFlags;
+    int _roboMount = -1;   // a station gun: its mount on the station, kept until the gun leaves the station's tree
+                           // (its mount pointer is cleared at death; the shared full update names the mount: src/yw_net.cpp)
     int _gunDownTime;
 };
 

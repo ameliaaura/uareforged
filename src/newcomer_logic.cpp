@@ -78,6 +78,10 @@ void Parse(const std::string &text, Store *out)
                 const int c = CardFromKey(Trim(item));
                 if ( c != CARD_NONE )
                     s.seen |= 1u << c;
+                else if ( Trim(item) == "coop" )
+                    s.coopSeen = true;
+                else if ( Trim(item) == "look" )
+                    s.lookSeen = true;
             }
         }
     }
@@ -99,6 +103,13 @@ std::string Serialize(const Store &s)
             r += kKeys[i];
             first = false;
         }
+    if ( s.coopSeen )
+    {
+        r += first ? "coop" : ",coop";
+        first = false;
+    }
+    if ( s.lookSeen )
+        r += first ? "look" : ",look";
     r += "\n";
     return r;
 }
@@ -116,6 +127,8 @@ void ResetTips(Store *s)
     s->present = true;
     s->tipsOn = true;
     s->seen = 0;
+    s->coopSeen = false;
+    s->lookSeen = false;
 }
 
 void AdoptFromOptions(Store *s)
@@ -161,6 +174,35 @@ bool HelpBringsBack(const Store &s, const Facts &f)
 bool TipsActive(const Store &s, const Facts &f, int levelId)
 {
     return s.present && s.tipsOn && f.desktop && !f.netGame && !f.scripted && TipsLevel(levelId);
+}
+
+bool CoopCardDue(const Store &s, const Facts &f, bool sharedMission)
+{
+    return sharedMission && s.present && s.tipsOn && f.desktop && !f.scripted && !s.coopSeen;
+}
+
+bool TrainingLevel(int levelId)
+{
+    return levelId == kTraining1 || levelId == kTraining2 || levelId == kTraining3;
+}
+
+bool LookCardDue(const Store &s, const Facts &f, int levelId, bool switchAvailable)
+{
+    return s.present && s.tipsOn && f.desktop && !f.netGame && !f.scripted && switchAvailable && !s.lookSeen && levelId > 0 &&
+           !TrainingLevel(levelId);
+}
+
+int FreeKey(const int *candidates, int count, const int *bound, int boundCount)
+{
+    for (int i = 0; i < count; i++)
+    {
+        bool used = false;
+        for (int j = 0; j < boundCount && !used; j++)
+            used = bound[j] == candidates[i];
+        if ( !used )
+            return candidates[i];
+    }
+    return 0;
 }
 
 // due by the state alone (seen / blocked are checked by NextCard)
@@ -224,7 +266,31 @@ bool CardDone(int card, const State &st)
     }
 }
 
+int FirstSquadStep(StepState *ss, const State &st, bool hostCardOver)
+{
+    if ( ss->dismissed )
+        return STEP_NONE;
+    if ( ss->finished )
+        return ss->started && st.now - ss->doneAt < kStepDoneMs ? STEP_DONE : STEP_NONE;
+    if ( st.squads > 0 )
+    {
+        ss->finished = true;
+        ss->doneAt = st.now;
+        return ss->started ? STEP_DONE : STEP_NONE;
+    }
+    if ( !ss->started && hostCardOver )
+        ss->started = true;
+    if ( !ss->started )
+        return STEP_NONE;
+    return st.createListOpen ? STEP_PLACE : STEP_CREATE;
+}
+
 int NextCard(const Store &s, const State &st)
+{
+    return NextCard(s, st, false);
+}
+
+int NextCard(const Store &s, const State &st, bool stepsReplace)
 {
     if ( st.blocked )
         return CARD_NONE;
@@ -236,7 +302,8 @@ int NextCard(const Store &s, const State &st)
     if ( !Seen(s, CARD_HOST) )
         return Due(CARD_HOST, st) ? CARD_HOST : CARD_NONE;
     for (int c = 0; c < CARD_COUNT; c++)
-        if ( c != CARD_ATTACK && c != CARD_GATE && !Seen(s, c) && Due(c, st) && !CardDone(c, st) )
+        if ( c != CARD_ATTACK && c != CARD_GATE && !(stepsReplace && StepsReplace(c)) && !Seen(s, c) && Due(c, st) &&
+             !CardDone(c, st) )
             return c;
     return CARD_NONE;
 }

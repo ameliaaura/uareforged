@@ -22,6 +22,9 @@ enum Lang
     LANG_JAPANESE,
     LANG_COUNT
 };
+// (the count under another name: Windows headers define LANG_GERMAN, LANG_FRENCH ... as macros, so a file that
+// includes them after this one uses only this)
+constexpr int kLangCount = LANG_COUNT;
 
 struct Entry
 {

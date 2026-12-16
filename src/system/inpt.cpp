@@ -254,6 +254,15 @@ void INPEngine::Deinit()
         FreeKNodes(&lst);
 }
 
+#ifdef UA_TEST_HOOKS
+// TEST ONLY: the frames UA_SIM_FPS has simulated so far (its frame times repeat in a short pattern counted from here)
+uint64_t &SimFrameCounter()
+{
+    static uint64_t simFrame = 0;
+    return simFrame;
+}
+#endif
+
 void INPEngine::QueryInput(TInputState *state)
 {
     *state = TInputState();
@@ -280,7 +289,7 @@ void INPEngine::QueryInput(TInputState *state)
     // TEST ONLY: UA_SIM_FPS=<f> feeds the measured frame times of a steady f fps (1/1024 s,
     // fraction carried exactly as the real timer does), without waiting: speed-invariance tests.
     static double simFps = -1.0;
-    static uint64_t simFrame = 0;
+    uint64_t &simFrame = SimFrameCounter();
     if ( simFps < 0.0 )
     {
         const char *v = getenv("UA_SIM_FPS");
@@ -584,6 +593,12 @@ void INPEngine::ResetSlider(int sldr)
         if (node.DriverObj)
             node.DriverObj->ResetSlider();
     }
+}
+
+void INPEngine::ResetSliders()
+{
+    for ( size_t i = 0; i < _sliders.size(); i++ )
+        ResetSlider((int)i);
 }
 
 void INPEngine::FreeKNodes(InputNodeList *lst)

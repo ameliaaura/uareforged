@@ -12,6 +12,7 @@
 #include "log.h"
 
 #include "yw_net.h"
+#include "frame_rate.h"
 
 NC_STACK_ypatank::NC_STACK_ypatank()
 {
@@ -1187,60 +1188,6 @@ void NC_STACK_ypatank::ApplyImpulse(bact_arg83 *arg)
         _position = v24;
 }
 
-void NC_STACK_ypatank::ypatank_func87__sub0(NC_STACK_ypabact *bact2)
-{
-    int v23 = (float)bact2->_energy_max * 0.7;
-
-    if ( v23 < 10000 )
-        v23 = 10000;
-
-    if ( v23 > 25000 )
-        v23 = 25000;
-
-    float v3 = (float)bact2->_scale_time * 0.2 / (float)v23 * (float)bact2->_energy_max;
-
-    if ( v3 + _energy > _energy_max )
-    {
-        NC_STACK_yparobo *robo = _host_station;
-
-        _energy = _energy_max;
-
-        int v10 = (int)v3 - (_energy_max - _energy);
-
-        if ( v10 + robo->_energy > robo->_energy_max )
-        {
-            int v13 = robo->_energy;
-
-            robo->_energy = robo->_energy_max;
-            int v14 = v10 - (robo->_energy_max - v13);
-            int v16 = v14 + robo->_roboEnergyLife;
-
-            if ( v16 >= robo->_energy_max )
-            {
-                int v17 = robo->_roboEnergyLife;
-                robo->_roboEnergyLife = robo->_energy_max;
-
-                robo->_roboEnergyMove += v14 - (robo->_energy_max - v17);
-
-                if ( robo->_roboEnergyMove > robo->_energy_max )
-                    robo->_roboEnergyMove = robo->_energy_max;
-            }
-            else
-            {
-                robo->_roboEnergyLife = v16;
-            }
-        }
-        else
-        {
-            robo->_energy = v10 + robo->_energy;
-        }
-    }
-    else
-    {
-        _energy = v3 + _energy;
-    }
-}
-
 size_t NC_STACK_ypatank::CollisionWithBact(int arg)
 {
     int v105 = 0;
@@ -1328,7 +1275,7 @@ size_t NC_STACK_ypatank::CollisionWithBact(int arg)
 
                             if ( v114 && v126 < v115 )
                             {
-                                ypatank_func87__sub0(v12);
+                                ConsumeEnergyBlob(v12);
 
                                 v12->_scale_time = -1;
 
@@ -1439,14 +1386,16 @@ size_t NC_STACK_ypatank::CollisionWithBact(int arg)
 
                 for (int i = 0; i < v113; i++)
                 {
-                    if ( !_world->_isNetGame || _owner == v80[i]->_owner )
+                    if ( !_world->NetVersus() || _owner == v80[i]->_owner )
                     {
                         float v40 = _mass * 8.0 * fabs(_fly_dir_length);
-                        float v41 = _thraction * v124 * 100.0;
+                        // the thrust term per 60 fps frame and the 0.05 minimum judged per 60 fps frame (1998: both per
+                        // rendered frame, so at high frame rates the shove shrank with the frame time squared and stopped)
+                        float v41 = _thraction * FrameRate::RefStep(v124, _world->HighRate()) * 100.0;
 
                         float v127 = v124 * ((v40 + v41) / v80[i]->_mass);
 
-                        if ( v127 > 0.05 )
+                        if ( v127 > 0.0f && FrameRate::RateTurnKept(v127, v124, 0.05, _world->HighRate()) )
                         {
                             vec3d v85 = v78[i] * v127 + v80[i]->_position;
 
@@ -1882,13 +1831,15 @@ int NC_STACK_ypatank::AlignVehicleAI(float dtime, vec3d *pNormal)
     if ( v46 > 0.0 )
     {
         float v57 = clp_acos( normal.dot( _rotation.AxisY() ) );
+        const float angleLeft = v57;
 
         float v47 = _maxrot * 2.0 * dtime;
 
         if ( v57 > v47 )
             v57 = v47;
 
-        if ( fabs(v57) < 0.01 )
+        // (at high frame rates the capped turn is always below 0.01: FrameRate::SlopeTurnKept)
+        if ( fabs(v57) < 0.01 && !FrameRate::SlopeTurnKept(angleLeft, _maxrot, 0.01f, _world->HighRate()) )
             v57 = 0.0;
 
         vaxis /= v46;
@@ -2199,11 +2150,12 @@ int NC_STACK_ypatank::AlignVehicleUser(float dtime, const vec3d &oldDir)
             vaxis /= v147;
 
             float v166 = clp_acos( v170.dot( _rotation.AxisY() ) );
+            const float angleLeft = v166;
 
             if ( v166 > _maxrot * 2.0 * dtime )
                 v166 = _maxrot * 2.0 * dtime;
 
-            if ( fabs(v166) > v163 )
+            if ( fabs(v166) > v163 || FrameRate::SlopeTurnKept(angleLeft, _maxrot, v163, _world->HighRate()) )
                 _rotation *= mat3x3::AxisAngle(vaxis, v166);
         }
     }

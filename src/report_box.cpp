@@ -28,6 +28,7 @@
 #include "cinema_page.h"
 #include "import_page.h"
 #include "pad_page.h"
+#include "coop_page.h"
 #ifndef __ANDROID__
 #include "stick_page.h" // not in the Quest build
 #endif
@@ -60,9 +61,11 @@ namespace
 enum State { ST_CLOSED = 0, ST_CAPTURE, ST_EDIT, ST_SENDING, ST_SENT, ST_FAILED, ST_CANCELLED, ST_LIST };
 enum Focus { F_TYPE = 0, F_TEXT, F_SHOT, F_SEND, F_CANCEL, F_RETRY, F_WEB, F_CLOSE, F_NONE, F_CREDIT, F_LIST,
              // the "Your reports" view
-             F_PREV, F_OPEN, F_NEXT, F_REFRESH, F_FORGET, F_BACK, F_ROWS };
+             F_PREV, F_OPEN, F_NEXT, F_REFRESH, F_FORGET, F_BACK, F_ROWS,
+             // the row under the buttons: the public board in the browser
+             F_BOARD };
 const int kRowHit = 300; // click targets of the list's rows: kRowHit + index in the list
-enum Note { N_NONE = 0, N_SHORT, N_FULL, N_COPIED, N_NOREF, N_CREDIT_REFUSED, N_CREDIT_NOTCLEARED };
+enum Note { N_NONE = 0, N_SHORT, N_FULL, N_COPIED, N_NOREF, N_CREDIT_REFUSED, N_CREDIT_NOTCLEARED, N_BOARD_OPENED, N_BOARD_FAILED };
 
 State s_state = ST_CLOSED;
 int s_captureWait = 0;          // ST_CAPTURE: frames left before the screenshot (the menu leaves the screen)
@@ -159,6 +162,10 @@ struct Hit
 std::vector<Hit> s_hits;
 
 int s_frames = 0; // frame counter (dev aid clock in test builds)
+// the last frame a co-op page or session was on this computer (lobby, invite, join, chat, the reply step, the shared
+// map, its briefing): the frame on screen may still show it for a few frames after it closed (ShotAllowed)
+int s_coopSeen = -1000;
+const int kCoopQuietFrames = 30;
 bool s_inMission = false;
 
 std::string Adv(int id) { return Locale::Text::Advanced(id); }
@@ -330,8 +337,17 @@ void DropThumb()
 }
 
 // only called where ShotAllowed said yes, at the start of a frame (the last finished frame is on screen)
+bool CoopShotBlocked();
+
 void Capture()
 {
+    if ( CoopShotBlocked() ) // never read a frame that may show a co-op page (ShotAllowed said so already)
+    {
+        printf("report box: no screenshot (co-op screen): no frame read\n");
+        s_withShot = false;
+        s_shotAllowed = false;
+        return;
+    }
     s_thumbRgb.clear();
     s_thumbSrcW = s_thumbSrcH = 0;
     DropThumb();
@@ -390,6 +406,14 @@ void DecodeForThumb()
     if ( img ) SDL_FreeSurface(img);
 }
 
+// a co-op page or session is up now, or was within the last kCoopQuietFrames frames
+bool CoopShotBlocked()
+{
+    if ( CoopPage::IsOpen() || CoopPage::IsHost() || CoopPage::IsGuest() )
+        s_coopSeen = s_frames;
+    return s_frames - s_coopSeen <= kCoopQuietFrames;
+}
+
 // Where a screenshot may be taken: only screens that cannot show personal text. A single-player mission (the 3D view
 // and its HUD: unit and mission messages only; no player names, no chat) and the title screen with nothing over it.
 // Every other screen, and any screen added later, gets none: profile and save lists, the import page and its folder
@@ -398,6 +422,10 @@ void DecodeForThumb()
 bool ShotAllowed(NC_STACK_ypaworld *yw, bool mission)
 {
     if ( !yw || !yw->_GameShell )
+        return false;
+    // co-op: never a picture (invites, replies, callsigns and chat are on the co-op pages, which lie over the title);
+    // also not in the frames just after one closed (the frame on screen may still be the page's last one)
+    if ( CoopShotBlocked() )
         return false;
     if ( mission )
     {
@@ -632,9 +660,9 @@ std::vector<int> FocusOrder()
 {
     switch ( s_state )
     {
-    case ST_EDIT: return {F_TYPE, F_TEXT, F_CREDIT, F_SHOT, F_SEND, F_LIST, F_CANCEL};
-    case ST_FAILED: return {F_TYPE, F_TEXT, F_CREDIT, F_SHOT, F_RETRY, F_WEB, F_CANCEL};
-    case ST_SENT: return {F_CLOSE, F_LIST};
+    case ST_EDIT: return {F_TYPE, F_TEXT, F_CREDIT, F_SHOT, F_SEND, F_LIST, F_CANCEL, F_BOARD};
+    case ST_FAILED: return {F_TYPE, F_TEXT, F_CREDIT, F_SHOT, F_RETRY, F_WEB, F_CANCEL, F_BOARD};
+    case ST_SENT: return {F_CLOSE, F_LIST, F_BOARD};
     case ST_SENDING: return {F_CANCEL};
     case ST_CANCELLED: return {F_CLOSE};
     default: return {};
@@ -678,12 +706,15 @@ std::string NoteText()
     case N_NOREF: return Adv(Locale::ADV_FB_FAIL_NET);
     case N_CREDIT_REFUSED: return Part(Locale::ADV_FB_CREDIT_ERR, 0);
     case N_CREDIT_NOTCLEARED: return Part(Locale::ADV_FB_CREDIT_ERR, 1);
+    case N_BOARD_OPENED: return Part(Locale::ADV_FB_LIST_DETAIL, 4);
+    case N_BOARD_FAILED: return Fill(Part(Locale::ADV_FB_LIST_DETAIL, 5), UsageStats::BoardUrl());
     default: return std::string();
     }
 }
 } // namespace
 
 // ------------------------------------------------------------------ public
+bool CanShow(NC_STACK_ypaworld *yw) { return Available(yw); }
 bool IsOpen() { return s_state != ST_CLOSED; }
 
 bool HoldsMission() { return s_state != ST_CLOSED && !s_mpNote; }
@@ -1436,6 +1467,15 @@ void WebForm()
     printf("report box: web form %s\n", ok ? "handed to the browser" : "could not be opened");
 }
 
+// "See the board": the public feedback board (what has been reported and what is fixed) in the browser; the box stays
+// as it is, the player's words are kept
+void SeeBoard()
+{
+    const bool ok = UsageStats::OpenBoard();
+    s_note = ok ? N_BOARD_OPENED : N_BOARD_FAILED;
+    printf("report box: the board %s\n", ok ? "handed to the browser" : "could not be opened");
+}
+
 // Cancel during Send: the request is stopped at once (the sender sees the flag within 100 ms), its result is never
 // used and nothing is sent again. While the picture was still being prepared nothing had gone out.
 void CancelSend()
@@ -1482,6 +1522,7 @@ void Activate(int what)
     case F_SEND:
     case F_RETRY: if ( Editable() ) StartSend(); break;
     case F_WEB: WebForm(); break;
+    case F_BOARD: SeeBoard(); break;
     case F_CANCEL:
         if ( s_state == ST_SENDING ) CancelSend();
         else UserClose(s_state == ST_FAILED ? "cancelled, the text was not sent" : "cancelled, nothing sent");
@@ -1611,8 +1652,16 @@ void Key(const SDL_KeyboardEvent &k)
 
 void Click(NC_STACK_ypaworld *yw, int wx, int wy)
 {
-    const Common::Point p = GFX::GFXEngine::Instance.ConvertPosTo2DStuff(System::WindowToDrawable(Common::Point(wx, wy)));
+    const Common::Point drw = System::WindowToDrawable(Common::Point(wx, wy));
     (void)yw;
+    // a click beside a boxed menu (Aspect AUTO / KEEP 4:3 / FILL: the side fill) reaches nothing: mapped onto the page it
+    // would land on whatever sits at the box's edge
+    if ( GFX::GFXEngine::Instance.PointerInBar(drw) )
+    {
+        printf("report box: click beside the menu box ignored\n");
+        return;
+    }
+    const Common::Point p = GFX::GFXEngine::Instance.ConvertPosTo2DStuff(drw);
     for (const Hit &h : s_hits)
         if ( p.x >= h.x && p.x < h.x + h.w && p.y >= h.y && p.y < h.y + h.h )
         {
@@ -1651,7 +1700,11 @@ void HandleEvents(NC_STACK_ypaworld *yw)
             }
             break;
         case SDL_MOUSEWHEEL:
-            if ( s_state == ST_LIST && e.wheel.y )
+            // the wheel turns the list only with the pointer over the game's picture (not beside a boxed menu, where
+            // the window's own pointer tracking, NC_STACK_winp::PointerInside, has it)
+            if ( s_state == ST_LIST && e.wheel.y && !NC_STACK_winp::PointerInside() )
+                printf("report box: wheel beside the menu box ignored\n");
+            else if ( s_state == ST_LIST && e.wheel.y )
                 MoveSel(e.wheel.y > 0 ? -1 : 1);
             break;
         case SDL_MOUSEBUTTONDOWN:
@@ -1813,7 +1866,8 @@ void DevAid(NC_STACK_ypaworld *yw, bool menuScreen, bool mission)
                 i += n;
             }
         }
-        else if ( k == "focus" ) s_focus = val == "credit" ? F_CREDIT : val == "text" ? F_TEXT : val == "list" ? F_LIST : s_focus;
+        else if ( k == "focus" ) s_focus = val == "credit" ? F_CREDIT : val == "text" ? F_TEXT : val == "list" ? F_LIST : val == "board" ? F_BOARD : s_focus;
+        else if ( k == "board" ) Activate(F_BOARD);
         else if ( k == "list" ) Activate(F_LIST);
         else if ( k == "refresh" ) Activate(F_REFRESH);
         else if ( k == "forget" ) Activate(F_FORGET);
@@ -1907,6 +1961,10 @@ void Open(NC_STACK_ypaworld *yw, const char *from)
     const bool mission = s_inMission;
     s_info = GatherInfo(yw, mission);
     s_mpNote = yw->_isNetGame;
+    // All entry points, including the rebound hotkey, get the same editable text.
+    // The existing form already shows the version and operating system before sending.
+    if ( !mission && s_text.empty() )
+        s_text = CoopPage::JoinFeedback(yw);
     s_url = ReportLogic::kBoardUrl; // release builds: always the board
 #ifdef UA_TEST_HOOKS
     if ( const char *u = getenv("UA_BOARD_URL") ) // test builds: a local board
@@ -1960,6 +2018,16 @@ void Frame(NC_STACK_ypaworld *yw, TInputState *in, bool menuScreen, bool mission
 #endif
     s_frames++;
     s_inMission = mission;
+    // keeps s_coopSeen current; a co-op page that comes up while the box is open takes the picture away for good
+    if ( CoopShotBlocked() && (s_state == ST_CAPTURE || s_state == ST_EDIT) && s_shotAllowed )
+    {
+        printf("report box: a co-op screen came up: the screenshot is dropped\n");
+        s_shotAllowed = false;
+        s_withShot = false;
+        s_enc.reset();
+        s_thumbRgb.clear();
+        DropThumb();
+    }
     if ( s_state == ST_CLOSED )
     {
 #ifdef UA_TEST_HOOKS
@@ -1996,7 +2064,11 @@ void Frame(NC_STACK_ypaworld *yw, TInputState *in, bool menuScreen, bool mission
     {
         if ( --s_captureWait <= 0 )
         {
-            Capture();
+            // asked again: the screen may have changed while the menu went away
+            s_shotAllowed = s_shotAllowed && ShotAllowed(yw, mission);
+            s_withShot = s_withShot && s_shotAllowed;
+            if ( s_shotAllowed )
+                Capture();
             s_state = ST_EDIT;
         }
         return;
@@ -2262,7 +2334,7 @@ void Draw(NC_STACK_ypaworld *yw)
     }
     if ( s_note != N_NONE )
         status = status.empty() ? NoteText() : status + " " + NoteText();
-    if ( s_mpNote && status.empty() )
+    if ( s_inMission && s_mpNote && status.empty() )
         status = Part(Locale::ADV_FB_NOTES, 2);
     std::vector<std::string> statusLines = status.empty() ? std::vector<std::string>() : Wrap(yw, status, inner - 2 * bW);
     if ( statusLines.size() > 3 ) statusLines.resize(3);
@@ -2271,9 +2343,30 @@ void Draw(NC_STACK_ypaworld *yw)
     std::vector<std::string> creditNote = Wrap(yw, Adv(Locale::ADV_FB_CREDIT_NOTE), inner - 2 * bW);
     if ( creditNote.size() > 3 ) creditNote.resize(3);
 
-    // rows available: title, kind, prompt, text lines, name, its note, shot, head, sent rows, privacy, status, buttons
+    // "See the board" under the buttons: the button and what the board is on one row, or the words on a row of their own
+    // when both do not fit (the longer translations at 640x480)
+    const bool boardRow = s_state == ST_EDIT || s_state == ST_FAILED || s_state == ST_SENT;
+    const std::string boardName = Adv(Locale::ADV_FB_BOARD);
+    const int boardNameW = std::min(inner / 2, TextW(yw, "> " + boardName + " <") + 3 * bW);
+    std::vector<std::string> boardWhat;
+    if ( boardRow )
+    {
+        const std::string what = Adv(Locale::ADV_FB_BOARD_WHAT);
+        if ( TextW(yw, " " + what) <= inner - boardNameW - 2 * bW )
+            boardWhat.push_back(" " + what);
+        else
+        {
+            boardWhat.push_back(std::string());
+            for (const std::string &l : Wrap(yw, what, inner - 2 * bW))
+                boardWhat.push_back(l);
+            if ( boardWhat.size() > 3 ) boardWhat.resize(3);
+        }
+    }
+    const int boardRows = boardRow ? (int)boardWhat.size() : 0;
+
+    // rows available: title, kind, prompt, text lines, name, its note, shot, head, sent rows, privacy, status, buttons, board
     const int fixed = 1 + 1 + 1 + 1 + (int)creditNote.size() + 1 + 1 + sentRows + (int)privacy.size() +
-                      std::max(1, (int)statusLines.size()) + 1;
+                      std::max(1, (int)statusLines.size()) + 1 + boardRows;
     const int maxRows = (sh - 2 * yw->_fontBorderH - 4) / fh - 1;
     const int textRows = std::max(1, std::min(5, maxRows - fixed));
     const int rows = fixed + textRows;
@@ -2433,6 +2526,17 @@ void Draw(NC_STACK_ypaworld *yw)
             }
         }
         RowCols(yw, &box, bx, y, c);
+        y += fh;
+    }
+    // see the board (a click anywhere on it opens it)
+    for (size_t i = 0; i < boardWhat.size(); i++)
+    {
+        const bool f = s_focus == F_BOARD;
+        if ( i == 0 )
+            RowCols(yw, &box, bx, y, {{f ? "> " + boardName + " <" : boardName, boardNameW, f ? kHigh : kNormal, true, F_BOARD},
+                                      {FitText(yw, boardWhat[0], inner - boardNameW - 2 * bW), inner - boardNameW, kDim, false, F_BOARD}});
+        else
+            RowCols(yw, &box, bx, y, {{boardWhat[i], inner, kDim, false, F_BOARD}});
         y += fh;
     }
     FontUA::reset_tileset(&box, 0);

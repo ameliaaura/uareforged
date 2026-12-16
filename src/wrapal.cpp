@@ -233,6 +233,13 @@ waldev::waldev()
     }
 
     dev = alcOpenDevice(NULL);
+#ifdef UA_TEST_HOOKS
+    if ( dev && getenv("UA_TEST_NO_AUDIO") ) // TEST ONLY: as a computer with no audio device
+    {
+        alcCloseDevice(dev);
+        dev = NULL;
+    }
+#endif
 
     if (dev)
     {
@@ -275,10 +282,15 @@ waldev::~waldev()
 {
     ende = true;
 
-    int status;
-    SDL_WaitThread(updateThread, &status);
+    // only what the constructor acquired (no device: none of it)
+    if ( updateThread )
+    {
+        int status;
+        SDL_WaitThread(updateThread, &status);
+    }
 
-    SDL_DestroyMutex(mutex);
+    if ( mutex )
+        SDL_DestroyMutex(mutex);
 
     for(std::list<CTsmpl *>::iterator it = sample_list.begin(); it != sample_list.end(); ++it)
     {
@@ -286,8 +298,10 @@ waldev::~waldev()
             delete *it;
     }
 
-    alcDestroyContext(cont);
-    alcCloseDevice(dev);
+    if ( cont )
+        alcDestroyContext(cont);
+    if ( dev )
+        alcCloseDevice(dev);
 }
 
 bool waldev::inited()
@@ -297,7 +311,15 @@ bool waldev::inited()
 
 walsmpl *waldev::newSample()
 {
+    if ( !_inited ) // no device: no sample (the caller then has fewer channels)
+        return NULL;
+
     walsmpl *tmp = new walsmpl(this);
+    if ( !alIsSource(tmp->_source) ) // OpenAL could not give a source: report it as no sample
+    {
+        delete tmp;
+        return NULL;
+    }
 
     if (SDL_LockMutex(mutex) == 0)
     {

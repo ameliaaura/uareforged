@@ -111,6 +111,42 @@ bool SavePrefs(const std::string &path, const Prefs &p)
     return ProfilePatch::WriteFileAtomic(path, SerializePrefs(p));
 }
 
+void LookKeyLatch::Key(int p, uint32_t t)
+{
+    press = p;
+    at = t;
+}
+
+void LookKeyLatch::MissionEntered(uint32_t t, bool lookReload)
+{
+    if ( lookReload )
+        return;
+    from = t;
+    fromSet = true;
+    started = false;
+}
+
+int LookKeyLatch::Take(bool *stale)
+{
+    if ( stale )
+        *stale = false;
+    if ( !started )
+        return 0;   // kept latched until the mission's start work has run
+    const int p = press;
+    press = 0;
+    const bool old = p && fromSet && (int32_t)(at - from) < 0;   // before the entry (tick wrap safe)
+    if ( stale )
+        *stale = old;
+    return old ? 0 : p;
+}
+
+bool ReloadMark::Take()
+{
+    const bool r = armed;
+    armed = false;
+    return r;
+}
+
 bool HintDue(const Prefs &p, bool switchAvailable, bool reforgedNow)
 {
     return p.hintOn && p.hintShown < kHintMaxShows && switchAvailable && reforgedNow;

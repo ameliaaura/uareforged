@@ -1,0 +1,24 @@
+# Every licence and notice file the macOS zip must hold, relative to its top folder "UA Reforged/". The lines under
+# "UA Reforged.app/" are also checked in the app itself. Checked by packaging/check-notices.sh; a missing one stops
+# the build. Change it with the bundled libraries.
+READ ME FIRST - how to open on a Mac.txt
+LICENSE-engine-GPL-2.0.txt
+SOURCE.txt
+UA Reforged.app/Contents/Resources/README-mac.txt
+UA Reforged.app/Contents/Resources/engine/fonts/LICENSE-IPA-Textar.txt
+UA Reforged.app/Contents/Resources/engine/fonts/LICENSE-OFL-Liberation.txt
+UA Reforged.app/Contents/Resources/engine/fonts/LICENSE-OFL-PressStart2P.txt
+UA Reforged.app/Contents/Resources/engine/fonts/LICENSE-OFL-Rajdhani.txt
+UA Reforged.app/Contents/Resources/engine/fonts/LICENSE-OFL-Xolonium.txt
+UA Reforged.app/Contents/Resources/licenses/CREDITS.md
+UA Reforged.app/Contents/Resources/licenses/SDL2-2.32.10.txt
+UA Reforged.app/Contents/Resources/licenses/SDL2_image-2.8.8.txt
+UA Reforged.app/Contents/Resources/licenses/SDL2_net-2.2.0.txt
+UA Reforged.app/Contents/Resources/licenses/SDL2_ttf-2.24.0.txt
+UA Reforged.app/Contents/Resources/licenses/UA-Reforged-engine-GPL-2.0.txt
+UA Reforged.app/Contents/Resources/licenses/ffmpeg-8.1.2-LGPL-2.1.txt
+UA Reforged.app/Contents/Resources/licenses/libogg-1.3.6.txt
+UA Reforged.app/Contents/Resources/licenses/libvorbis-1.3.7.txt
+UA Reforged.app/Contents/Resources/licenses/lua-5.5.0.txt
+UA Reforged.app/Contents/Resources/licenses/miniupnpc-2.3.3.txt
+UA Reforged.app/Contents/Resources/licenses/third-party-sources.sha256

@@ -132,8 +132,10 @@ Anonymous usage stats are optional and off unless you say yes (the first start
 asks once; Options > SEND ANONYMOUS USAGE STATS changes it). When on: crash
 reports, a performance summary after each mission, how missions end and how
 long they load, how long the app is open, the kind of controls used, coarse
-hardware steps (memory, cores, refresh rate, screen size), error codes and a
-usage count. No name, no IP, no files, no personal data. Options > REPORT A
+hardware steps (memory, cores, refresh rate, screen size), error codes, a
+usage count, how far a new install got (title screen, first mission), whether
+a training lesson was finished, and how hosting and joining co-op games went
+(never a code, an address or a name). No name, no IP, no files, no personal data. Options > REPORT A
 BUG opens the feedback form on the website in your browser. Details:
 https://github.com/ameliaaura/uareforged/blob/main/docs/usage-stats.md
 

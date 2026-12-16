@@ -24,6 +24,8 @@
 #include "vr_station.h"
 #include "vr_command.h"
 #include "../yw.h"
+#include "../coop_tactical.h"
+#include "../coop_ping.h"
 #include "../yw_internal.h"
 #include "../ypabact.h"
 #include "../yparobo.h"
@@ -78,6 +80,7 @@ struct Token
     uint32_t gid = 0;
     int kind = TOK_SQUAD;
     bool own = false;
+    bool ally = false;   // an ally's station or unit (relations.h): shown, never an order target
     double s = 0, t = 0; // map fractions
     int count = 1;       // squad: units alive
     double z = 0;        // diorama: the unit's altitude, board units above the table
@@ -97,6 +100,10 @@ struct TSnap
     int hostCx = -1, hostCy = -1; // own host station cell (diorama window centre on big maps)
     uint64_t hKey = 0;         // changes when the relief must be rebuilt
     std::vector<Token> tokens;
+    Token players[CoopTactical::kSeats]; // exact locations, including squad members without a selectable token
+    Token pings[CoopPing::kBoardMax];    // the players' pings on show (src/coop_ping.h)
+    double pingPulse[CoopPing::kBoardMax] = {};
+    int pingCount = 0;
     std::vector<Token> rings; // diorama: every visible unit (team ring under the real model)
     uint32_t viewer = 0;
 };
@@ -819,6 +826,30 @@ void BuildDynamic(const Frame &f, int hoverKind, uint32_t hoverGid, bool hit, do
             RingV(g_dyn, x, y, z + 0.002, r * 2.0, r * 2.35, hoverKind == 1 ? c1 : c2);
         }
     }
+    // Independent of command selection and fog of war. Shared station seats nest
+    // rather than covering each other. The rings never become pick targets.
+    for (int i = 0; i < CoopTactical::kSeats; ++i)
+    {
+        const Token &k = g_ts.players[i];
+        if (!k.gid || !TokOnTable(k))
+            continue;
+        const double x = XFromS(f, k.s), y = YFromT(f, k.t);
+        const double radius = (k.kind == TOK_HOST ? 0.026 : 0.013) + i * 0.004;
+        const double rgb[3] = {double(k.rgb[0]), double(k.rgb[1]), double(k.rgb[2])};
+        RingV(g_dyn, x, y, TopAt(k.s, k.t) + 0.003, radius, radius + 0.003, rgb, 24);
+    }
+    // the players' pings: a ring in the player's colour that keeps opening out, and a small one fixed at the place
+    for (int i = 0; i < g_ts.pingCount; ++i)
+    {
+        const Token &k = g_ts.pings[i];
+        if (!TokOnTable(k))
+            continue;
+        const double x = XFromS(f, k.s), y = YFromT(f, k.t), z = TopAt(k.s, k.t) + 0.004;
+        const double rgb[3] = {double(k.rgb[0]), double(k.rgb[1]), double(k.rgb[2])};
+        const double r = 0.012 + 0.030 * g_ts.pingPulse[i];
+        RingV(g_dyn, x, y, z, r, r + 0.003, rgb, 24);
+        RingV(g_dyn, x, y, z, 0.006, 0.009, rgb, 12);
+    }
     // the carried token at the hand (slightly bigger, it is close to the eye); diorama:
     // the engine draws the real model there instead (VR::DioramaView carry)
     if (g_mode == M_CARRY && !Dio())
@@ -1135,6 +1166,8 @@ int PickTokenLocal(const Frame &f, const double lo[3], const double ld[3], uint3
     {
         if (k.own && k.kind == TOK_HOST)
             continue; // the own host station is not an order target
+        if (k.ally)
+            continue; // nor is an ally's station or unit (relations.h)
         if (ownOnly && !(k.own && k.kind == TOK_SQUAD))
             continue;
         if (!TokOnTable(k))
@@ -1494,6 +1527,7 @@ void Gameplay(NC_STACK_ypaworld *yw)
             k.gid = r->_gid;
             k.kind = TOK_HOST;
             k.own = ownSt;
+            k.ally = Relations::Allied(me, r->_owner);
             place(k, r);
             colour(r->_owner, k.rgb);
             s.tokens.push_back(k);
@@ -1526,6 +1560,7 @@ void Gameplay(NC_STACK_ypaworld *yw)
                 Token k;
                 k.gid = u->_gid;
                 k.kind = TOK_ENEMY;
+                k.ally = Relations::Allied(me, u->_owner);
                 place(k, u);
                 colour(u->_owner, k.rgb);
                 s.tokens.push_back(k);
@@ -1562,6 +1597,41 @@ void Gameplay(NC_STACK_ypaworld *yw)
                     ring(u);
             }
         }
+    }
+    for (int i = 0; i < CoopTactical::kSeats; ++i)
+    {
+        Token &k = s.players[i];
+        k.gid = 0;
+        NC_STACK_ypabact *u = CoopTactical::PlayerUnit(yw, i, true);
+        if (!u)
+            continue;
+        const auto rgb = CoopTactical::SeatColour(i);
+        k.gid = u->_gid;
+        k.kind = u == yw->_userRobo ? TOK_HOST : TOK_SQUAD;
+        k.rgb[0] = rgb.r;
+        k.rgb[1] = rgb.g;
+        k.rgb[2] = rgb.b;
+        place(k, u);
+    }
+    s.pingCount = 0;
+    if (CoopPing::g_any)
+    {
+        CoopPing::Mark marks[CoopPing::kBoardMax];
+        const int n = CoopPing::Marks(yw, marks, CoopPing::kBoardMax);
+        for (int i = 0; i < n; ++i)
+        {
+            Token &k = s.pings[i];
+            k = Token();
+            k.gid = 1;
+            k.s = marks[i].x / s.lenX;
+            k.t = -marks[i].z / s.lenY;
+            const auto rgb = CoopTactical::SeatColour(marks[i].seat);
+            k.rgb[0] = rgb.r;
+            k.rgb[1] = rgb.g;
+            k.rgb[2] = rgb.b;
+            s.pingPulse[i] = CoopPing::Pulse(marks[i].age);
+        }
+        s.pingCount = n;
     }
     s.viewer = yw->_viewerBact ? yw->_viewerBact->_gid : 0;
     s.valid = true;

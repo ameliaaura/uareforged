@@ -128,7 +128,7 @@ NC_STACK_Obj3D *NC_STACK_Obj3D::LoadObj3DDisk(const std::string &diskPath)
     return NULL;
 }
 
-// HD rotor blur cards (rotor_disc.h). UA_ROTOR_FIX=0 = the 0.8.5 look (before/after checks);
+// HD rotor and propeller blur cards (rotor_disc.h). UA_ROTOR_FIX=0 = the 0.8.5 look (before/after checks);
 // UA_ROTOR_STRENGTH=<0..1> look-dev scale. The Quest keeps its look (its own release line).
 // Scale: the 1998 PROP1.ANM sprite (FX2.ILBM, luminance-as-alpha) emits a mean coverage of ~82/255 over
 // its disc; the HD HUBI2/HUBI3/WASP blur ~159/255 and HUBI1/HUBI5 ~107/255 (same measure, pack 0.8.0;
@@ -220,7 +220,7 @@ bool NC_STACK_Obj3D::ParseObj(FSMgr::FileHandle *fil)
                     prm.Flags |= GFX::RFLAGS_FOG | GFX::RFLAGS_SHADED;
                 if (_currentMtl && (prm.Flags & GFX::RFLAGS_LUMTRACY) && RotorDiscFix() && RotorDisc::IsRotorGroup(group))
                 {
-                    // HD rotor blur: out of the glow, 1998 sprite strength (rotor_disc.h). A separate mesh
+                    // HD rotor / prop blur: out of the glow, 1998 sprite strength (rotor_disc.h). A separate mesh
                     // from the gun flash on the same map (FindMeshByRenderParams compares flags + colour).
                     prm.Flags |= GFX::RFLAGS_NO_GLOW;
                     prm.Color.a *= RotorDiscScale();

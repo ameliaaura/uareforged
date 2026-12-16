@@ -787,6 +787,33 @@ bool iDir::replaceFile(const std::string &path, const std::string &data, int *st
     return true;
 }
 
+bool iDir::replaceTarget(const std::string &path, std::string *diskPath)
+{
+    std::string leaved;
+    iNode *node = directories._parseNodePath(path, &leaved);
+    if ( !node )
+        return false;
+    if ( !leaved.empty() )
+    {
+        if ( node->getType() != NTYPE_DIR || leaved.find_first_of("\\/") != std::string::npos )
+            return false;
+        *diskPath = ((iDir *)node)->path + FSD + leaved;
+        return true;
+    }
+    if ( node->getType() != NTYPE_FILE )
+        return false;
+    *diskPath = node->path;
+    return true;
+}
+
+void iDir::replaceDone(const std::string &path, const std::string &diskPath)
+{
+    std::string leaved;
+    iNode *node = directories._parseNodePath(path, &leaved);
+    if ( node && !leaved.empty() && node->getType() == NTYPE_DIR && leaved.find_first_of("\\/") == std::string::npos )
+        ((iDir *)node)->addNode( new iFile(leaved, diskPath) );
+}
+
 bool iDir::deleteFile(const std::string &path)
 {
     iNode *node = findNode(path);

@@ -27,11 +27,13 @@ struct TInputState;
 
 namespace ReportBox
 {
+constexpr int kFeedbackButton = 1260; // shared action on the network and mission results bars
 // input.hotkey[47]: SEND FEEDBACK, default F12 (free in the 1998 input.def and in the WASD layout; no system shortcut on
 // Windows or Linux, none on macOS with fn), given only where the profile being loaded binds neither this action nor F12
 // to anything else (src/report_key.h; the player's own binding always wins). Rebindable; the menus name the bound key.
 const int kHotkeyId = 47;
 
+bool CanShow(NC_STACK_ypaworld *yw);
 bool IsOpen();                 // open, or about to open (taking the screenshot)
 bool HoldsMission();           // single player: the mission waits while it is open
 // Main loop, every frame right after the input is read (menus, missions; not in VR): the key opens it; while

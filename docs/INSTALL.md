@@ -290,6 +290,12 @@ yours).
 
 - **KEYS: 1998 / WASD / CUSTOM** (*Options > Input*): one click switches driving and flying to W A S D (gun R / F,
   brake Ctrl, add to squad E, Squadron Manager Q). Keys you set yourself stay; the game asks before it takes one.
+- **Helicopters with Modern keys**. Press **W** to tilt the nose and aim down or **S** to tilt up.
+  The up and down arrows still tilt the nose. Hold **R** to increase lift or **F** to reduce it.
+  To take off, start with **R**, then tilt forward with **W**. You can use both pairs together.
+  The reticle follows the helicopter’s nose. Changing lift takes a moment to change your altitude.
+  Planes keep **W/S** for speed. Ground vehicles keep **R/F** for aiming.
+  The 1998 layout and profiles with different pitch, speed or ground aim keys use the usual aircraft bindings.
 - **Shift adds to route** (*Options > Input*, off by default): each Shift-click on the map adds a stop to the
   selected squad's route (up to 32).
 - New players get **beginner tips** in the first missions and a *New to Urban Assault? Start here* card on the title

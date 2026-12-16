@@ -7,6 +7,9 @@
 #include "listnode.h"
 #include "types.h"
 #include "world/protos.h"
+#include "flyer_stuck.h"
+#include "frame_rate.h"
+#include "coop_difficulty.h"
 
 // !!!! if period is small, then this never happen
 #define BACT_MIN_ANGLE 0.0002
@@ -302,6 +305,9 @@ struct bact_arg79
     int weapon;
     int g_time;
     int flags;
+    // a co-op host's enemy (src/coop_difficulty_game.h): its own fight code names the unit it shoots at, and the shot
+    // is held when scenery is on its line (nullptr: never checked; every other caller)
+    NC_STACK_ypabact *coopLof = nullptr;
 };
 
 struct bact_arg75
@@ -421,6 +427,7 @@ public:
     virtual bool GetFightMotivation(float *arg);
     virtual void ReorganizeGroup(bact_arg109 *arg);
     virtual size_t TargetAssess(bact_arg110 *arg);
+    size_t TargetAssessRules(bact_arg110 *arg); // the rules; TargetAssess adds the skirmish test counter
     virtual bool TestTargetSector(const NC_STACK_ypabact *) const { return true; };
     virtual void BeamingTimeUpdate(update_msg *arg);
     virtual void StartDestFXByType(uint8_t arg);
@@ -550,8 +557,46 @@ public:
     void CopyTargetOf(NC_STACK_ypabact *commander);
     
     bool IsParentMyRobo() const;
+    bool MinigunSightBlocked(float entry, const vec3d &dir); // FireMinigun: scenery before the unit (mg_sight.h)
+    // the computer's machine-gun decision: is its target behind scenery on the shot line? (asked at most every
+    // 250 ms of game time per gun and target; never for a unit the player drives)
+    bool MinigunTargetCovered(NC_STACK_ypabact *tgt);
+    uint32_t _mgCoverGid = 0;
+    int32_t _mgCoverUntil = 0;
+    bool _mgCoverBlocked = false;
+    // a co-op host's enemy (src/coop_difficulty_game.h): who hurt this unit (or this station), and since when its shot
+    // has been held for scenery right in front of its barrels; empty and unused in any other game
+    CoopDifficulty::Memory<NC_STACK_ypabact *> _coopThreat;
+    int64_t _lofHeldSince = 0;   // the first try of a shot every barrel of which is held (0: none)
+#ifdef UA_TEST_HOOKS
+    uint32_t _mgShotsTest = 0; // machine-gun shots of this unit (test_reliability.cpp)
+#endif
+
+    // Stuck test for computer-flown aircraft (flyer_stuck.h): the unit's active objective, if it is free to fly
+    // there (no fight, landing, docking, retreat, building or player control): its own sector order or waypoint,
+    // or its formation slot (follower = true). `why` names the reason when it is not.
+    bool FlyerGoal(float &gx, float &gz, bool &follower, const char *&why) const;
+    bool IsAircraft() const;
+    float TopSpeed() const; // units per second at full thrust on the level
+
+    // Recovery of a stuck computer-flown aircraft, and only of a stuck one, in desktop single player with the
+    // switch on (flyer_recovery.h; off by default). FlyerUnstick runs the stuck test every 5 s from AI_layer1 and starts a
+    // recovery; UnstickClimb is asked by the flight code every frame; UnstickValid/CancelUnstick end a recovery
+    // at once when it no longer applies (player takes over, new objective, fight, landing, docking, retreat,
+    // death, capture, beam). Nothing of it is saved: a loaded unit starts without a recovery.
+    void FlyerUnstick();
+    bool UnstickClimb();
+    bool UnstickValid() const;
+    void CancelUnstick();
+    void EndUnstick();
+    bool WayToGoalBlocked(float gx, float gz);
+    bool InsideStation();
+    virtual float UnstickHeadingError(float gx, float gz) const { return 0.0; } // UFOs: how far it faces away
+    virtual void UnstickTurnToGoal(float gx, float gz) {}                     // UFOs: set the recovery's own turn
     
     void CopyWaypointsStuff(NC_STACK_ypabact *bact);
+
+    void ConsumeEnergyBlob(NC_STACK_ypabact *bact2);
     
     World::RefBactList &GetKidList() { return _kidList; }
     
@@ -680,6 +725,8 @@ public:
     TF::TForm3D _tForm;
     int _clock;           // local time
     int32_t _crashTouchClock = -100000; // CrashOrLand: _clock of the last ground touch that cost energy
+    FrameRate::MinigunGate _mgunGate; // FireMinigun, high-rate rules: the shooter's cost per 60 fps frame of firing
+    FrameRate::MinigunHits _mgunHits; // FireMinigun, high-rate rules: each hit unit's share of the damage
     int _AI_time1;
     int _AI_time2;
 //    int field_921;
@@ -689,6 +736,18 @@ public:
     int _scale_time;
     int _brkfr_time;
     int _brkfr_time2;
+    FlyerStuck::GameTrack _flyStuck; // stuck test of a computer-flown aircraft (transient, never saved)
+    int _unstickTime = 0;            // last stuck test (every 5 s)
+    int _unstickMode = 0;            // 0 = none, 1 = climbing clear, 2 = turning to the objective (UFO)
+    int _unstickUntil = 0;           // game clock at which the recovery ends at the latest
+    int _unstickProbeAt = 0;         // next look along the way while climbing
+    FlyerStuck::Claim _unstickClaim; // what the recovery was started for (cancelled when that changes)
+    float _unstickTurn = 0.0;        // a UFO recovery's own turn still to make (radians), apart from the UFO's flags
+#ifdef UA_TEST_HOOKS
+    int _unstickCount = 0;           // recoveries so far, the last one's FlyerStuck::Action and how the last one
+    int _unstickLast = 0;            // ended (1 done, 2 cancelled): read by test aids only
+    int _unstickEnd = 0;
+#endif
 //    int field_93D;
     int _newtarget_time;
     int _assess_time;

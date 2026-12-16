@@ -187,9 +187,28 @@ inline int ProfileNumberSuffix(const std::string &suffix)
     return std::stoi(suffix);
 }
 
+// A profile name is its folder's name, so it must be one every system keeps as typed: not "." or "..", no
+// trailing dot or space (Windows drops them, so the folder would get another name), and not a Windows device
+// name (CON, PRN, AUX, NUL, COM0-9, LPT0-9) alone or with an extension, in any letter case. An empty name
+// passes here: the callers handle it.
 inline bool CheckValidUsername(const std::string &s)
 {
     if (s == "." || s == "..")
+        return false;
+    if (!s.empty() && (s.back() == '.' || s.back() == ' '))
+        return false;
+
+    std::string base = s.substr(0, s.find('.'));
+    while (!base.empty() && base.back() == ' ') // ("NUL .txt" is NUL too)
+        base.pop_back();
+    for (char &c : base)
+        if (c >= 'a' && c <= 'z')
+            c = c - 'a' + 'A';
+
+    if (base == "CON" || base == "PRN" || base == "AUX" || base == "NUL")
+        return false;
+    if (base.size() == 4 && (base.compare(0, 3, "COM") == 0 || base.compare(0, 3, "LPT") == 0)
+        && base[3] >= '0' && base[3] <= '9')
         return false;
     return true;
 }

@@ -74,8 +74,25 @@ inline bool Inside(const DisplayLayout::Box &b, const DisplayLayout::Box &area)
 inline bool PlaceBox(DisplayLayout::Box want, DisplayLayout::Box area, const DisplayLayout::Box *wins, int n, int gap,
                      DisplayLayout::Box *out)
 {
-    std::vector<DisplayLayout::Box> c;
-    auto add = [&](int x, int y) { c.push_back(DisplayLayout::Box(x, y, want.w, want.h)); };
+    // each candidate is judged as it is made (the same candidates in the same order as a list of them would give; no
+    // allocation, so a box placed every frame costs nothing on the heap)
+    bool found = false;
+    long long best = 0;
+    auto add = [&](int x, int y) {
+        const DisplayLayout::Box b(x, y, want.w, want.h);
+        if ( !Inside(b, area) )
+            return;
+        for (int i = 0; i < n; i++)
+            if ( Overlaps(b, wins[i]) )
+                return;
+        const long long d = (long long)std::abs(b.x - want.x) + std::abs(b.y - want.y);
+        if ( !found || d < best )
+        {
+            *out = b;
+            best = d;
+            found = true;
+        }
+    };
     add(want.x, want.y);
     for (int i = 0; i < n; i++)
     {
@@ -90,25 +107,6 @@ inline bool PlaceBox(DisplayLayout::Box want, DisplayLayout::Box area, const Dis
     add(area.x + gap, area.y + area.h - want.h - gap);
     add(area.x + area.w - want.w - gap, want.y);   // right edge
     add(area.x + area.w - want.w - gap, area.y + area.h - want.h - gap);
-    bool found = false;
-    long long best = 0;
-    for (const DisplayLayout::Box &b : c)
-    {
-        if ( !Inside(b, area) )
-            continue;
-        bool clear = true;
-        for (int i = 0; clear && i < n; i++)
-            clear = !Overlaps(b, wins[i]);
-        if ( !clear )
-            continue;
-        const long long d = (long long)std::abs(b.x - want.x) + std::abs(b.y - want.y);
-        if ( !found || d < best )
-        {
-            *out = b;
-            best = d;
-            found = true;
-        }
-    }
     return found;
 }
 

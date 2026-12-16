@@ -39,6 +39,38 @@ bool SavePrefs(const std::string &path, const Prefs &p); // atomic replace (Prof
 bool HintDue(const Prefs &p, bool switchAvailable, bool reforgedNow);
 void NoteHintShown(Prefs *p);
 
+// The look switch key's latch (src/winp.cpp): a press keeps the moment it happened (SDL ticks), and a newly
+// entered mission makes every press from before its entry stale, for example one on the frame that ended the
+// mission before, which is only read once the next mission runs. A press after the entry counts, also on the
+// new mission's first frame. A look switch's own reload is not a new mission: its entry keeps the presses.
+// A fresh press waiting before the mission's start work has run (the entry message, the look hint, the tips and
+// their cleanup: LookSwitch::MissionStarted) is not handed out yet: it stays latched and is acted on in the first
+// frame after that work, so a switch never turns the start into a reload and the start never cancels a compare.
+struct LookKeyLatch
+{
+    int press = 0;          // 0 none, 1 F10, 2 Shift+F10
+    uint32_t at = 0;        // when it happened
+    uint32_t from = 0;      // the current mission's entry
+    bool fromSet = false;
+    bool started = true;    // the current mission's start work has run
+
+    void Key(int p, uint32_t t);
+    void MissionEntered(uint32_t t, bool lookReload);
+    void MissionStarted() { started = true; }
+    int Take(bool *stale = nullptr);   // the press (0 none, stale, or kept for after the start), cleared unless kept
+};
+
+// The look reload marker: armed before each reload attempt of a look switch, taken by the reloaded mission's
+// start, cleared when no attempt loaded or the mission ended, so it never stands for an unrelated mission.
+struct ReloadMark
+{
+    bool armed = false;
+
+    void Arm() { armed = true; }
+    void Clear() { armed = false; }
+    bool Take();
+};
+
 // One mission's hint: due from the mission start, counted (NoteHintShown) the first time it is really on screen, then
 // shown for kHintMs; a hint that found no room on the playfield for kHintWaitMs is dropped for this mission without
 // being counted, so it does not use up one of its kHintMaxShows.

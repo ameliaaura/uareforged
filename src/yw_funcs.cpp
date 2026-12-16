@@ -4,6 +4,10 @@
 #include "includes.h"
 #include "system/movie.h"
 #include "yw.h"
+#include "campaign_ui.h"
+#include "newcomer.h"
+#include "pad_script.h"
+#include "continue_logic.h"
 #include "game_clock.h"
 #include "save_safety.h"
 #include "gfxsettings.h"
@@ -13,7 +17,11 @@
 #include "stick_page.h"
 #endif
 #include "cinema_page.h"
+#include "skirmish_page.h"
+#include "coop_page.h"
+#include "coop_map.h"
 #include "look_switch.h"
+#include "kill_credit_hooks.h"
 #include "lstvw.h"
 #include "font.h"
 #include "button.h"
@@ -24,6 +32,7 @@
 #include "system/inivals.h"
 #include "vr/vr.h"
 #include "import_page.h"
+#include "skirmish.h"
 
 extern GuiList stru_5C91D0;
 
@@ -497,6 +506,8 @@ bool NC_STACK_ypaworld::sb_0x4e1a88__sub0(const std::string &fname, bool multipl
 
     for ( const MapRobo &robo : mapp.Robos )
         minf.FractionsBits |= 1 << robo.Owner;
+    if ( multiplayer )
+        Skirmish::NoteMapStations(levelnmb, mapp.Robos); // the SKIRMISH page's default sides (skirmish.h)
 
     minf.MapSize = mapp.MapSize;
     minf.SlowConnection = mapp.SlowConnection;
@@ -1206,6 +1217,8 @@ int writeTOD(NC_STACK_ypaworld *yw, const char *fname, int tod)
 
 void NC_STACK_ypaworld::GameShellBlitBkg(NC_STACK_bitmap *bitm)
 {
+    if ( !bitm )
+        return;   // (a picture that could not be loaded: nothing to draw)
     GFX::rstr_arg204 a4;
     a4.pbitm = bitm->GetBitmap();
 
@@ -1306,6 +1319,7 @@ void NC_STACK_ypaworld::FreeBriefing()
 
 void NC_STACK_ypaworld::FreeDebrief()
 {
+    CoopDebrief::Closed();   // a shared report and its key go with the debriefing (kill_credit_hooks.h)
     LookSwitch::DebriefEnded();
     _briefScreen.Clear();
     _briefScreen.Stage = TBriefengScreen::STAGE_NONE;
@@ -1316,52 +1330,34 @@ void NC_STACK_ypaworld::FreeDebrief()
 // Select map
 void ypaworld_func158__sub4__sub1__sub0(NC_STACK_ypaworld *yw, TInputState *inpt)
 {
-    float v3 = (float)inpt->ClickInf.move.ScreenPos.x / (float)yw->_screenSize.x;
-    float v4 = (float)inpt->ClickInf.move.ScreenPos.y / (float)yw->_screenSize.y;
+    const int region = CampaignUI::RegionAt(yw, inpt);
+    const int status = yw->_globalMapRegions.MapRegions[region].Status;
+    const size_t hovered = (status == TMapRegionInfo::STATUS_ENABLED || status == TMapRegionInfo::STATUS_COMPLETED)
+                           ? region : 0;
 
-    if (v3 < 0.0)
-        v3 = 0.0;
-    if (v3 > 1.0)
-        v3 = 1.0;
-
-    if (v4 < 0.0)
-        v4 = 0.0;
-    if (v4 > 1.0)
-        v4 = 1.0;
-
-    int v6 = 0;
-    size_t v7 = 0;
-
-    if ( yw->_globalMapRegions.MaskImage )
+    // CONTINUE on the title chose a mission (src/continue_logic.h MapSelection): it stays selected until the pointer
+    // has moved onto a mission; over a button nothing is (the click is the button's)
+    if ( yw->_continueMapChoice > 0 )
     {
-        if ( inpt->ClickInf.selected_btnID == -1 )
-        {
-            ResBitmap *a4 = yw->_globalMapRegions.MaskImage->GetBitmap();
-
-            int xpos = a4->width * v3;
-            int ypos = a4->height * v4;
-
-            SDL_LockSurface(a4->swTex);
-            v7 = ((uint8_t *)a4->swTex->pixels)[a4->swTex->pitch * ypos + xpos];
-            SDL_UnlockSurface(a4->swTex);
-            
-            if ( v7 > 0 && v7 < 256 )
-            {
-                int v15 = yw->_globalMapRegions.MapRegions[v7].Status;
-                if ( v15 != TMapRegionInfo::STATUS_NONE && v15 != TMapRegionInfo::STATUS_DISABLED && v15 != TMapRegionInfo::STATUS_NETWORK )
-                    v6 = 1;
-            }
-        }
+        const int dx = inpt->ClickInf.move.ScreenPos.x - yw->_continueChoicePointer.x;
+        const int dy = inpt->ClickInf.move.ScreenPos.y - yw->_continueChoicePointer.y;
+        const bool moved = int64_t(dx) * dx + int64_t(dy) * dy > 16;
+        const int sel = ContinueLogic::MapSelection(&yw->_continueMapChoice, (int)hovered,
+                                                    inpt->ClickInf.selected_btnID != -1, moved);
+        if ( sel > 0 && sel != (int)yw->_globalMapRegions.SelectedRegion && yw->_GameShell )
+            SFXEngine::SFXe.startSound(&yw->_GameShell->samples1_info, 8);
+        yw->_globalMapRegions.SelectedRegion = sel;
+        return;
     }
 
-    if ( v6 )
+    if ( hovered )
     {
-        if ( v7 != yw->_globalMapRegions.SelectedRegion )
+        if ( hovered != yw->_globalMapRegions.SelectedRegion )
         {
             if ( yw->_GameShell )
                 SFXEngine::SFXe.startSound(&yw->_GameShell->samples1_info, 8);
         }
-        yw->_globalMapRegions.SelectedRegion = v7;
+        yw->_globalMapRegions.SelectedRegion = hovered;
     }
     else
     {
@@ -1472,6 +1468,12 @@ void NC_STACK_ypaworld::DrawMapRegions()
 {
     if ( _globalMapRegions.MenuImage && _globalMapRegions.MaskImage && _globalMapRegions.RolloverImage && _globalMapRegions.FinishedImage && _globalMapRegions.EnabledImage )
     {
+        uint8_t status[256];
+        for ( size_t i = 0; i < _globalMapRegions.MapRegions.size(); ++i )
+            status[i] = _globalMapRegions.MapRegions[i].Status;
+        if ( CampaignUI::DrawMap(this, status, _globalMapRegions.SelectedRegion, 0, false) )
+            return;
+
         GFX::rstr_arg204 a4;
         a4.pbitm = _globalMapRegions.MenuImage->GetBitmap();
 
@@ -1543,8 +1545,11 @@ void NC_STACK_ypaworld::DrawMapRegions()
 
             GFX::Engine.ProcessDrawSeq(cmdBuff);
         }
-        const std::string &v13 = Locale::Text::ToD(_tipOfDayId, " ");
-        splashScreen_OutText(this, v13, _screenSize.x / 20, _screenSize.x / 20);
+        if ( !CampaignUI::DrawClassicCue(this) )   // (the training cue in its place: the Reforged look at 1x only)
+        {
+            const std::string &v13 = Locale::Text::ToD(_tipOfDayId, " ");
+            splashScreen_OutText(this, v13, _screenSize.x / 20, _screenSize.x / 20);
+        }
     }
 }
 
@@ -1824,7 +1829,8 @@ ON_ERR:
 void yw_calcPlayerScore(NC_STACK_ypaworld *yw)
 {
     // a practice replay of a won mission adds no score or play time (save_safety.h)
-    if ( !yw->_gameWasNetGame && SaveSafety::EndRules(yw->_practiceReplay, false, false, false).countScore )
+    // (a co-op campaign host's won mission counts as a single-player win does, src/coop_page.h)
+    if ( (!yw->_gameWasNetGame || CoopPage::HostCountsScore()) && SaveSafety::EndRules(yw->_practiceReplay, false, false, false).countScore )
     {
         int last_time = 0;
 
@@ -1880,6 +1886,81 @@ void yw_calcPlayerScore(NC_STACK_ypaworld *yw)
 
 void NC_STACK_ypaworld::ypaworld_func158__sub4__sub1()
 {
+#ifdef UA_TEST_HOOKS
+            // Test aid: UA_MAP_INPUT=<frame>:<what>[,...] on that campaign-map frame (counted while the map or a briefing shows):
+            // enter / esc = the key pressed and let go, m<x>x<y> = the pointer moves there,
+            // c / u = the left button goes down / comes up there, s<name> = a screenshot ("tips_<name>"), p:<button>:down|up =
+            // a button of the virtual controller (UA_PAD_SCRIPT). Logs each. Inert unless set.
+            {
+                static bool init = false;
+                static int frame = 0;
+                static std::vector<std::pair<int, std::string>> steps;
+                if ( !init )
+                {
+                    init = true;
+                    if ( const char *v = getenv("UA_MAP_INPUT") )
+                        for ( const char *c = v; c && *c; )
+                        {
+                            int f = 0, n = 0;
+                            char what[64] = {};
+                            if ( sscanf(c, "%d:%63[^,]%n", &f, what, &n) == 2 )
+                                steps.push_back({f, what});
+                            c = strchr(c, ',');
+                            if ( c ) c++;
+                        }
+                }
+                static int px = 0, py = 0;
+                frame++;
+                for ( const auto &st : steps )
+                    if ( st.first == frame )
+                    {
+                        const std::string &w = st.second;
+                        SDL_Window *win = SDL_GL_GetCurrentWindow();
+                        SDL_Event e;
+                        if ( w == "enter" || w == "esc" )
+                            for ( int up = 0; up < 2; up++ )
+                            {
+                                SDL_zero(e);
+                                e.type = up ? SDL_KEYUP : SDL_KEYDOWN;
+                                e.key.state = up ? SDL_RELEASED : SDL_PRESSED;
+                                e.key.keysym.scancode = w == "enter" ? SDL_SCANCODE_RETURN : SDL_SCANCODE_ESCAPE;
+                                e.key.keysym.sym = w == "enter" ? SDLK_RETURN : SDLK_ESCAPE;
+                                SDL_PushEvent(&e);
+                            }
+                        else if ( w[0] == 'm' && sscanf(w.c_str() + 1, "%dx%d", &px, &py) == 2 )
+                        {
+                            SDL_zero(e);
+                            e.type = SDL_MOUSEMOTION;
+                            e.motion.windowID = win ? SDL_GetWindowID(win) : 0;
+                            e.motion.x = px;
+                            e.motion.y = py;
+                            SDL_PushEvent(&e);
+                        }
+                        else if ( w == "c" || w == "u" )
+                            {
+                                const int up = w == "u";
+                                SDL_zero(e);
+                                e.type = up ? SDL_MOUSEBUTTONUP : SDL_MOUSEBUTTONDOWN;
+                                e.button.windowID = win ? SDL_GetWindowID(win) : 0;
+                                e.button.button = SDL_BUTTON_LEFT;
+                                e.button.state = up ? SDL_RELEASED : SDL_PRESSED;
+                                e.button.clicks = 1;
+                                e.button.x = px;
+                                e.button.y = py;
+                                SDL_PushEvent(&e);
+                            }
+                        else if ( w[0] == 's' )
+                            Newcomer::RequestShotFor(w.substr(1));
+                        else if ( w.compare(0, 2, "p:") == 0 && w.rfind(':') > 2 )
+                        {
+                            // p:<button>:down|up = that button of the virtual controller (UA_PAD_SCRIPT attaches it)
+                            const size_t c = w.rfind(':');
+                            PadScript::TestPress(w.substr(2, c - 2).c_str(), w.compare(c + 1, std::string::npos, "down") == 0);
+                        }
+                        printf("[MAPINPUT] map frame %d: %s (region under the pointer: %d)\n", frame, w.c_str(), (int)_globalMapRegions.SelectedRegion);
+                    }
+            }
+#endif
     if ( _levelInfo.State != TLevelInfo::STATE_COMPLETED && _levelInfo.State != TLevelInfo::STATE_ABORTED )
     {
         if ( _briefScreen.Stage )
@@ -1890,10 +1971,17 @@ void NC_STACK_ypaworld::ypaworld_func158__sub4__sub1()
 #endif
             if ( _levelInfo.State == TLevelInfo::STATE_BRIEFING )
             {
-                if ( _GameShell->Input->KbdLastHit == Input::KC_RETURN )
+                // (a co-op guest's briefing: the host starts the mission, src/coop_page.h)
+                if ( _GameShell->Input->KbdLastHit == Input::KC_RETURN && !CoopPage::GuestBriefing() )
                     _briefScreen.Stage = TBriefengScreen::STAGE_PLAYLEVEL;
 
-                if ( _briefScreen.Stage == TBriefengScreen::STAGE_PLAYLEVEL )
+                if ( _briefScreen.Stage == TBriefengScreen::STAGE_PLAYLEVEL && CoopPage::InBriefing() )
+                {
+                    FreeBriefing();
+                    _levelInfo.State = TLevelInfo::STATE_MENU;
+                    CoopPage::BriefingGo(this);   // the host starts the co-op mission on both computers
+                }
+                else if ( _briefScreen.Stage == TBriefengScreen::STAGE_PLAYLEVEL )
                 {
                     _GameShell->envAction.action = EnvAction::ACTION_PLAY;
                     _GameShell->envAction.params[0] = _levelInfo.LevelID;
@@ -1904,6 +1992,7 @@ void NC_STACK_ypaworld::ypaworld_func158__sub4__sub1()
                 {
                     FreeBriefing();
                     _levelInfo.State = TLevelInfo::STATE_MENU;
+                    CoopPage::BriefingCancelled(this);   // back to the co-op lobby (nothing outside a co-op briefing)
                 }
                 else
                 {
@@ -1923,9 +2012,32 @@ void NC_STACK_ypaworld::ypaworld_func158__sub4__sub1()
                 }
             }
         }
+        else if ( CoopMap::Shown() )
+        {
+            CoopMap::MapFrame(this);   // a co-op session's shared campaign map (src/coop_map.h)
+        }
         else
         {
             ypaworld_func158__sub4__sub1__sub0(this, _GameShell->Input);
+
+            // the training cue in the tip's place until Training Mission 1 is done (the Reforged map only; src/campaign_ui.h)
+            {
+                static Uint32 s_cueAt = 0;
+                static bool s_cue = false;
+                const Uint32 now = SDL_GetTicks();
+                if ( now - s_cueAt > 500 )   // (the map was just entered: ask again; the answer holds while it is shown)
+                    s_cue = Newcomer::Training1Cue(this);
+                s_cueAt = now;
+                const int cueLevel = CampaignUI::MapCueFrame(this, _GameShell->Input,
+                                                             s_cue && _GameShell->EnvMode != ENVMODE_TUTORIAL,
+                                                             Newcomer::Training1Level());
+                if ( cueLevel > 0 && !InitBriefing(cueLevel) )
+                {
+                    _GameShell->envAction.action = EnvAction::ACTION_PLAY;
+                    _GameShell->envAction.params[0] = cueLevel;
+                    _GameShell->envAction.params[1] = cueLevel;
+                }
+            }
 
             if ( _GameShell->EnvMode == ENVMODE_TUTORIAL )
                 DrawMapRegionsTutorial();
@@ -2142,10 +2254,9 @@ void sub_4DDF78(NC_STACK_ypaworld *yw, GuiList *lstvw, CmdStream *pos, int a3)
 
 void ypaworld_func158__network_list_draw(NC_STACK_ypaworld *yw, UserData *usr)
 {
-    const std::array<std::string, 2> connNames
-    { "Host the game"
-    , "Connect to game"};
-    
+    const int providers[] = {Locale::ADV_VS_HOST, Locale::ADV_VS_JOIN, Locale::ADV_VS_LAN, Locale::ADV_VS_DIRECT};
+    const int first = CoopPage::Versus::Available() ? 0 : 2;
+
     bool slct = false;
 
     usr->network_listvw.itemBlock.clear();
@@ -2177,9 +2288,9 @@ void ypaworld_func158__network_list_draw(NC_STACK_ypaworld *yw, UserData *usr)
         {
         case 0: //provider
         {
-            if (i < 2)
+            if ( i + first < 4 )
             {
-                str1 = connNames[i];
+                str1 = Locale::Text::Advanced(providers[i + first]);
                 brk = false;
                 
                 if (usr->netSel == -1 && i == 0)
@@ -2746,9 +2857,14 @@ void ypaworld_func158__sub3(NC_STACK_ypaworld *yw, UserData *usr)
     case ENVMODE_TITLE:
         // the CINEMA page takes all input while open and replaces the menu, like the other pages:
         // drawing the menu under it would leave slices of its buttons around the page's boxes
-        if ( !CinemaPage::IsOpen() )
-            usr->titel_button->Draw();
+        if ( !CinemaPage::IsOpen() && !SkirmishPage::IsOpen() && !CoopPage::IsOpen() )
+            CampaignUI::DrawButtons(yw, usr->titel_button, true);
         CinemaPage::Draw(yw);
+        SkirmishPage::Draw(yw);
+        CoopPage::Draw(yw);
+#ifdef UA_TEST_HOOKS
+        SkirmishPage::ShotAid(yw);
+#endif
         break;
 
     case ENVMODE_INPUT:
@@ -2768,6 +2884,9 @@ void ypaworld_func158__sub3(NC_STACK_ypaworld *yw, UserData *usr)
 #ifndef __ANDROID__
         StickPage::Draw(yw);
 #endif
+#ifdef UA_TEST_HOOKS
+        SkirmishPage::ShotAid(yw);   // UA_SKIRMISH_SHOT counts and shoots the Input page's frames too
+#endif
         break;
     }
 
@@ -2786,7 +2905,10 @@ void ypaworld_func158__sub3(NC_STACK_ypaworld *yw, UserData *usr)
 
     case ENVMODE_TUTORIAL:
     case ENVMODE_SINGLEPLAY:
-        usr->sub_bar_button->Draw();
+        if ( usr->EnvMode == ENVMODE_SINGLEPLAY && !yw->_briefScreen.Stage )
+            CampaignUI::DrawButtons(yw, usr->sub_bar_button, false);
+        else
+            usr->sub_bar_button->Draw();
         break;
 
     case ENVMODE_NETPLAY:
@@ -2814,6 +2936,7 @@ void ypaworld_func158__sub3(NC_STACK_ypaworld *yw, UserData *usr)
         break;
     }
     ypaworld_func158__confirm_draw(usr);
+    CoopPage::DrawOverlay(yw);   // a co-op guest's briefing: its waiting line (src/coop_page.h)
 }
 
 void yw_freeTileSets(NC_STACK_ypaworld *yw)

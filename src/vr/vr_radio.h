@@ -75,6 +75,9 @@ void VoiceStarted(NC_STACK_ypaworld *yw, NC_STACK_ypabact *unit);
 // switch on, moves it so the engine pans the voice towards the event relative to
 // the head. Returns true when it changed the position.
 bool VoicePosition(NC_STACK_ypaworld *yw, NC_STACK_ypabact *unit, vec3d *carrierPos);
+// the voice now speaking no longer belongs to its reporter (a shared guest moved it to the station, or stopped it):
+// no more panning to the reporter's place; the event history (the war table's) stays
+void VoiceDetach();
 
 // ---- hooks (VR module) ------------------------------------------------------
 // BeginWorldView: head right / forward in world axes (rows of the centre-eye view).

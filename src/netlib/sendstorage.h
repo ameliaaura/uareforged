@@ -1,6 +1,7 @@
 #ifndef ZNDNET_SENDSTORAGE_H_INCLUDED
 #define ZNDNET_SENDSTORAGE_H_INCLUDED
 
+#include <atomic>
 #include <deque>
 #include <list>
 #include <string.h>
@@ -29,7 +30,7 @@ protected:
 
 protected:
     size_t    _datasz;
-    int32_t   _refcnt;
+    std::atomic<int32_t> _refcnt;   // shared broadcasts may finish on the send and confirmation threads
 };
 
 
@@ -284,6 +285,7 @@ struct SendingData
     uint8_t  flags;
 
     uint16_t tr_cnt;
+    uint8_t  retryReq;   // how many more resend requests (SYS_MSG_RETRY) the receiver may still make for it
     uint64_t timeout;
 
     uint32_t  schnl;  //For sync sending
@@ -298,6 +300,7 @@ struct SendingData
         sended = 0;
         retryUpTo = 0;
         tr_cnt = RETRY_GARANT;
+        retryReq = RETRY_REQ_MAX;
         timeout = 0;
 
         schnl = PKT_NO_CHANNEL;
@@ -307,7 +310,7 @@ struct SendingData
             pdata->link();
     }
 
-    SendingData(const IPaddress &_addr, uint32_t _seq, RefData *_data, uint8_t _flags)
+    SendingData(const NetAddr &_addr, uint32_t _seq, RefData *_data, uint8_t _flags)
     {
         addr.set(_addr, _seq);
         pdata = _data;
@@ -316,6 +319,7 @@ struct SendingData
         sended = 0;
         retryUpTo = 0;
         tr_cnt = RETRY_GARANT;
+        retryReq = RETRY_REQ_MAX;
         timeout = 0;
 
         schnl = PKT_NO_CHANNEL;

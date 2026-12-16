@@ -1,6 +1,7 @@
 #include <inttypes.h>
 #include <string.h>
 
+#include "coop_diag.h"
 #include "includes.h"
 #include "yw.h"
 #include "game_clock.h"
@@ -8,6 +9,11 @@
 #include "lstvw.h"
 #include "font.h"
 #include "look_switch.h"
+#include "kill_credit_hooks.h"
+#include "coop_report.h"
+#include "coop_map.h"
+#include "coop_page.h"
+#include <algorithm>
 #include "env.h"
 
 extern GuiList stru_5C91D0;
@@ -887,14 +893,24 @@ void ypaworld_func158__sub4__sub1__sub4__sub2(NC_STACK_ypaworld *yw, TBriefengSc
     }
 }
 
+// The briefing's running parts go on while no object is held under the pointer (single player: a hovered object holds
+// them). A co-op guest's briefing follows the host's page: its hover previews the object without holding its page.
+static bool BriefRuns(NC_STACK_ypaworld *yw)
+{
+    return yw->_briefScreen.SelectedObjID == -1 || CoopPage::GuestBriefing();
+}
+
 void ypaworld_func158__sub4__sub1__sub4(NC_STACK_ypaworld *yw, UserData *usr, TInputState *inpt)
 {
     TBriefengScreen *brf = &yw->_briefScreen;
 
     if ( yw->_briefScreen.Stage == TBriefengScreen::STAGE_MOVIE )
     {
+        CoopMap::MovieStarts(yw);   // a co-op briefing: the guests start the host's video, the session keeps running
         yw->sub_4491A0(yw->_briefScreen.MovieStr);
-        brf->Stage = TBriefengScreen::STAGE_LOADED;
+        CoopMap::MovieEnds(yw);
+        if ( brf->Stage == TBriefengScreen::STAGE_MOVIE )   // (a co-op briefing may have closed meanwhile)
+            brf->Stage = TBriefengScreen::STAGE_LOADED;
     }
     else
     {
@@ -945,12 +961,15 @@ void ypaworld_func158__sub4__sub1__sub4(NC_STACK_ypaworld *yw, UserData *usr, TI
 
         case TBriefengScreen::TIMER_RESTART:
             yw->_briefScreen.TimerStatus = TBriefengScreen::TIMER_NORMAL;
-            yw->_briefScreen.Stage = 29;
+            if ( !CoopMap::BriefRewind(yw) )   // a co-op briefing goes back to its first part on every computer
+                yw->_briefScreen.Stage = 29;
             break;
 
         default:
             break;
         }
+
+        CoopMap::BriefClock(yw);   // a co-op guest's briefing holds on the host's page (nothing elsewhere)
 
         switch ( yw->_briefScreen.Stage )
         {
@@ -967,7 +986,7 @@ void ypaworld_func158__sub4__sub1__sub4(NC_STACK_ypaworld *yw, UserData *usr, TI
             ypaworld_func158__sub4__sub1__sub4__sub6(yw, inpt, brf);
             break;
         case TBriefengScreen::STAGE_PLAYER_RN:
-            if ( yw->_briefScreen.SelectedObjID == -1 )
+            if ( BriefRuns(yw) )
                 ypaworld_func158__sub4__sub1__sub4__sub7(yw, inpt, brf);
             break;
         case TBriefengScreen::STAGE_PLAYER_END:
@@ -977,7 +996,7 @@ void ypaworld_func158__sub4__sub1__sub4(NC_STACK_ypaworld *yw, UserData *usr, TI
             yw_BriefSetupKeySectors(yw, inpt, brf);
             break;
         case TBriefengScreen::STAGE_KEYS_RN:
-            if ( yw->_briefScreen.SelectedObjID == -1 )
+            if ( BriefRuns(yw) )
                 yw_BriefUpdateKeySectors(yw, inpt, brf);
             break;
         case TBriefengScreen::STAGE_KEYS_END:
@@ -987,7 +1006,7 @@ void ypaworld_func158__sub4__sub1__sub4(NC_STACK_ypaworld *yw, UserData *usr, TI
             ypaworld_func158__sub4__sub1__sub4__sub10(yw, inpt, brf);
             break;
         case TBriefengScreen::STAGE_TECH_RN:
-            if ( yw->_briefScreen.SelectedObjID == -1 )
+            if ( BriefRuns(yw) )
                 ypaworld_func158__sub4__sub1__sub4__sub11(yw, inpt, brf);
             break;
         case TBriefengScreen::STAGE_TECH_END:
@@ -997,7 +1016,7 @@ void ypaworld_func158__sub4__sub1__sub4(NC_STACK_ypaworld *yw, UserData *usr, TI
             ypaworld_func158__sub4__sub1__sub4__sub12(yw, inpt, brf);
             break;
         case TBriefengScreen::STAGE_ENMHS_RN:
-            if ( yw->_briefScreen.SelectedObjID == -1 )
+            if ( BriefRuns(yw) )
                 ypaworld_func158__sub4__sub1__sub4__sub13(yw, inpt, brf);
             break;
         case TBriefengScreen::STAGE_ENMHS_END:
@@ -1007,7 +1026,7 @@ void ypaworld_func158__sub4__sub1__sub4(NC_STACK_ypaworld *yw, UserData *usr, TI
             ypaworld_func158__sub4__sub1__sub4__sub14(yw, inpt, brf);
             break;
         case TBriefengScreen::STAGE_ENMFRC_RN:
-            if ( yw->_briefScreen.SelectedObjID == -1 )
+            if ( BriefRuns(yw) )
                 ypaworld_func158__sub4__sub1__sub4__sub15(yw, inpt, brf);
             break;
         case TBriefengScreen::STAGE_ENMFRC_END:
@@ -1017,7 +1036,7 @@ void ypaworld_func158__sub4__sub1__sub4(NC_STACK_ypaworld *yw, UserData *usr, TI
             ypaworld_func158__sub4__sub1__sub4__sub16(yw, inpt, brf);
             break;
         case TBriefengScreen::STAGE_BUDDY_RN:
-            if ( yw->_briefScreen.SelectedObjID == -1 )
+            if ( BriefRuns(yw) )
                 ypaworld_func158__sub4__sub1__sub4__sub17(yw, inpt, brf);
             break;
         case TBriefengScreen::STAGE_BUDDY_END:
@@ -1028,7 +1047,7 @@ void ypaworld_func158__sub4__sub1__sub4(NC_STACK_ypaworld *yw, UserData *usr, TI
             ypaworld_func158__sub4__sub1__sub4__sub18(yw, inpt, brf);
             break;
         case TBriefengScreen::STAGE_GATE_RN:
-            if ( yw->_briefScreen.SelectedObjID == -1 )
+            if ( BriefRuns(yw) )
                 ypaworld_func158__sub4__sub1__sub4__sub19(yw, inpt, brf);
             break;
         case TBriefengScreen::STAGE_GATE_END:
@@ -1197,15 +1216,17 @@ void ypaworld_func158__sub4__sub1__sub6__sub2(NC_STACK_ypaworld *yw, TInputState
     brf->StatsIngame.fill(World::TPlayerStatus());
     
     brf->Upgrades.clear();
+
+    CoopDebrief::ReplayReset();   // a shared report's kill rows count up again (kill_credit_hooks.h)
 }
 
-void yw_DebriefConqSector(NC_STACK_ypaworld *yw, TBriefengScreen *brf, World::History::Conq *arg, uint32_t time, uint32_t stime)
+void yw_DebriefConqSector(NC_STACK_ypaworld *yw, TBriefengScreen *brf, World::History::Conq *arg, uint32_t time, uint32_t stime, int add = -1)
 {
     uint32_t dtime = time - stime;
 
     brf->OwnMap(arg->secX, arg->secY) = arg->owner;
 
-    if ( stime == brf->LastFrameTimeStamp )
+    if ( add < 0 ? stime == brf->LastFrameTimeStamp : add != 0 )   // (add: a shared replay's cursor decides)
     {
         arg->AddScore(&brf->StatsIngame);
 
@@ -1241,14 +1262,15 @@ void yw_DebriefConqSector(NC_STACK_ypaworld *yw, TBriefengScreen *brf, World::Hi
     }
 }
 
-void yw_DebriefVhclKill(NC_STACK_ypaworld *yw, TBriefengScreen *brf, World::History::VhclKill *arg, uint32_t time, uint32_t stime)
+void yw_DebriefVhclKill(NC_STACK_ypaworld *yw, TBriefengScreen *brf, World::History::VhclKill *arg, uint32_t time, uint32_t stime, int add = -1)
 {
     int own = arg->owners & 7;
     uint32_t dtime = time - stime;
 
-    if ( stime == brf->LastFrameTimeStamp )
+    if ( add < 0 ? stime == brf->LastFrameTimeStamp : add != 0 )   // (add: a shared replay's cursor decides)
     {
         arg->AddScore(&brf->StatsIngame);
+        CoopDebrief::ReplayKill();   // one more kill record replayed (a shared report's rows)
 
         if ( yw->_GameShell )
             SFXEngine::SFXe.startSound(&yw->_GameShell->samples1_info, 13);
@@ -1320,6 +1342,11 @@ void yw_DebriefAddTechUpgrade(NC_STACK_ypaworld *yw, TBriefengScreen *brf, World
 {
     if ( !yw->_gameWasNetGame || arg->owner == yw->_userOwnerIdWasInNetGame )
     {
+        // a shared report's replay: a bounded list (its lines are drawn every frame)
+        const int limit = CoopDebrief::UpgradeLimit();
+        if ( limit >= 0 && brf->Upgrades.size() >= (size_t)limit )
+            return;
+
         for (auto &u : brf->Upgrades)
         {
             if ( u.upgradeType == arg->upgradeType && u.lastVhcl == arg->lastVhcl && u.lastWeapon == arg->lastWeapon && u.lastBuild == arg->lastBuild)
@@ -1423,7 +1450,7 @@ void yw_DebriefKillsTitleLine(NC_STACK_ypaworld *yw, TBriefengScreen *brf, CmdSt
     elms[0].flags = 36;
     elms[0].fontID = 15;
 
-    elms[1].txt = Locale::Text::Advanced(Locale::ADV_KILLSBYPLAYER);
+    elms[1].txt = CoopDebrief::HideLegacyColumn() ? std::string() : Locale::Text::Advanced(Locale::ADV_KILLSBYPLAYER);
     elms[1].fontID = 15;
     elms[1].width = a4 * 0.3;
     elms[1].spaceChar = 32;
@@ -1521,7 +1548,9 @@ void yw_DebriefKillsScore(NC_STACK_ypaworld *yw, TBriefengScreen *brf, CmdStream
         elms[0].postfixChar = 0;
         elms[0].flags = 36;
 
-        if ( yw->_gameWasNetGame || v28[i].owner == yw->_playerOwner )
+        if ( CoopDebrief::HideLegacyColumn() )   // the owner's switch, off: kill_credit_engine.cpp kHideLegacyKillsColumn
+            elms[1].txt = "";
+        else if ( yw->_gameWasNetGame || v28[i].owner == yw->_playerOwner )
             elms[1].txt = fmt::sprintf("%d", brf->StatsIngame[ v28[i].owner ].DestroyedByUser);
         else
             elms[1].txt = "-";
@@ -1719,7 +1748,9 @@ void yw_DebriefRenderTime(NC_STACK_ypaworld *yw, TBriefengScreen *brf, CmdStream
         v30[0].flags = 36;
         v30[0].fontID = 15;
 
-        int v12 = GameClock::DisplaySeconds(brf->LastFrameTimeStamp, 1024); // game_clock.h
+        uint32_t shownMs = brf->LastFrameTimeStamp;
+        CoopDebrief::PlayTime(brf, &shownMs);   // a shared report: the host's end time at the replay's end
+        int v12 = GameClock::DisplaySeconds(shownMs, 1024); // game_clock.h
 
         v30[1].txt = fmt::sprintf("%02d:%02d:%02d", v12 / 60 / 60, v12 / 60 % 60, v12 % 60);
         v30[1].fontID = 15;
@@ -1802,6 +1833,19 @@ void yw_DebriefScoreTable(NC_STACK_ypaworld *yw, TBriefengScreen *brf, CmdStream
     FontUA::next_line(in);
 
     yw_DebriefRenderTime(yw, brf, in, v14);
+
+    // the rows left in the panel for the co-op block, so its last lines stay inside it: the panel's text ends at
+    // kPanelTextBottom of the screen's height in both looks; the lines above are counted as the functions above draw
+    // them (the title, a row per faction, a blank, the score title and rows in a network game or two score rows, a
+    // blank, one playing-time row or two time rows) and the block's own blank line
+    int factions = 0;
+    for ( int i = 0; i < 8; i++ )
+        factions += ((1 << i) & yw->_levelInfo.OwnerMask) != 0;
+    const int above = (yw->_gameWasNetGame ? 5 + 2 * factions : 7 + factions) + 1;
+    const int lineH = yw->_guiTiles[15] && yw->_guiTiles[15]->h > 0 ? yw->_guiTiles[15]->h : 16;
+    const int top = yw->_screenSize.y / 2 + (int)((yw->_screenSize.y / 2) * -0.821);
+    const int bottom = (int)(yw->_screenSize.y * CoopDebrief::kPanelTextBottom);
+    CoopDebrief::DrawBlock(yw, brf, in, v14, (bottom - top) / lineH - above);   // a shared mission: the players' own block (nothing otherwise)
 }
 
 void yw_DebriefTechUpgradeLine(NC_STACK_ypaworld *yw, TBriefengScreen *brf, const World::History::Upgrade &upg, CmdStream *in, int a5)
@@ -1978,6 +2022,71 @@ void yw_DebriefTechUpgradesTable(NC_STACK_ypaworld *yw, TBriefengScreen *brf, Cm
         yw_DebriefTechUpgradeLine(yw, brf, upg, in,  (yw->_screenSize.x / 2) * 0.984375 );
 }
 
+// A shared report's replay: the same timing and drawing as the loop in yw_DebriefRunDebrief below, but the history is
+// read once (CoopReport::ReplayCursor): each frame adds the records whose time has come (a bounded number) and draws
+// the recent ones again (a bounded number), never reading from byte zero.
+void yw_DebriefRunShared(NC_STACK_ypaworld *yw, TBriefengScreen *brf, CoopReport::ReplayCursor *cur, uint32_t dtime)
+{
+    const uint8_t *h = CoopDebrief::CursorHistory();
+    size_t from = 0;
+    const size_t to = cur->Advance(dtime, &from);
+    const size_t drawFrom = cur->DrawFrom(dtime);
+    World::History::Instance dec;
+    const std::vector<CoopReport::ReplayCursor::Event> &ev = cur->Events();
+    for ( size_t i = std::min(from, drawFrom); h && i < to; i++ )
+    {
+        const bool add = i >= from;
+        if ( !add && i < drawFrom )
+            continue;
+        const CoopReport::ReplayCursor::Event &e = ev[i];
+        World::History::Record *d = dec[e.type];
+        if ( !d )
+            continue;
+        d->ReadBytes(h + e.at);
+        switch ( e.type )
+        {
+        case World::History::TYPE_CONQ:
+            yw_DebriefConqSector(yw, brf, static_cast<World::History::Conq *>(d), dtime, e.frame, add ? 1 : 0);
+            break;
+        case World::History::TYPE_VHCLKILL:
+            yw_DebriefVhclKill(yw, brf, static_cast<World::History::VhclKill *>(d), dtime, e.frame, add ? 1 : 0);
+            break;
+        case World::History::TYPE_VHCLCREATE:
+            yw_DebriefVhclCreate(yw, brf, static_cast<World::History::VhclCreate *>(d), dtime, e.frame);
+            break;
+        case World::History::TYPE_POWERST:
+            if ( add )
+            {
+                d->AddScore(&brf->StatsIngame);
+                if ( yw->_GameShell )
+                    SFXEngine::SFXe.startSound(&yw->_GameShell->samples1_info, 14);
+            }
+            break;
+        case World::History::TYPE_UPGRADE:
+            if ( add )
+            {
+                d->AddScore(&brf->StatsIngame);
+                yw_DebriefAddTechUpgrade(yw, brf, static_cast<World::History::Upgrade *>(d));
+                if ( yw->_GameShell )
+                    SFXEngine::SFXe.startSound(&yw->_GameShell->samples1_info, 14);
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    brf->LastFrameTimeStamp = cur->ShownFrame(dtime);   // the time the engine's replay would show now
+    if ( cur->Ended(dtime) )
+    {
+        brf->Stage = TBriefengScreen::STAGE_PLAYER_END;
+        if ( yw->_gameWasNetGame )
+        {
+            brf->StatsIngame = yw->_gameplayStats;
+            CoopDebrief::FinalStats(&brf->StatsIngame);   // a shared report: the host's final stats
+        }
+    }
+}
+
 void yw_DebriefRunDebrief(NC_STACK_ypaworld *yw, TInputState *struc, TBriefengScreen *brf)
 {
     CmdStream cmdbuf;
@@ -2001,7 +2110,11 @@ void yw_DebriefRunDebrief(NC_STACK_ypaworld *yw, TInputState *struc, TBriefengSc
     
     
 
-    if ( brf->Stage == TBriefengScreen::STAGE_PLAYER_RN )
+    // a shared mission's report: its history (the host's), read with a cursor (kill_credit_hooks.h)
+    CoopReport::ReplayCursor *shared = CoopDebrief::Cursor();
+    if ( brf->Stage == TBriefengScreen::STAGE_PLAYER_RN && shared )
+        yw_DebriefRunShared(yw, brf, shared, dtime);
+    else if ( brf->Stage == TBriefengScreen::STAGE_PLAYER_RN )
     {
         bool readLoop = true;
         auto reader = yw->_history.GetReader();
@@ -2085,6 +2198,15 @@ void yw_DebriefRunDebrief(NC_STACK_ypaworld *yw, TInputState *struc, TBriefengSc
             if ( yw->_gameWasNetGame )
             {
                 brf->StatsIngame = yw->_gameplayStats;
+                CoopDebrief::FinalStats(&brf->StatsIngame);   // a shared report: the host's final stats
+#ifdef UA_TEST_HOOKS
+                std::string t;
+                for ( int o = 1; o < 8; o++ )
+                    t += fmt::sprintf(" %d:%d/%d/%d", o, brf->StatsIngame[o].DestroyedUnits, brf->StatsIngame[o].SectorsTaked, brf->StatsIngame[o].Score);
+                printf("[SAVE-TEST] debriefing totals (owner:destroyed/sectors/score):%s; callsign %s\n", t.c_str(),
+                       yw->_GameShell ? yw->_GameShell->netPlayerName.c_str() : "?");
+                fflush(stdout);
+#endif
             }
         }
     }
@@ -2095,6 +2217,10 @@ void yw_DebriefRunDebrief(NC_STACK_ypaworld *yw, TInputState *struc, TBriefengSc
 void yw_debriefUpdate(NC_STACK_ypaworld *yw, TInputState *inpt)
 {
     TBriefengScreen *brf = &yw->_briefScreen;
+
+    CoopDebrief::Update(yw, brf);   // a shared mission's report (nothing in single player, Skirmish or versus)
+    if ( yw->_gameWasNetGame )
+        CoopDiag::DebriefInput(yw, inpt);   // E / a pad's Y: the finished mission's co-op diagnostics (src/coop_diag.h)
 
     if ( yw->_briefScreen.TimerStatus == TBriefengScreen::TIMER_NORMAL )
     {

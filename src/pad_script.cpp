@@ -206,6 +206,24 @@ static bool Attach(const SDL_VirtualJoystickDesc &d)
 }
 #endif
 
+#ifdef UA_TEST_HOOKS
+bool TestPress(const char *button, bool down)
+{
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+    const int b = PadRemap::ButtonFromName(button);
+    if ( !s_active || !s_joy || b < 0 )
+        return false;
+    SDL_JoystickSetVirtualButton(s_joy, b, down ? SDL_PRESSED : SDL_RELEASED);
+    fprintf(stderr, "pad script: test press %s %s\n", button, down ? "down" : "up");
+    return true;
+#else
+    (void)button;
+    (void)down;
+    return false;
+#endif
+}
+#endif
+
 void MissionStarted()
 {
     if ( s_active && !s_m0 )

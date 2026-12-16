@@ -6,17 +6,27 @@
 #include <stddef.h>
 #include <string.h>
 #include <math.h>
+#include <cmath>
 #include <stack>
 #include "yw.h"
+#include "station_log.h"
+#include "mg_sight.h"
+#include "kill_credit_hooks.h"
+#include "skirmish.h"
+#include "flyer_recovery.h"
 #include "reforge_marks.h"
 #include "ypabact.h"
 #include "frame_rate.h"
+#include "coop_combat.h"
+#include "coop_tactical.h"
 #include "yparobo.h"
 #include "ypamissile.h"
+#include "shared_play.h"
 #include "yw_net.h"
 
 #include "log.h"
 #include "aituning.h"
+#include "coop_difficulty_game.h"
 #include "reforge_trails.h"
 
 
@@ -96,6 +106,18 @@ NC_STACK_ypabact::NC_STACK_ypabact()
     _scale_time = 0;
     _brkfr_time = 0;
     _brkfr_time2 = 0;
+    _flyStuck = FlyerStuck::GameTrack();
+    _unstickTurn = 0.0;
+    _unstickTime = 0;
+    _unstickMode = 0;
+    _unstickUntil = 0;
+    _unstickProbeAt = 0;
+    _unstickClaim = FlyerStuck::Claim();
+#ifdef UA_TEST_HOOKS
+    _unstickCount = 0;
+    _unstickLast = 0;
+    _unstickEnd = 0;
+#endif
     _newtarget_time = 0;
     _assess_time = 0;
     _waitCol_time = 0;
@@ -572,6 +594,13 @@ void NC_STACK_ypabact::Update(update_msg *arg)
 {
     if ( _kidRef.IsListType(World::BLIST_CACHE) ) // Do not update units in dead list
         return;
+    if ( SharedPlay::CopyHere(this) )   // a shared station's drive lease: only copied on this machine (src/shared_play.h)
+    {
+        NetUpdate(arg);
+        return;
+    }
+    if ( SharedPlay::GuestDrives(this) && _bact_type == BACT_TYPES_GUN )
+        SharedPlay::GuestPlaceDrivenGun(this);   // a station gun on a station that flies: on its mount as the hull is now
         
     static TF::TForm3D bact_cam;
     TF::Engine.SetViewPoint(&bact_cam);
@@ -614,7 +643,8 @@ void NC_STACK_ypabact::Update(update_msg *arg)
     if ( _pSector->PurposeType == cellArea::PT_GATEOPENED && _bact_type == BACT_TYPES_ROBO && this == roboHost )
         ((NC_STACK_yparobo *)roboHost)->ypabact_func65__sub0();
 
-    if ( !(_status_flg & BACT_STFLAG_DEATH1) && _energy <= 0 && _bact_type != BACT_TYPES_MISSLE )
+    // (a shared station's guest never decides the death of the vehicle it drives: the host does; src/shared_play.h)
+    if ( !(_status_flg & BACT_STFLAG_DEATH1) && _energy <= 0 && _bact_type != BACT_TYPES_MISSLE && !SharedPlay::GuestDrives(this) )
     {
         Die();
 
@@ -731,6 +761,21 @@ void NC_STACK_ypabact::Render(baseRender_msg *arg)
 
 void NC_STACK_ypabact::SetTarget(setTarget_msg *arg)
 {
+    // A new order or objective: the stuck test starts again and a running recovery ends (FlyerUnstick). Not the
+    // leader's slot updates of a unit flying in formation, nor clearing a secondary target that is not set.
+    if ( _flyStuck.Active || _unstickMode )
+    {
+        const bool slotUpdate = arg->priority == 0 && arg->tgt_type == BACT_TGT_TYPE_FRMT && _primTtype == BACT_TGT_TYPE_FRMT;
+        const bool nothing = arg->priority != 0 && arg->tgt_type == BACT_TGT_TYPE_NONE && _secndTtype == BACT_TGT_TYPE_NONE;
+        if ( !slotUpdate && !nothing )
+        {
+            if ( _unstickMode )
+                CancelUnstick();
+            else
+                FlyerStuck::Rearm(_flyStuck);
+        }
+    }
+
     _assess_time = 0;
     yw_130arg arg130;
     
@@ -932,6 +977,17 @@ void NC_STACK_ypabact::AI_layer1(update_msg *arg)
 {
     setTarget_msg v36;
 
+    // Recovery of a stuck computer-flown aircraft (FlyerUnstick): a running one ends the moment it no longer
+    // applies; the stuck test runs every 5 s on its own timer (a unit bouncing off another resets _AI_time1
+    // every frame in CollisionWithBact). With the switch off, in a network game or a VR build none of it runs.
+    if ( _unstickMode && !UnstickValid() )
+        CancelUnstick();
+    if ( FlyerRecovery::Active(_world->_isNetGame) && IsAircraft() && _clock - _unstickTime > 5000 )
+    {
+        _unstickTime = _clock;
+        FlyerUnstick();
+    }
+
     if ( _mass == 1.0 )
     {
         if ( _status_flg & BACT_STFLAG_DEATH2 )
@@ -955,7 +1011,7 @@ void NC_STACK_ypabact::AI_layer1(update_msg *arg)
         return;
     }
 
-    if ( _bact_type != BACT_TYPES_MISSLE )
+    if ( _bact_type != BACT_TYPES_MISSLE && !SharedPlay::GuestDrives(this) )   // the host recharges a guest's vehicle
         EnergyInteract(arg);
 
     if ( _status == BACT_STATUS_DEAD )
@@ -1202,7 +1258,7 @@ void NC_STACK_ypabact::AI_layer2(update_msg *arg)
                     {
                         _search_time2 = _clock;
 
-                        if ( _owner != _pSector->owner )
+                        if ( !Relations::Friendly(_owner, _pSector->owner) )
                         {
                             setTarget_msg arg67;
                             arg67.priority = 1;
@@ -1590,6 +1646,12 @@ void NC_STACK_ypabact::AI_layer3(update_msg *arg)
 
         if ( _status_flg & (BACT_STFLAG_DODGE_LEFT | BACT_STFLAG_DODGE_RIGHT) )
             _target_dir.y = -0.2;
+
+        if ( UnstickClimb() )
+        {   // a stuck unit climbs clear (FlyerUnstick): steeply, towards its objective, no dodging
+            _status_flg &= ~(BACT_STFLAG_DODGE_LEFT | BACT_STFLAG_DODGE_RIGHT);
+            _target_dir.y = -2.0;
+        }
 
         if ( arg136_3.isect )
         {
@@ -2332,6 +2394,17 @@ void NC_STACK_ypabact::FightWithBact(bact_arg75 *arg)
         arg110.tgType = BACT_TGT_TYPE_UNIT;
         _atk_ret = TargetAssess(&arg110);
     }
+    else if ( _atk_ret == TA_FIGHT && Relations::Allied(_owner, arg->target.pbact->_owner) )
+    {
+        // the last judgement (up to 500 ms old) predates the target becoming an ally's: judged again now, so no
+        // shot is ever fired on an earlier verdict (relations.h)
+#ifdef UA_TEST_HOOKS
+        Skirmish::NoteDropped("a cached fight verdict on a unit that became an ally's");
+#endif
+        _assess_time = _clock;
+        arg110.tgType = BACT_TGT_TYPE_UNIT;
+        _atk_ret = TargetAssess(&arg110);
+    }
 
     if ( _atk_ret == TA_FIGHT )
     {
@@ -2481,6 +2554,7 @@ void NC_STACK_ypabact::FightWithBact(bact_arg75 *arg)
                 arg79.start_point.y = _fire_pos.y;
                 arg79.start_point.z = _fire_pos.z;
                 arg79.flags = 0;
+                arg79.coopLof = arg->target.pbact;   // (a co-op host's enemy: not into cover, src/coop_difficulty_game.h)
 
                 LaunchMissile(&arg79);
             }
@@ -2489,7 +2563,8 @@ void NC_STACK_ypabact::FightWithBact(bact_arg75 *arg)
                 _status_flg &= ~BACT_STFLAG_ATTACK;
             }
 
-            if ( v45 < 1000.0 &&   _mgun != -1 &&   v40.dot(_rotation.AxisZ()) > 0.85 )
+            // (not into cover: a target behind scenery on the shot line is not fired at, mg_sight.h)
+            if ( v45 < 1000.0 &&   _mgun != -1 &&   v40.dot(_rotation.AxisZ()) > 0.85 && !MinigunTargetCovered(arg->target.pbact) )
             {
                 if ( isSecTarget )
                     _status_flg |= BACT_STFLAG_FIGHT_S;
@@ -2622,6 +2697,16 @@ void NC_STACK_ypabact::FightWithSect(bact_arg75 *arg)
     {
         _assess_time = _clock;
 
+        arg110.tgType = BACT_TGT_TYPE_CELL;
+        _atk_ret = TargetAssess(&arg110);
+    }
+    else if ( _atk_ret == TA_FIGHT && Relations::Allied(_owner, arg->target.pcell->owner) )
+    {
+        // as above: the sector became an ally's after the last judgement
+#ifdef UA_TEST_HOOKS
+        Skirmish::NoteDropped("a cached fight verdict on a sector that became an ally's");
+#endif
+        _assess_time = _clock;
         arg110.tgType = BACT_TGT_TYPE_CELL;
         _atk_ret = TargetAssess(&arg110);
     }
@@ -3269,6 +3354,31 @@ size_t NC_STACK_ypabact::LaunchMissile(bact_arg79 *arg)
             return 0;
     }
 
+    // a co-op host's enemy (src/coop_difficulty_game.h; only the computer's own fight code asks): the weapon is ready;
+    // a straight-flying shot's barrel is skipped when scenery blocks it a short way ahead of its own muzzle, the clear
+    // barrels fire; a shot with every barrel blocked waits a moment at most, then fires anyway
+    uint32_t coopHeld = 0;
+    if ( arg->coopLof && CoopDifficultyGame::ShotChecked(_world, this, wproto._weaponFlags) )
+    {
+        const int barrels = std::min(_num_weapons <= 1 ? 1 : _num_weapons, 32);
+        const bool given = arg->direction.x != 0.0 || arg->direction.y != 0.0 || arg->direction.z != 0.0;
+        const vec3d dir = given ? arg->direction : _rotation.AxisZ();
+        for ( int i = 0; i < barrels; i++ )
+        {
+            float x = arg->start_point.x;   // the barrel's offset as the spawn below makes it
+            if ( barrels > 1 )
+            {
+                const float w = fabs(arg->start_point.x);
+                x = (i * 2) * w / (barrels - 1) - w;
+            }
+            const vec3d muzzle = _position + _rotation.Transpose().Transform(vec3d(x, arg->start_point.y, arg->start_point.z));
+            if ( CoopDifficultyGame::BarrelBlocked(_world, this, arg->coopLof, muzzle, dir) )
+                coopHeld |= 1u << i;
+        }
+        if ( CoopDifficultyGame::HoldShot(_world, this, &coopHeld, barrels) )
+            return 0;
+    }
+
     if ( _salve_counter < wproto.salve_shots )
         _salve_counter += 1;
     else
@@ -3297,6 +3407,8 @@ size_t NC_STACK_ypabact::LaunchMissile(bact_arg79 *arg)
 
     for (int i = 0; i < v13; i++)
     {
+        if ( i < 32 && (coopHeld >> i) & 1 )
+            continue;   // (a co-op host's enemy: this barrel is blocked right ahead)
         float v37;
 
         if ( v13 == 1 )
@@ -3317,12 +3429,13 @@ size_t NC_STACK_ypabact::LaunchMissile(bact_arg79 *arg)
             return 0;
 
         wobj->SetLauncherBact(this);
+        wobj->_killOrigin = KillCredit::ShotOrigin(this, KillCredit::K_PROJECTILE);   // whose kill it makes, fixed now
 
         wobj->SetStartHeight(arg147.pos.y);
 
         wobj->_owner = _owner;
 
-        if ( _bact_type != BACT_TYPES_GUN )
+        if ( _bact_type != BACT_TYPES_GUN && !SharedPlay::GuestDrives(this) )   // the host takes a guest's firing cost
             _energy -= wobj->_energy / 300;
 
         if ( arg->direction.x != 0.0 || arg->direction.y != 0.0 || arg->direction.z != 0.0 )
@@ -3400,8 +3513,13 @@ size_t NC_STACK_ypabact::LaunchMissile(bact_arg79 *arg)
 
         wobj->_host_station = _host_station;
         _weapon_time = arg->g_time;
+        if ( arg->coopLof )
+            CoopDifficultyGame::NoteLaunch(_world, this, arg->weapon);   // (a co-op host's test lines)
 
         SFXEngine::SFXe.startSound(&wobj->_soundcarrier, 1);
+
+        if ( i == 0 && SharedPlay::g_leased == this )
+            SharedPlay::GuestShot(this, arg);   // a shared station's guest drives it: the host fires it too, for real
 
         if ( _world->_isNetGame )
         {
@@ -3550,9 +3668,11 @@ void NC_STACK_ypabact::EnergyInteract(update_msg *arg)
 
             float denerg = _energy_max * v14 * _pSector->energy_power * arg176.field_4 / 7000.0;
 
-            if ( _owner == _pSector->owner )
+            // own sector: recharge; enemy or neutral: drain; an ally's sector: neither (energy stays per owner)
+            const int stance = Relations::Stance(_owner, _pSector->owner);
+            if ( stance > 0 )
                 _energy += denerg;
-            else
+            else if ( stance < 0 )
                 _energy -= denerg;
 
             if ( _energy < 0 )
@@ -3631,8 +3751,17 @@ void NC_STACK_ypabact::ModifyEnergy(bact_arg84 *arg)
             return;
     }
     
+    // shared station (src/net_shared.h): a guest simulates nothing (energies and deaths come from the host); the
+    // host simulates every station and applies every hit itself, as solo play does
+    if ( _world && _world->NetIsSharedGuest() )
+        return;
+#ifdef UA_TEST_HOOKS
+    if ( arg->energy < 0 && CoopDifficultyGame::InMission() && CoopDifficultyGame::TestKeepStation(_world, this, arg->energy) )
+        return;   // test aid UA_DIFF_TEST "keep" (src/coop_difficulty_engine.cpp)
+#endif
+
     bool isNetGame = false;
-    if (_world && _world->_isNetGame)
+    if (_world && _world->NetVersus())
         isNetGame = true;
     
     bool friendlyFire = false;
@@ -3662,10 +3791,23 @@ void NC_STACK_ypabact::ModifyEnergy(bact_arg84 *arg)
     }
     else
     {
+#ifdef UA_TEST_HOOKS
+        const int energyBefore = _energy;
+#endif
         _energy += arg->energy;
+        if ( CoopTactical::g_hostStation )   // a shared host's hit flash (src/coop_tactical.h)
+            CoopTactical::NoteStationHit(this, arg->energy, _owner, arg->unit ? arg->unit->_owner : -1);
+#ifdef UA_TEST_HOOKS
+        StationLog::Hit(_world, this, arg, energyBefore);
+        Skirmish::NoteDamage(arg->unit, this, arg->energy, _energy <= 0 && _status != BACT_STATUS_DEAD);
+        if ( SharedPlay::AnyLease() )   // the drive lease's evidence: hits on or by the vehicles guests drive
+            SharedPlay::TestNoteHit(arg->unit, this, arg->energy, _energy <= 0 && _status != BACT_STATUS_DEAD);
+#endif
 
         if ( _energy <= 0 )
         {
+            KillCredit::LethalScope lethal(this, arg->unit);   // a shared session's host: the credit of this death
+
             if ( arg->unit )
                 _killer_owner = arg->unit->_owner;
             else
@@ -3683,6 +3825,8 @@ void NC_STACK_ypabact::ModifyEnergy(bact_arg84 *arg)
 
             Die();
         }
+        else if ( arg->energy < 0 && CoopDifficultyGame::InMission() )
+            CoopDifficultyGame::NoteHit(_world, this, arg->unit, -arg->energy);   // a co-op host's enemy remembers who hurt it
     }
 }
 
@@ -3911,9 +4055,16 @@ size_t NC_STACK_ypabact::CrashOrLand(bact_arg86 *arg)
                         {
                             // per touch; touching on every frame costs per second what it did at
                             // 60 fps (frame_rate.h), a single touch the same as always
-                            _energy -= fabs(_fly_dir_length) * 10.0 * FrameRate::RepeatShare(_clock, _crashTouchClock);
+                            // (a shared station's guest: the vehicle it drives takes no crash energy and no crash death
+                            // here, the host decides both; the collision response below stays; src/shared_play.h)
+                            if ( !SharedPlay::GuestDrives(this) )
+                                _energy -= fabs(_fly_dir_length) * 10.0 * FrameRate::RepeatShare(_clock, _crashTouchClock);
+#ifdef UA_TEST_HOOKS
+                            else
+                                SharedPlay::TestNoteCrash(this, fabs(_fly_dir_length) * 10.0);
+#endif
 
-                            if ( _energy <= 0 || (GetVP() == _vp_dead && _status == BACT_STATUS_DEAD) )
+                            if ( !SharedPlay::GuestDrives(this) && (_energy <= 0 || (GetVP() == _vp_dead && _status == BACT_STATUS_DEAD)) )
                             {
                                 setState_msg arg78;
                                 arg78.setFlags = BACT_STFLAG_DEATH2;
@@ -3958,7 +4109,7 @@ size_t NC_STACK_ypabact::CrashOrLand(bact_arg86 *arg)
 
                                 v20 = 1;
 
-                                if ( _reb_count > 50 )
+                                if ( _reb_count > 50 && !SharedPlay::GuestDrives(this) )
                                 {
                                     _energy = -10000;
                                     _status_flg |= BACT_STFLAG_LAND;
@@ -4002,9 +4153,16 @@ size_t NC_STACK_ypabact::CrashOrLand(bact_arg86 *arg)
                         {
                             // per touch; touching on every frame costs per second what it did at
                             // 60 fps (frame_rate.h), a single touch the same as always
-                            _energy -= fabs(_fly_dir_length) * 10.0 * FrameRate::RepeatShare(_clock, _crashTouchClock);
+                            // (a shared station's guest: the vehicle it drives takes no crash energy and no crash death
+                            // here, the host decides both; the collision response below stays; src/shared_play.h)
+                            if ( !SharedPlay::GuestDrives(this) )
+                                _energy -= fabs(_fly_dir_length) * 10.0 * FrameRate::RepeatShare(_clock, _crashTouchClock);
+#ifdef UA_TEST_HOOKS
+                            else
+                                SharedPlay::TestNoteCrash(this, fabs(_fly_dir_length) * 10.0);
+#endif
 
-                            if ( _energy <= 0 || (GetVP() == _vp_dead && _status == BACT_STATUS_DEAD) )
+                            if ( !SharedPlay::GuestDrives(this) && (_energy <= 0 || (GetVP() == _vp_dead && _status == BACT_STATUS_DEAD)) )
                             {
                                 setState_msg arg78;
                                 arg78.setFlags = BACT_STFLAG_DEATH2;
@@ -4037,7 +4195,7 @@ size_t NC_STACK_ypabact::CrashOrLand(bact_arg86 *arg)
 
                                 v20 = 1;
 
-                                if ( _reb_count > 50 )
+                                if ( _reb_count > 50 && !SharedPlay::GuestDrives(this) )
                                 {
                                     _energy = -10000;
                                     _status_flg |= BACT_STFLAG_LAND;
@@ -4085,55 +4243,55 @@ size_t NC_STACK_ypabact::CrashOrLand(bact_arg86 *arg)
 }
 
 
-void CollisionWithBact__sub0(NC_STACK_ypabact *bact, NC_STACK_ypabact *a2)
+void NC_STACK_ypabact::ConsumeEnergyBlob(NC_STACK_ypabact *bact2)
 {
-    int v2 = (int)((float)a2->_energy_max * 0.7);
+    int limit = (float)bact2->_energy_max * 0.7;
 
-    if ( v2 < 10000 )
-        v2 = 10000;
+    if ( limit < 10000 )
+        limit = 10000;
 
-    if ( v2 > 25000 )
-        v2 = 25000;
+    if ( limit > 25000 )
+        limit = 25000;
 
-    int v3 = (float)a2->_scale_time * 0.2 / (float)v2 * (float)a2->_energy_max;
+    int gained_energy = (float)bact2->_scale_time * 0.2 / (float)limit * (float)bact2->_energy_max;
 
-    if ( bact->_energy + v3 > bact->_energy_max )
+    // Only replenish the unit's own energy if it's fit
+    if ( gained_energy + _energy <= _energy_max )
     {
-        NC_STACK_yparobo *robo = bact->_host_station;
-
-        int v10 = v3 - (bact->_energy_max - bact->_energy);
-
-        bact->_energy = bact->_energy_max;
-
-        if ( robo->_energy + v10 > robo->_energy_max )
-        {
-            int v14 = v10 - (robo->_energy_max - robo->_energy);
-
-            robo->_energy = robo->_energy_max;
-
-            if ( robo->_roboEnergyLife + v14 >= robo->_energy_max )
-            {
-                robo->_roboEnergyMove += v14 - (robo->_energy_max - robo->_roboEnergyLife);
-
-                robo->_roboEnergyLife = robo->_energy_max;
-
-                if ( robo->_roboEnergyMove > robo->_energy_max )
-                    robo->_roboEnergyMove = robo->_energy_max;
-            }
-            else
-            {
-                robo->_roboEnergyLife += v14;
-            }
-        }
-        else
-        {
-            robo->_energy += v10;
-        }
+        _energy += gained_energy;
+        return;
     }
-    else
+
+    NC_STACK_yparobo *robo = _host_station;
+
+    int overflow = (int)gained_energy - (_energy_max - _energy);
+    _energy = _energy_max;
+
+    // Replenish the HS main hull energy if it's fit
+    if ( overflow + robo->_energy <= robo->_energy_max )
     {
-        bact->_energy += v3;
+        robo->_energy += overflow;
+        return;
     }
+
+    overflow -= (robo->_energy_max - robo->_energy);
+    robo->_energy = robo->_energy_max;
+
+    // Add the HS life energy
+    if (overflow + robo->_roboEnergyLife <= robo->_energy_max)
+    {
+        robo->_roboEnergyLife += overflow;
+        return;
+    }
+
+    overflow -= (robo->_energy_max - robo->_roboEnergyLife);
+    robo->_roboEnergyLife = robo->_energy_max;
+
+    robo->_roboEnergyMove += overflow;
+
+    // Add remaining overflow into the HS movement energy
+    if ( robo->_roboEnergyMove > robo->_energy_max )
+        robo->_roboEnergyMove = robo->_energy_max;
 }
 
 size_t NC_STACK_ypabact::CollisionWithBact(int arg)
@@ -4212,7 +4370,7 @@ size_t NC_STACK_ypabact::CollisionWithBact(int arg)
                     }
                     else
                     {
-                        CollisionWithBact__sub0(this, bnode);
+                        ConsumeEnergyBlob(bnode);
 
                         bnode->_scale_time = -1;
 
@@ -4348,7 +4506,7 @@ NC_STACK_ypabact * NC_STACK_ypabact::GetEnemyCandidateInSector(const cellArea &c
             continue;
         
         // Do not target same fraction unit or owner == 0
-        if ( cel_unit->_owner == _owner || cel_unit->_owner == World::OWNER_0 )
+        if ( Relations::Friendly(cel_unit->_owner, _owner) || cel_unit->_owner == World::OWNER_0 )
             continue;
             
         int jobLevel;
@@ -4562,10 +4720,10 @@ void NC_STACK_ypabact::GetForcesRatio(bact_arg92 *arg)
                     if ( cl_unit->_owner )
                     {
                         if ( cl_unit->_status != BACT_STATUS_DEAD && 
-                            (cl_unit->_bact_type != BACT_TYPES_ROBO || cl_unit->_owner != _owner) && 
+                            (cl_unit->_bact_type != BACT_TYPES_ROBO || !Relations::Friendly(cl_unit->_owner, _owner)) &&
                              cl_unit->_bact_type != BACT_TYPES_MISSLE )
                         {
-                            if ( cl_unit->_owner == _owner )
+                            if ( Relations::Friendly(cl_unit->_owner, _owner) )
                                 arg->energ1 += cl_unit->_energy;
                             else
                                 arg->energ2 += cl_unit->_energy;
@@ -4587,10 +4745,10 @@ void NC_STACK_ypabact::GetForcesRatio(bact_arg92 *arg)
                     if ( cl_unit->_owner )
                     {
                         if ( cl_unit->_status != BACT_STATUS_DEAD && 
-                            (cl_unit->_bact_type != BACT_TYPES_ROBO || cl_unit->_owner != _owner) && 
+                            (cl_unit->_bact_type != BACT_TYPES_ROBO || !Relations::Friendly(cl_unit->_owner, _owner)) &&
                              cl_unit->_bact_type != BACT_TYPES_MISSLE )
                         {
-                            if ( cl_unit->_owner == _owner )
+                            if ( Relations::Friendly(cl_unit->_owner, _owner) )
                                 arg->energ1 += cl_unit->_energy;
                             else
                                 arg->energ2 += cl_unit->_energy;
@@ -4612,10 +4770,10 @@ void NC_STACK_ypabact::GetForcesRatio(bact_arg92 *arg)
                     if ( cl_unit->_owner )
                     {
                         if ( cl_unit->_status != BACT_STATUS_DEAD && 
-                            (cl_unit->_bact_type != BACT_TYPES_ROBO || cl_unit->_owner != _owner) && 
+                            (cl_unit->_bact_type != BACT_TYPES_ROBO || !Relations::Friendly(cl_unit->_owner, _owner)) &&
                              cl_unit->_bact_type != BACT_TYPES_MISSLE )
                         {
-                            if ( cl_unit->_owner == _owner )
+                            if ( Relations::Friendly(cl_unit->_owner, _owner) )
                                 arg->energ1 += cl_unit->_energy;
                             else
                                 arg->energ2 += cl_unit->_energy;
@@ -4637,10 +4795,10 @@ void NC_STACK_ypabact::GetForcesRatio(bact_arg92 *arg)
                     if ( cl_unit->_owner )
                     {
                         if ( cl_unit->_status != BACT_STATUS_DEAD && 
-                            (cl_unit->_bact_type != BACT_TYPES_ROBO || cl_unit->_owner != _owner) && 
+                            (cl_unit->_bact_type != BACT_TYPES_ROBO || !Relations::Friendly(cl_unit->_owner, _owner)) &&
                              cl_unit->_bact_type != BACT_TYPES_MISSLE )
                         {
-                            if ( cl_unit->_owner == _owner )
+                            if ( Relations::Friendly(cl_unit->_owner, _owner) )
                                 arg->energ1 += cl_unit->_energy;
                             else
                                 arg->energ2 += cl_unit->_energy;
@@ -4658,10 +4816,10 @@ void NC_STACK_ypabact::GetForcesRatio(bact_arg92 *arg)
                     if ( cl_unit->_owner )
                     {
                         if ( cl_unit->_status != BACT_STATUS_DEAD && 
-                            (cl_unit->_bact_type != BACT_TYPES_ROBO || cl_unit->_owner != _owner) && 
+                            (cl_unit->_bact_type != BACT_TYPES_ROBO || !Relations::Friendly(cl_unit->_owner, _owner)) &&
                              cl_unit->_bact_type != BACT_TYPES_MISSLE )
                         {
-                            if ( cl_unit->_owner == _owner )
+                            if ( Relations::Friendly(cl_unit->_owner, _owner) )
                                 arg->energ1 += cl_unit->_energy;
                             else
                                 arg->energ2 += cl_unit->_energy;
@@ -4682,10 +4840,10 @@ void NC_STACK_ypabact::GetForcesRatio(bact_arg92 *arg)
                     if ( cl_unit->_owner )
                     {
                         if ( cl_unit->_status != BACT_STATUS_DEAD && 
-                            (cl_unit->_bact_type != BACT_TYPES_ROBO || cl_unit->_owner != _owner) && 
+                            (cl_unit->_bact_type != BACT_TYPES_ROBO || !Relations::Friendly(cl_unit->_owner, _owner)) &&
                              cl_unit->_bact_type != BACT_TYPES_MISSLE )
                         {
-                            if ( cl_unit->_owner == _owner )
+                            if ( Relations::Friendly(cl_unit->_owner, _owner) )
                                 arg->energ1 += cl_unit->_energy;
                             else
                                 arg->energ2 += cl_unit->_energy;
@@ -4707,10 +4865,10 @@ void NC_STACK_ypabact::GetForcesRatio(bact_arg92 *arg)
                     if ( cl_unit->_owner )
                     {
                         if ( cl_unit->_status != BACT_STATUS_DEAD && 
-                            (cl_unit->_bact_type != BACT_TYPES_ROBO || cl_unit->_owner != _owner) && 
+                            (cl_unit->_bact_type != BACT_TYPES_ROBO || !Relations::Friendly(cl_unit->_owner, _owner)) &&
                              cl_unit->_bact_type != BACT_TYPES_MISSLE )
                         {
-                            if ( cl_unit->_owner == _owner )
+                            if ( Relations::Friendly(cl_unit->_owner, _owner) )
                                 arg->energ1 += cl_unit->_energy;
                             else
                                 arg->energ2 += cl_unit->_energy;
@@ -4732,10 +4890,10 @@ void NC_STACK_ypabact::GetForcesRatio(bact_arg92 *arg)
                     if ( cl_unit->_owner )
                     {
                         if ( cl_unit->_status != BACT_STATUS_DEAD && 
-                            (cl_unit->_bact_type != BACT_TYPES_ROBO || cl_unit->_owner != _owner) && 
+                            (cl_unit->_bact_type != BACT_TYPES_ROBO || !Relations::Friendly(cl_unit->_owner, _owner)) &&
                              cl_unit->_bact_type != BACT_TYPES_MISSLE )
                         {
-                            if ( cl_unit->_owner == _owner )
+                            if ( Relations::Friendly(cl_unit->_owner, _owner) )
                                 arg->energ1 += cl_unit->_energy;
                             else
                                 arg->energ2 += cl_unit->_energy;
@@ -4757,10 +4915,10 @@ void NC_STACK_ypabact::GetForcesRatio(bact_arg92 *arg)
                     if ( cl_unit->_owner )
                     {
                         if ( cl_unit->_status != BACT_STATUS_DEAD && 
-                            (cl_unit->_bact_type != BACT_TYPES_ROBO || cl_unit->_owner != _owner) && 
+                            (cl_unit->_bact_type != BACT_TYPES_ROBO || !Relations::Friendly(cl_unit->_owner, _owner)) &&
                              cl_unit->_bact_type != BACT_TYPES_MISSLE )
                         {
-                            if ( cl_unit->_owner == _owner )
+                            if ( Relations::Friendly(cl_unit->_owner, _owner) )
                                 arg->energ1 += cl_unit->_energy;
                             else
                                 arg->energ2 += cl_unit->_energy;
@@ -4786,7 +4944,7 @@ void NC_STACK_ypabact::GetForcesRatio(bact_arg92 *arg)
                 v33 /= cell->buildings_health.size();
             }
 
-            if ( cell->owner == _owner )
+            if ( Relations::Friendly(cell->owner, _owner) )
             {
                 if ( arg->field_14 & 4 )
                     arg->energ1 += v33 * 120;
@@ -4838,6 +4996,10 @@ void NC_STACK_ypabact::ypabact_func95(IDVPair *arg)
 // Reset
 void NC_STACK_ypabact::Renew()
 {
+    _mgunGate = FrameRate::MinigunGate();   // a fresh or reused unit starts with no burst and no hit shares
+    _mgunHits.c.clear();   // (keeps its room: no allocation when the unit is used again)
+    _coopThreat.Clear();   // a reused unit remembers nobody (src/coop_difficulty_game.h)
+    _lofHeldSince = 0;
     _oflags = BACT_OFLAG_EXACTCOLL;
     _status_flg = 0;
     _host_station = NULL;
@@ -4856,6 +5018,18 @@ void NC_STACK_ypabact::Renew()
     _killer = NULL;
     _brkfr_time = 0;
     _brkfr_time2 = 0;
+    _flyStuck = FlyerStuck::GameTrack();
+    _unstickTurn = 0.0;
+    _unstickTime = 0;
+    _unstickMode = 0;
+    _unstickUntil = 0;
+    _unstickProbeAt = 0;
+    _unstickClaim = FlyerStuck::Claim();
+#ifdef UA_TEST_HOOKS
+    _unstickCount = 0;
+    _unstickLast = 0;
+    _unstickEnd = 0;
+#endif
     _mpos.x = 0;
     _mpos.y = 0;
     _mpos.z = 0;
@@ -5087,7 +5261,7 @@ size_t NC_STACK_ypabact::CheckFireAI(bact_arg101 *arg)
             }
             else
             {
-                v32 = 3.0625;
+                v32 = 40.0;
             }
         }
         else
@@ -5306,15 +5480,66 @@ void NC_STACK_ypabact::StuckFree(update_msg *arg)
     }
 }
 
+#ifdef UA_TEST_HOOKS
+// the machine-gun sight rays: how many, how many blocked, their time (test_reliability.cpp UA_TEST_MG_COST)
+uint64_t g_mgSightRays = 0, g_mgSightBlocked = 0, g_mgSightTicks = 0, g_mgShots = 0, g_mgUnitHits = 0;
+#endif
+
+// Is there terrain or a building on the shot line from the gun's origin along `dir` (a unit vector) before `entry`, the
+// distance at which the line enters the unit? Traced both ways over every crossed collision tile (mg_sight.h), so a
+// shooter against a wall or inside a building is covered too.
+bool NC_STACK_ypabact::MinigunSightBlocked(float entry, const vec3d &dir)
+{
+    if ( !MgSight::NeedsTrace(entry) )
+        return false;
+#ifdef UA_TEST_HOOKS
+    const uint64_t t0 = SDL_GetPerformanceCounter();
+#endif
+    const vec3d to = _position + dir * entry;
+    float fwd = 0.0, rev = 0.0;
+    const bool fwdHit = _world->SceneryTrace(_position, to, &fwd);
+    const bool revHit = !fwdHit && _world->SceneryTrace(to, _position, &rev); // (only when needed)
+    const bool blocked = MgSight::Blocks(fwdHit, fwd, revHit, rev, entry);
+#ifdef UA_TEST_HOOKS
+    g_mgSightTicks += SDL_GetPerformanceCounter() - t0;
+    g_mgSightRays++;
+    if ( blocked )
+        g_mgSightBlocked++;
+#endif
+    return blocked;
+}
+
+bool NC_STACK_ypabact::MinigunTargetCovered(NC_STACK_ypabact *tgt)
+{
+    if ( !tgt || getBACT_inputting() || SharedPlay::GuestDrives(this) )
+        return false;
+    if ( tgt->_gid == _mgCoverGid && _clock < _mgCoverUntil && _clock >= _mgCoverUntil - 250 )
+        return _mgCoverBlocked;
+    const vec3d dir = _rotation.AxisZ(); // the line the gun fires along (FireMinigun's shot)
+    const vec3d to = tgt->_position - _position;
+    const float entry = MgSight::EntryDistance(to.dot(dir), (dir * to).length(), tgt->_radius);
+    _mgCoverGid = tgt->_gid;
+    _mgCoverUntil = _clock + 250;
+    _mgCoverBlocked = MinigunSightBlocked(entry, dir);
+    return _mgCoverBlocked;
+}
+
 size_t NC_STACK_ypabact::FireMinigun(bact_arg105 *arg)
 {
     int a5 = 0;
 
-    if ( _world->_isNetGame )
+    if ( SharedPlay::g_leased == this && (_mgun != -1 || _bact_type == BACT_TYPES_GUN) )   // (a station gun's own)
+        SharedPlay::GuestMinigun(this, arg);   // a shared station's guest drives it: the host fires it, for real
+
+    if ( _world->NetVersus() )
         a5 = 1;
 
     if ( _mgun == -1 )
         return 0;
+#ifdef UA_TEST_HOOKS
+    g_mgShots++;
+    _mgShotsTest++;
+#endif
 
     NC_STACK_ypabact *v108 = NULL;
     float v123 = 0.0;
@@ -5353,6 +5578,15 @@ size_t NC_STACK_ypabact::FireMinigun(bact_arg105 *arg)
         pCells[1] = arg130.pcell;
     }
 
+    // the 1998 rules: cost and damage per frame, as always; the high-rate rules: the shooter pays per 60 fps frame of
+    // firing (FrameRate::MinigunGate) and each unit gets its share of the 60 fps damage on the frames it is hit
+    // (FrameRate::MinigunHits)
+    const bool highRate = _world->HighRate();
+    // the shot's direction (as the player's input or the gun aims it), as a unit vector for the scenery test
+    vec3d shotDir = arg->field_0;
+    if ( shotDir.normalise() == 0.0 )
+        shotDir = _rotation.AxisZ();
+
     int v107 = 0;
     if ( _bact_type == BACT_TYPES_GUN )
     {
@@ -5362,13 +5596,27 @@ size_t NC_STACK_ypabact::FireMinigun(bact_arg105 *arg)
         if ( a4 )
             v107 = 1;
     }
-    else
+    else if ( SharedPlay::GuestDrives(this) )
+    {
+        // the host takes a guest's firing cost
+    }
+    else if ( !highRate )
     {
         _energy -= _gun_power * arg->field_C / 300.0;
+    }
+    else
+    {
+        FrameRate::MinigunFire(_mgunGate, _world->_fireFrame, arg->field_C);
+        float t;
+        for ( int k = 0; k < 8 && (t = FrameRate::MinigunCostChunk(_mgunGate)) > 0.0f; k++ )
+            _energy -= _gun_power * t / 300.0;
     }
 
     for(int i = 0; i < 3; i++)
     {
+        if ( !pCells[ i ] )
+            continue;   // that point of the fire line is off the map: nothing to hit there
+
         if ( i <= 0 || pCells[ i ] != pCells[ i - 1 ] )
         {
             for ( NC_STACK_ypabact* &cellUnit : pCells[ i ]->unitsList )
@@ -5384,7 +5632,10 @@ size_t NC_STACK_ypabact::FireMinigun(bact_arg105 *arg)
 
                     if ( cellUnit->_bact_type != BACT_TYPES_GUN || cellUnit->_shield > 100 || !v89 )
                     {
-                        if ( (_oflags & BACT_OFLAG_USERINPT || cellUnit->_owner != _owner) && (!v107 || cellUnit != _host_station) )
+                        // a computer-fired gun spares friendly units as it spares its own; a player's gun hits anything
+                        // (a shared co-op host: a guest's too, through its lease here; src/coop_combat.h)
+                        if ( (_oflags & BACT_OFLAG_USERINPT || SharedPlay::DrivenByGuest(this) || !Relations::Friendly(cellUnit->_owner, _owner)) &&
+                             (!v107 || cellUnit != _host_station) )
                         {
 
                             World::rbcolls *v93 = cellUnit->getBACT_collNodes();
@@ -5395,7 +5646,11 @@ size_t NC_STACK_ypabact::FireMinigun(bact_arg105 *arg)
                             else
                                 v109 = 1;
 
-                            int v22 = 0;
+                            // every collision sphere the beam touches (the original test, with the gun's width):
+                            // where the shot line enters it, and the nearest centre for the impact (mg_sight.h)
+                            bool touched = false;
+                            float nearestEntry = 0.0;
+                            float nearestCentre = 0.0;
 
                             for (int j = v109 - 1; j >= 0; j-- )
                             {
@@ -5419,7 +5674,7 @@ size_t NC_STACK_ypabact::FireMinigun(bact_arg105 *arg)
                                 {
                                     v121 = v27;
 
-                                    vec3d v63 = v77 - _old_pos;
+                                    vec3d v63 = v77 - _position; // (the shot's origin, as for its impact below)
 
                                     if ( v63.dot( _rotation.AxisZ() ) >= 0.3 )
                                     {
@@ -5434,45 +5689,80 @@ size_t NC_STACK_ypabact::FireMinigun(bact_arg105 *arg)
                                         {
                                             if ( sqrt( POW2(v110) + 1000000.0 ) > v111 )
                                             {
-                                                if ( !v22 )
-                                                {
-                                                    int energ;
-
-                                                    if ( cellUnit->getBACT_inputting() || cellUnit->getBACT_viewer() )
-                                                    {
-                                                        float v39 = (_gun_power * arg->field_C) * (100.0 - (float)cellUnit->_shield);
-                                                        energ = (v39 * 0.004);
-                                                    }
-                                                    else
-                                                    {
-
-                                                        float v41 = (_gun_power * arg->field_C) * (100.0 - (float)cellUnit->_shield);
-                                                        energ = v41 / 100;
-                                                    }
-
-                                                    bact_arg84 v86;
-                                                    v86.unit = this;
-                                                    v86.energy = -energ;
-
-                                                    if ( energ )
-                                                        cellUnit->ModifyEnergy(&v86);
-                                                }
-
-                                                v22 = 1;
-
-                                                if ( !v108 || v123 > v111 )
-                                                {
-                                                    v108 = cellUnit;
-                                                    v123 = v111;
-
-                                                    v66 = cellUnit->_position;
-                                                }
+                                                const float along = v63.dot(shotDir);
+                                                const float entry = MgSight::EntryDistance(along, (shotDir * v63).length(), v27);
+                                                if ( !touched || entry < nearestEntry )
+                                                    nearestEntry = entry;
+                                                if ( !touched || v111 < nearestCentre )
+                                                    nearestCentre = v111;
+                                                touched = true;
                                             }
                                         }
                                     }
 
                                 }
 
+                            }
+
+                            // terrain or a building on the shot line before the nearest entry: no hit and no contact
+                            // this frame (every other entry is farther along the same line); else hit once
+                            if ( touched && !MinigunSightBlocked(nearestEntry, shotDir) )
+                            {
+                                // the 1998 damage of t seconds of fire on this unit
+                                auto hit1998 = [&](float t) -> int
+                                {
+                                    int e;
+
+                                    if ( cellUnit->getBACT_inputting() || cellUnit->getBACT_viewer() || SharedPlay::DrivenByGuest(cellUnit) )
+                                    {
+                                        float v39 = (_gun_power * t) * (100.0 - (float)cellUnit->_shield);
+                                        e = (v39 * 0.004);
+                                    }
+                                    else
+                                    {
+                                        float v41 = (_gun_power * t) * (100.0 - (float)cellUnit->_shield);
+                                        e = v41 / 100;
+                                    }
+                                    return e;
+                                };
+
+                                const int energ = !highRate ? hit1998(arg->field_C)
+                                    : FrameRate::MinigunHitPoints(_mgunHits, cellUnit->_gid, _world->_fireFrame,
+                                                                  (int)lroundf(arg->field_C * 1000.0f), hit1998(0.018f), hit1998(0.019f));
+
+                                bact_arg84 v86;
+                                v86.unit = this;
+                                v86.energy = -energ;
+
+#ifdef UA_TEST_HOOKS
+                                if ( energ && !(_oflags & BACT_OFLAG_USERINPT) && Relations::Allied(_owner, cellUnit->_owner) )
+                                    Skirmish::NoteForbidden(Skirmish::F_MG_HIT, this, cellUnit->_owner);
+#endif
+                                if ( energ )
+                                {
+#ifdef UA_TEST_HOOKS
+                                    StationLog::Path(highRate ? "mgun-highrate" : "mgun", _gun_power, (cellUnit->getBACT_inputting() || cellUnit->getBACT_viewer() || SharedPlay::DrivenByGuest(cellUnit)) ? 250.0f : 100.0f);
+#endif
+                                    const KillCredit::Origin mgOrigin = KillCredit::ShotOrigin(this, KillCredit::K_MGUN);
+                                    // a shared co-op host: spared between player-driven units while direct friendly
+                                    // fire is off (src/coop_combat.h)
+                                    if ( !CoopCombat::SpareHit(_world, this, cellUnit, mgOrigin, CoopCombat::HIT_MGUN) )
+                                    {
+                                        KillCredit::ShotScope shot(mgOrigin, cellUnit);
+                                        cellUnit->ModifyEnergy(&v86);
+                                    }
+                                }
+#ifdef UA_TEST_HOOKS
+                                g_mgUnitHits++;
+#endif
+
+                                if ( !v108 || v123 > nearestCentre )
+                                {
+                                    v108 = cellUnit;
+                                    v123 = nearestCentre;
+
+                                    v66 = cellUnit->_position;
+                                }
                             }
 
 
@@ -5742,9 +6032,9 @@ size_t NC_STACK_ypabact::UserTargeting(bact_arg106 *arg)
 
                                 if ( !v53 )
                                 {
-                                    if ( arg->field_0 & 2 || bct->_owner != _owner )
+                                    if ( arg->field_0 & 2 || !Relations::Friendly(bct->_owner, _owner) )
                                     {
-                                        if ( arg->field_0 & 1 || bct->_owner == _owner || !bct->_owner )
+                                        if ( arg->field_0 & 1 || Relations::Friendly(bct->_owner, _owner) || !bct->_owner )
                                         {
                                             if ( arg->field_0 & 4 || bct->_owner )
                                             {
@@ -5997,7 +6287,7 @@ void NC_STACK_ypabact::sub_493480(NC_STACK_ypabact *bact2, int mode)
 
         ordMsg.owner = _owner;
         ordMsg.sz = (char *)&ordMsg.units[ordMsg.num] - (char *)&ordMsg;
-        ordMsg.mode = mode;
+        ordMsg.mode = SharedPlay::ReorderModeWord(mode);   // a shared host: with its revision (src/shared_play.h)
         ordMsg.msgID = UAMSG_REORDER;
 
         _world->NetBroadcastMessage(&ordMsg, ordMsg.sz, true);
@@ -6231,6 +6521,33 @@ void NC_STACK_ypabact::DoTargetWaypoint()
 
 size_t NC_STACK_ypabact::TargetAssess(bact_arg110 *arg)
 {
+#ifdef UA_TEST_HOOKS
+    const size_t verdict = TargetAssessRules(arg);
+    if ( verdict == TA_FIGHT )
+    {
+        // skirmish counter: a decision to fight an allied unit or sector must never happen
+        int other = -1;
+        if ( arg->tgType == BACT_TGT_TYPE_UNIT )
+        {
+            const NC_STACK_ypabact *t = arg->priority == 1 ? _secndT.pbact : (arg->priority == 0 ? _primT.pbact : NULL);
+            other = t ? t->_owner : -1;
+        }
+        else if ( arg->tgType == BACT_TGT_TYPE_CELL )
+        {
+            const cellArea *c = _secndTtype == BACT_TGT_TYPE_CELL ? _secndT.pcell : (_primTtype == BACT_TGT_TYPE_CELL ? _primT.pcell : NULL);
+            other = c ? c->owner : -1;
+        }
+        if ( other >= 0 && Relations::Allied(_owner, other) )
+            Skirmish::NoteForbidden(Skirmish::F_FIGHT_DECISION, this, other);
+    }
+    return verdict;
+#else
+    return TargetAssessRules(arg);
+#endif
+}
+
+size_t NC_STACK_ypabact::TargetAssessRules(bact_arg110 *arg)
+{
     bool primTgtDone = false;
     bool primTgtNear = false;
 
@@ -6247,7 +6564,7 @@ size_t NC_STACK_ypabact::TargetAssess(bact_arg110 *arg)
         if ( (_position.XZ() - _primTpos.XZ()).length() < 1800.0 )
             primTgtNear = true;
 
-        if ( _owner == _primT.pcell->owner )
+        if ( Relations::Friendly(_owner, _primT.pcell->owner) )
             primTgtDone = true;
     }
 
@@ -6256,7 +6573,7 @@ size_t NC_STACK_ypabact::TargetAssess(bact_arg110 *arg)
         if ( (_position.XZ() - _primT.pbact->_position.XZ()).length() < 1800.0 )
             primTgtNear = true;
 
-        if ( _owner == _primT.pbact->_owner )
+        if ( Relations::Friendly(_owner, _primT.pbact->_owner) )
             primTgtDone = true;
     }
 
@@ -6286,6 +6603,15 @@ size_t NC_STACK_ypabact::TargetAssess(bact_arg110 *arg)
             if ( !enemy->_pSector->IsCanSee(_owner) )
                 return TA_CANCEL;
 
+            // an ally's unit is never fought, at any aggression: moved to, as a friendly unit (relations.h)
+            if ( Relations::Allied(enemy->_owner, _owner) )
+            {
+                if ( enemyDistance < 300.0 )
+                    return TA_IGNORE;
+
+                return TA_MOVE;
+            }
+
             if ( _aggr >= AITune::g.AggrBerserk )
             {
                 if ( isSecTgt && enemyDistance > 2160.0 )
@@ -6294,7 +6620,7 @@ size_t NC_STACK_ypabact::TargetAssess(bact_arg110 *arg)
                 return TA_FIGHT;
             }
 
-            if ( enemy->_owner == 0 || enemy->_owner == _owner )
+            if ( enemy->_owner == 0 || Relations::Friendly(enemy->_owner, _owner) )
             {
                 if ( enemyDistance < 300.0 )
                     return TA_IGNORE;
@@ -6404,9 +6730,18 @@ size_t NC_STACK_ypabact::TargetAssess(bact_arg110 *arg)
 
         float cellDistance = (_position.XZ() - cellPos).length();
 
+        // an ally's sector is never fought, at any aggression: reached as a friendly sector is (relations.h)
+        if ( Relations::Allied(_owner, pCell->owner) )
+        {
+            if ( isSecTgt )
+                return TA_CANCEL;
+
+            return cellDistance >= 300.0 ? TA_MOVE : TA_IGNORE;
+        }
+
         if ( _aggr >= AITune::g.AggrBerserk )
         {
-            if ( cellEnergy <= 0 && pCell->owner == _owner )
+            if ( cellEnergy <= 0 && Relations::Friendly(pCell->owner, _owner) )
             {
                 if ( cellDistance < 300.0 )
                     return TA_IGNORE;
@@ -6419,7 +6754,7 @@ size_t NC_STACK_ypabact::TargetAssess(bact_arg110 *arg)
 
         if ( cellDistance >= 300.0 )
         {
-            if ( _owner != pCell->owner )
+            if ( !Relations::Friendly(_owner, pCell->owner) )
             {
                 if ( (_status_flg & BACT_STFLAG_ESCAPE) || _aggr < aggr )
                     return TA_CANCEL;
@@ -6433,7 +6768,7 @@ size_t NC_STACK_ypabact::TargetAssess(bact_arg110 *arg)
             return TA_MOVE;
         }
 
-        if ( _owner == pCell->owner )
+        if ( Relations::Friendly(_owner, pCell->owner) )
         {
             if ( isSecTgt )
                 return TA_CANCEL;
@@ -6798,6 +7133,11 @@ void ypabact_NetUpdate_VPHACKS(NC_STACK_ypabact *bact, update_msg *upd)
 
 void NC_STACK_ypabact::NetUpdate(update_msg *upd)
 {
+    if ( SharedPlay::UpdateHere(this) )   // a shared station's drive lease: simulated on this machine (src/shared_play.h)
+    {
+        Update(upd);
+        return;
+    }
     ypabact_NetUpdate_VPHACKS(this, upd);
 
     yw_130arg arg130;
@@ -7478,6 +7818,12 @@ size_t NC_STACK_ypabact::PathFinder(bact_arg124 *arg)
     cellArea *target_pcell = _world->GetSector( World::PositionToSectorID( arg->to ) );
     cellArea *start_pcell = _world->GetSector( World::PositionToSectorID( arg->from ) );
 
+    if ( !target_pcell || !start_pcell ) // a start or a goal outside the map: no route
+    {
+        arg->steps_cnt = 0;
+        return 0;
+    }
+
     if ( target_pcell == start_pcell )
     {
         arg->steps_cnt = 1;
@@ -7832,6 +8178,11 @@ void NC_STACK_ypabact::setBACT_viewer(bool vwr)
 
 void NC_STACK_ypabact::setBACT_inputting(bool inpt)
 {
+    if ( _unstickMode )
+        CancelUnstick(); // the player takes the unit (or hands it back): no recovery and no history carries over
+    else if ( _flyStuck.Active )
+        FlyerStuck::Rearm(_flyStuck);
+
     if ( inpt )
     {
         _oflags |= BACT_OFLAG_USERINPT;
@@ -7963,12 +8314,264 @@ void NC_STACK_ypabact::DeleteAttacker(NC_STACK_ypabact *bact, int tgtType)
 
 void NC_STACK_ypabact::AddAttacker(NC_STACK_ypabact *bact, int tgtType)
 {
+#ifdef UA_TEST_HOOKS
+    Skirmish::NoteTarget(bact, this);
+#endif
     _attackersList.push_back(TBactAttacker(tgtType, bact));
 }
 
 bool NC_STACK_ypabact::IsParentMyRobo() const
 {
     return (_host_station) && (_parent) && (_host_station == _parent);
+}
+
+bool NC_STACK_ypabact::IsAircraft() const
+{
+    return _bact_type == BACT_TYPES_BACT || _bact_type == BACT_TYPES_FLYER || _bact_type == BACT_TYPES_UFO;
+}
+
+float NC_STACK_ypabact::TopSpeed() const
+{
+    // Move(): the speed settles where drag (fly_dir_length * airconst) meets the thrust, and a frame moves the unit
+    // by fly_dir_length * 6 per second
+    return _airconst_static > 0.0 ? 6.0 * _force / _airconst_static : 0.0;
+}
+
+// A computer-flown aircraft that has made no real progress towards its active objective for a full window
+// (flyer_stuck.h) gets one recovery; a unit that is moving normally is never touched. The causes seen in
+// unattended runs of every campaign level (test aid UA_FLYER_WATCH):
+// - a unit just built at its host station sits inside the station's collision sphere: every frame the bounce
+//   (CollisionWithBact, Recoil) puts it back where it was, so it hangs in the air for minutes;
+// - a unit against a cliff or tall building climbs only while it dodges and sinks again when it stops, so it
+//   creeps up the face ("climbing on the spot"); a UFO that has sunk into a walled pocket only ever turns by a
+//   right angle at each wall, and a UFO pressed against a wall never slows to its stop speed;
+// - a UFO corrects its heading only while it hovers at the right height; over rough ground it keeps climbing
+//   and sinking, never turns, and flies on the wrong way.
+// The recovery makes the unit climb until the way to its objective is clear (also when it sits inside a host
+// station's sphere: it is never moved to another place), or turns a UFO to its objective, with the recovery's own
+// steering. Collisions, weapons and damage are never switched off. Off by default (flyer_recovery.h).
+void NC_STACK_ypabact::FlyerUnstick()
+{
+    if ( _unstickMode )
+        return; // a recovery is running; UnstickValid / UnstickClimb end it
+
+    float gx = 0.0, gz = 0.0;
+    bool follower = false;
+    const char *why = "";
+    const bool has = FlyerGoal(gx, gz, follower, why);
+    const float dist = has ? std::hypot(gx - _position.x, gz - _position.z) : 0.0;
+    const FlyerStuck::Params p = FlyerStuck::ParamsFor(follower, TopSpeed());
+
+    if ( FlyerStuck::Update(_flyStuck, p, (uint32_t)_clock, has, gx, gz, dist, _position.x, _position.z,
+                            follower ? (uintptr_t)_parent : 0) != FlyerStuck::Event::Started )
+        return;
+
+    // inside a host station's sphere: a climb, never a move to another place; else the looks only when needed
+    const bool inside = InsideStation();
+    const bool blocked = !inside && WayToGoalBlocked(gx, gz);
+    const bool ufo = _bact_type == BACT_TYPES_UFO;
+    const FlyerStuck::Action act = FlyerStuck::Choose(inside, blocked, ufo, (ufo && !inside && !blocked) ? UnstickHeadingError(gx, gz) : 0.0f);
+#ifdef UA_TEST_HOOKS
+    _unstickCount++;
+    _unstickLast = (int)act;
+#endif
+
+    _unstickClaim.GoalX = gx;
+    _unstickClaim.GoalZ = gz;
+    _unstickClaim.Follower = follower;
+    _unstickClaim.Leader = (uintptr_t)_parent;
+    _unstickClaim.Owner = _owner;
+
+    switch ( act )
+    {
+    case FlyerStuck::Action::Climb:
+#ifdef UA_TEST_HOOKS
+        _unstickEnd = 3; // until the climb finds the way clear: "15 s up"
+#endif
+        _unstickMode = 1;
+        _unstickUntil = _clock + 15000;
+        _unstickProbeAt = _clock;
+        _status_flg &= ~(BACT_STFLAG_DODGE_LEFT | BACT_STFLAG_DODGE_RIGHT);
+        break;
+
+    case FlyerStuck::Action::TurnToGoal:
+        UnstickTurnToGoal(gx, gz);
+        _unstickMode = 2;
+        _unstickUntil = _clock + 10000;
+        break;
+
+    case FlyerStuck::Action::None:
+        FlyerStuck::Rearm(_flyStuck);
+        break;
+    }
+}
+
+bool NC_STACK_ypabact::UnstickValid() const
+{
+    // a turn ends at its deadline; a climb ends itself in UnstickClimb (then the UFO turn), with a margin here
+    if ( _clock - (_unstickMode == 1 ? _unstickUntil + 1000 : _unstickUntil) >= 0 )
+        return false;
+    float gx = 0.0, gz = 0.0;
+    bool follower = false;
+    const char *why = "";
+    const bool has = FlyerGoal(gx, gz, follower, why);
+    return FlyerStuck::StillValid(_unstickClaim, FlyerRecovery::Active(_world->_isNetGame), has, follower, gx, gz,
+                                  (uintptr_t)_parent, _owner, FlyerStuck::ParamsFor(follower, TopSpeed()).Progress);
+}
+
+// Ends a recovery that no longer applies, at once: the flags it set are dropped, the next window starts here.
+void NC_STACK_ypabact::CancelUnstick()
+{
+#ifdef UA_TEST_HOOKS
+    if ( _unstickMode )
+        _unstickEnd = 2; // cancelled
+#endif
+    _unstickMode = 0;
+    _unstickTurn = 0.0;
+    FlyerStuck::Rearm(_flyStuck);
+}
+
+// A recovery that did its work: the next window starts here.
+void NC_STACK_ypabact::EndUnstick()
+{
+#ifdef UA_TEST_HOOKS
+    _unstickEnd = 1; // done
+#endif
+    _unstickMode = 0;
+    _unstickTurn = 0.0;
+    FlyerStuck::Rearm(_flyStuck);
+}
+
+// A level look of 300 units from where the unit is towards its objective (ypaworld_func136 only handles rays
+// of up to one 300-unit collision cell, as the flight code's own looks).
+bool NC_STACK_ypabact::WayToGoalBlocked(float gx, float gz)
+{
+    vec3d way(gx - _position.x, 0.0, gz - _position.z);
+    const float len = way.length();
+    if ( len < 1.0 )
+        return false;
+
+    ypaworld_arg136 ahead;
+    ahead.stPos = _position;
+    ahead.vect = way * (300.0 / len);
+    ahead.flags = 0;
+    _world->ypaworld_func136(&ahead);
+    return ahead.isect;
+}
+
+// The flight code asks every frame: true while a stuck unit climbs clear. The climb ends 1.5 s after the way to
+// the objective is clear, at once when the ground lies more than 3000 units below, or after 15 s; a UFO that
+// then faces away from its objective turns to it.
+bool NC_STACK_ypabact::UnstickClimb()
+{
+    if ( _unstickMode != 1 )
+        return false;
+
+    float gx = 0.0, gz = 0.0;
+    bool follower = false;
+    const char *why = "";
+    if ( !UnstickValid() || !FlyerGoal(gx, gz, follower, why) )
+    {
+        CancelUnstick();
+        return false;
+    }
+
+    if ( _clock - _unstickProbeAt >= 0 )
+    {
+        _unstickProbeAt = _clock + 250;
+
+        ypaworld_arg136 below;
+        below.stPos = _position;
+        below.vect = vec3d::OY(3000.0);
+        below.flags = 0;
+        _world->ypaworld_func136(&below);
+
+        if ( !below.isect )
+        {
+            _unstickUntil = _clock; // high enough whatever is ahead: no more climbing
+#ifdef UA_TEST_HOOKS
+            _unstickEnd = 4;
+#endif
+        }
+        else if ( !WayToGoalBlocked(gx, gz) )
+        {
+            if ( _unstickUntil - (_clock + 1500) > 0 ) // clear: a little higher, then end
+                _unstickUntil = _clock + 1500;
+            _unstickProbeAt = _unstickUntil;            // (no more looks)
+#ifdef UA_TEST_HOOKS
+            _unstickEnd = 1;
+#endif
+        }
+    }
+
+    if ( _clock - _unstickUntil >= 0 )
+    {
+        _unstickMode = 0; // the climb is over (way clear, high above the ground, or its 15 s are up)
+        if ( _bact_type == BACT_TYPES_UFO && UnstickHeadingError(gx, gz) > FlyerStuck::UfoTurnDeadBand )
+        {
+            UnstickTurnToGoal(gx, gz);
+            _unstickMode = 2;
+            _unstickUntil = _clock + 10000;
+        }
+        else
+            FlyerStuck::Rearm(_flyStuck);
+        return false;
+    }
+
+    return true;
+}
+
+// Inside a host station's collision sphere (the spheres CollisionWithBact bounces off, in the unit's sector)?
+bool NC_STACK_ypabact::InsideStation()
+{
+    if ( !_pSector )
+        return false;
+
+    const float trad = getBACT_viewer() ? _viewer_radius : _radius;
+
+    for ( NC_STACK_ypabact *b : _pSector->unitsList )
+    {
+        if ( b == this || b->IsDestroyed() )
+            continue;
+        World::rbcolls *rc = b->getBACT_collNodes();
+        if ( !rc )
+            continue;
+        for ( const World::TRoboColl &c : rc->roboColls )
+        {
+            if ( c.robo_coll_radius < 0.01 )
+                continue;
+            const vec3d at = b->_position + b->_rotation.Transpose().Transform(c.coll_pos);
+            if ( (_position - at).length() <= trad + c.robo_coll_radius )
+                return true;
+        }
+    }
+    return false;
+}
+
+bool NC_STACK_ypabact::FlyerGoal(float &gx, float &gz, bool &follower, const char *&why) const
+{
+    // The active objective is what the flight code steers to (AI_layer1/AI_layer2: a secondary sector target
+    // wins over the primary one): the unit's own sector order or waypoint, or its formation slot.
+    follower = false;
+    why = "";
+    if ( _status != BACT_STATUS_NORMAL ) { why = "state"; return false; }
+    if ( _oflags & (BACT_OFLAG_USERINPT | BACT_OFLAG_VIEWER) ) { why = "player"; return false; }
+    if ( _status_flg & BACT_STFLAG_LAND ) { why = "landing"; return false; }
+    if ( _status_flg & BACT_STFLAG_ESCAPE ) { why = "escape"; return false; }
+    if ( _secndTtype == BACT_TGT_TYPE_UNIT || _primTtype == BACT_TGT_TYPE_UNIT || _primTtype == BACT_TGT_TYPE_UNIT_IND ||
+         (_status_flg & (BACT_STFLAG_FIGHT_P | BACT_STFLAG_FIGHT_S)) )
+    { why = "fight"; return false; }
+    if ( _secndTtype == BACT_TGT_TYPE_CELL ) { gx = _sencdTpos.x; gz = _sencdTpos.z; return true; }
+    if ( _primTtype == BACT_TGT_TYPE_CELL || _primTtype == BACT_TGT_TYPE_CELL_IND ) { gx = _primTpos.x; gz = _primTpos.z; return true; }
+    if ( _primTtype == BACT_TGT_TYPE_FRMT )
+    {   // its slot in the formation, set by the leader every AI cycle
+        follower = true;
+        gx = _primTpos.x;
+        gz = _primTpos.z;
+        return true;
+    }
+    why = "nogoal";
+    return false;
 }
 
 void NC_STACK_ypabact::ChangeEscapeFlag(bool escape)
@@ -8001,7 +8604,7 @@ bool NC_STACK_ypabact::IsHidden() const
 
 bool NC_STACK_ypabact::IsHiddenFor(uint8_t owner) const
 {
-    if (owner == _owner) // Own unit can be seen
+    if (Relations::Friendly(owner, _owner)) // own and allied units can be seen
         return false;
     
     if (_pSector && _pSector->IsUnhideFor(owner))

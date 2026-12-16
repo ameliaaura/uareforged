@@ -88,7 +88,7 @@ protected:
 
     const waldev *_device;
 
-    ALuint _source;
+    ALuint _source = 0;
     std::vector<AlBuffer> _buffers;
 
     // Sources stopped while playing, with their buffers, resting until macOS has wound them
@@ -221,10 +221,11 @@ public:
 private:
     bool _bgMuted = false;
     float _gainBeforeMute = 1.0f;
-    ALCdevice *dev;
-    ALCcontext *cont;
-    bool _inited;
-    bool ende;
+    // (a device that failed to start holds none of these: the destructor releases only what was acquired)
+    ALCdevice *dev = NULL;
+    ALCcontext *cont = NULL;
+    bool _inited = false;
+    bool ende = false;
 
     std::list<CTsmpl *> sample_list;
 
@@ -232,8 +233,8 @@ private:
 
     static int _updateThread(void *data);
 
-    SDL_mutex *mutex;
-    SDL_Thread *updateThread;
+    SDL_mutex *mutex = NULL;
+    SDL_Thread *updateThread = NULL;
 };
 
 #endif

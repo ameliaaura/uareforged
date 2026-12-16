@@ -111,6 +111,68 @@ static void TestAuto()
     CHECK(lx == 0);
 }
 
+// AUTO with the Reforged interface (AutoMenus43): the menus keep 4:3 on every screen wider than 4:3 (16:10, 16:9 too),
+// a mission is exactly what it was; the 1998 interface and TV mode keep the older rule; a player's choice never changes
+static void TestAutoMenus43()
+{
+    // menus43 = the Reforged look loaded at start (GfxSettings::StartLookReforged; tests/gfx_look_test.cpp crosses it
+    // with the interface sharpness rows): TV mode included
+    const Size m(640, 480);
+    for (Size d : {Size(1920, 1080), Size(2560, 1440), Size(3840, 2160), Size(1366, 768), Size(1280, 720), Size(1920, 1200),
+                   Size(1680, 1050), Size(2056, 1329), Size(3456, 2234), Size(3440, 1440), Size(5120, 1440), Size(2560, 1080)})
+    {
+        CHECK(WiderThan4x3(d));
+        CHECK(EffectiveAspect(ASPECT_AUTO, d, false, true) == ASPECT_KEEP43);
+        CHECK(EffectiveAspect(ASPECT_AUTO, d, true, true) == ASPECT_STRETCH);   // a mission: as before
+        CHECK(EffectiveAspect(ASPECT_AUTO, d, true, true) == EffectiveAspect(ASPECT_AUTO, d, true, false));
+        // the menus: the full-height centred 4:3 box KEEP 4:3 draws
+        const Box b = FrameBox(m, d, EffectiveAspect(ASPECT_AUTO, d, false, true));
+        CHECK(b == FrameBox(m, d, ASPECT_KEEP43));
+        CHECK(b == FrameBox(m, d, ASPECT_FILL));
+        CHECK(b.y == 0 && b.h == d.h && b.w == (int)(d.h * 4.0 / 3.0 + 0.5) && b.x == (d.w - b.w) / 2);
+        // a mission: the same logical size and the whole screen, whatever the flag
+        for (Size mode : {Size(640, 480), Size(1280, 720), d})
+            for (int ui = 0; ui < UISIZE_COUNT; ui++)
+                CHECK(Logical(mode, d, EffectiveAspect(ASPECT_AUTO, d, true, true), ui, true) ==
+                      Logical(mode, d, ASPECT_AUTO, ui, true));
+        CHECK(FrameBox(m, d, EffectiveAspect(ASPECT_AUTO, d, true, true), true) == Box(0, 0, d.w, d.h));
+        // TV mode: the same 4:3 box, the largest that fits inside the safe area, centred in it (the side fill covers
+        // the rest of the screen); a mission keeps the whole safe area
+        {
+            const Box a = TvSafeArea(d);
+            const Box t = FrameBox(m, d, EffectiveAspect(ASPECT_AUTO, d, false, true), false, true);
+            CHECK(t == FrameBox(m, d, ASPECT_KEEP43, false, true));
+            CHECK(t.x >= a.x && t.y >= a.y && t.x + t.w <= a.x + a.w && t.y + t.h <= a.y + a.h);
+            CHECK(std::abs(t.w * 3 - t.h * 4) <= 4 && (t.w == a.w || t.h == a.h));
+            CHECK(std::abs((t.x - a.x) - (a.x + a.w - t.x - t.w)) <= 1);
+            CHECK(t.w < d.w);   // bars beside it: the side fill shows there
+            CHECK(FrameBox(m, d, EffectiveAspect(ASPECT_AUTO, d, true, true), true, true) == a);
+        }
+        // the 1998 look: as before (STRETCH up to 1.8:1, boxed only wider), TV mode too
+        CHECK(EffectiveAspect(ASPECT_AUTO, d, false, false) == (WiderThan16x9(d) ? ASPECT_KEEP43 : ASPECT_STRETCH));
+        // a player's own choice is never changed
+        for (int a : {ASPECT_STRETCH, ASPECT_KEEP43, ASPECT_FILL})
+            for (bool mission : {false, true})
+                CHECK(EffectiveAspect(a, d, mission, true) == a);
+        // the pointer: the bars are outside the box, the box's edge pixels inside; a press in the box maps onto the
+        // 640x480 page and nothing in a bar is inside
+        CHECK(!InBox(b.x - 1, d.h / 2, b) && !InBox(b.x + b.w, d.h / 2, b) && !InBox(0, 0, b) && !InBox(d.w - 1, d.h - 1, b));
+        CHECK(InBox(b.x, 0, b) && InBox(b.x + b.w - 1, d.h - 1, b));
+        int lx, ly;
+        ToLogical(b.x, b.y, b, m, &lx, &ly);
+        CHECK(lx == 0 && ly == 0);
+        ToLogical(b.x + b.w - 1, b.y + b.h - 1, b, m, &lx, &ly);
+        CHECK(lx == 639 && ly == 479);
+    }
+    // 4:3 and narrower (5:4) keep the frame as it was: no bars at the sides
+    for (Size d : {Size(640, 480), Size(1024, 768), Size(1600, 1200), Size(1280, 1024), Size(1281, 960)})
+    {
+        CHECK(!WiderThan4x3(d));
+        CHECK(EffectiveAspect(ASPECT_AUTO, d, false, true) == ASPECT_STRETCH);
+    }
+    CHECK(WiderThan4x3(Size(1282, 960)));   // two pixels over 4:3: a 1 px bar each side
+}
+
 static void TestLogical()
 {
     const Size p1080(1920, 1080), p1440(2560, 1440), uw(2560, 1080), k4(3840, 2160), sxga(1280, 1024);
@@ -1185,6 +1247,7 @@ int main()
 {
     TestKeys();
     TestAuto();
+    TestAutoMenus43();
     TestLogical();
     TestAutoSize();
     TestFitDecision();

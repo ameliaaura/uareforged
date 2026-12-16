@@ -2,15 +2,71 @@
 #include <stdio.h>
 #include <stddef.h>
 #include <string.h>
+#include <algorithm>
 #include "includes.h"
 #include "system/inpt.h"
 #include "windp.h"
+#include "coop_page.h"
+#include "log_mask.h"
 #include "button.h"
 #include "yw_net.h"
+#include "yw_internal.h"
 #include "system/inivals.h"
 #include "locale/locale.h"
+#include "net_join.h"
+#include "version.h"
+#include "join_target.h"
+#include "local6.h"
+
+#ifndef UA_BUILD_ID
+#define UA_BUILD_ID "dev"
+#endif
 
 const char *SERV_STR = "UA:SOURCE TEST NETWORK";
+
+namespace {
+
+// This game's identity at join (net_join.h): protocol, the version players see, the exact build.
+std::string LocalJoinIdent(bool shared)
+{
+    std::string build = UA_BUILD_ID;
+#ifdef UA_TEST_HOOKS
+    // Test aid: pretend to be another build (refusal tests of the network smoke test)
+    if ( const char *b = getenv("UA_TEST_NET_BUILD") )
+        if ( b[0] )
+            build = b;
+#endif
+    return NetJoin::MakeIdent(NetJoin::kProtocol, Common::VersionText(), build, shared ? NetJoin::kSharedCap : "");
+}
+
+// The UDP port of network games: 61234 (test builds may use another one, UA_TEST_NET_PORT, so several test runs on
+// one machine cannot meet)
+uint16_t NetPort()
+{
+#ifdef UA_TEST_HOOKS
+    if ( const char *p = getenv("UA_TEST_NET_PORT") )
+    {
+        const long v = strtol(p, nullptr, 10);
+        if ( v > 1024 && v < 65536 )
+            return (uint16_t)v;
+    }
+#endif
+    return 61234;
+}
+
+// The host's join decision (net_join.h), in the network library's error codes
+uint8_t WindpJoinCheck(const std::string &hostIdent, const std::string &guestIdent, bool open, bool hasSlot)
+{
+    switch ( NetJoin::CheckJoin(hostIdent, guestIdent, open, hasSlot) )
+    {
+    case NetJoin::REFUSE_NONE: return 0;
+    case NetJoin::REFUSE_STARTED: return ZNDNet::ERR_CONN_CLOSED;
+    case NetJoin::REFUSE_FULL: return ZNDNet::ERR_CONN_FULL;
+    default: return ZNDNet::ERR_CONN_VERSION;
+    }
+}
+
+}
 
 size_t NC_STACK_windp::Init(IDVList &stak)
 {
@@ -97,8 +153,26 @@ size_t NC_STACK_windp::Deinit()
 }
 
 
+static bool s_host6Open = false;   // HostIPv6Open: the current host's IPv6 socket
+
+bool NC_STACK_windp::HostIPv6Open()
+{
+    return s_host6Open;
+}
+
+// IPv6 is off for this run (test builds: UA_TEST_NO_IPV6=1; a pair compared with an IPv4-only build)
+bool NC_STACK_windp::NoIPv6()
+{
+#ifdef UA_TEST_HOOKS
+    return getenv("UA_TEST_NO_IPV6") != nullptr;
+#else
+    return false;
+#endif
+}
+
 size_t NC_STACK_windp::SetMode(bool hosting)
 {
+    s_host6Open = false;
     if (hosting)
     {
         connType = 1;
@@ -110,8 +184,95 @@ size_t NC_STACK_windp::SetMode(bool hosting)
         connType = 2;
         zcli = new ZNDNet::ZNDClient(SERV_STR);
         zcon = zcli;
+        _cliUsed = false;
     }
+    // every new transport attempt starts without the co-op capability and without a join secret: only the co-op page
+    // sets them, for its own attempt, after this (a failed or abandoned co-op attempt can never leave them on for an
+    // ordinary game)
+    _joinCaps.NewAttempt();
+    _joinSecret.clear();
+    _joinSecretRule = ZNDNet::ZNDNet::SECRET_EVERYONE;
+    _connPort = 0;
+    _connLocalPort = 0;
+    _conn6 = ZNDNet::NetAddr();
+    _connHome = 0;
+    _connHomeNow = false;
+    _connPending = false;
+    ApplyJoinIdent();
+    _kickReason = 0;
+    _endLatched = false;
+    _endCause = _endKick = 0;
     return 1;
+}
+
+void NC_STACK_windp::SetSharedJoin(bool shared)
+{
+    if ( shared )
+        _joinCaps.CoopAttempt();
+    else
+        _joinCaps.Reset();
+    ApplyJoinIdent();
+    if ( zhost )
+    {
+        zhost->SetReasonedTimeout(_joinCaps.shared);   // a co-op host tells a player it stops hearing why
+        zhost->SetSmallRelay(_joinCaps.shared);        // ... and passes on only small broadcasts (chat) between players
+    }
+}
+
+void NC_STACK_windp::SetJoinSecret(const std::string &secret)
+{
+    _joinSecret = secret;
+    ApplyJoinIdent();
+}
+
+void NC_STACK_windp::SetHomeAsk(ZNDNet::ZNDNet::HomeAskFn fn)
+{
+    _homeAsk = fn;
+    if ( zcon )
+        zcon->SetHomeAsk(fn);
+}
+
+void NC_STACK_windp::SetJoinSecretRule(int rule)
+{
+    _joinSecretRule = rule;
+    if ( zcon )
+        zcon->SetJoinSecretRule(rule);
+}
+
+std::string NC_STACK_windp::LocalIdent()
+{
+    return LocalJoinIdent(false);
+}
+
+void NC_STACK_windp::ApplyJoinIdent()
+{
+    _joinIdent = LocalJoinIdent(_joinCaps.shared);
+    std::string secret = _joinSecret;
+#ifdef UA_TEST_HOOKS
+    // test builds: a join secret this game requires as a host, or sends as a joiner, in place of the co-op page's
+    if ( const char *s = getenv("UA_TEST_JOIN_SECRET") )
+        secret = s;
+#endif
+    if ( zcon )
+    {
+        zcon->SetJoinIdent(_joinIdent);
+        zcon->SetJoinSecret(secret);
+        zcon->SetJoinSecretRule(_joinSecretRule);
+        zcon->SetHomeAsk(_homeAsk);
+#ifdef UA_TEST_HOOKS
+        // test builds: UA_TEST_LOOPBACK_OUTSIDE=1 makes a host count loopback joiners as outside the home (one computer
+        // standing in for a friend outside)
+        zcon->SetLoopbackOutside(getenv("UA_TEST_LOOPBACK_OUTSIDE") != nullptr);
+#endif
+    }
+#ifdef UA_TEST_HOOKS
+    // test builds: UA_TEST_CLOSED_ROUTER=1 makes a host stand behind a router that lets in only the addresses it sent
+    // to (the STUN servers asked, the friend its pasted reply code named): a join without the reply code never arrives
+    if ( zhost )
+        zhost->rendezvous.TestClosedRouter(getenv("UA_TEST_CLOSED_ROUTER") != nullptr);
+#endif
+    if ( zhost )
+        zhost->SetJoinCheck(WindpJoinCheck);
 }
 
 size_t NC_STACK_windp::GetMode()
@@ -131,26 +292,238 @@ std::string NC_STACK_windp::GetMyName()
 
 bool NC_STACK_windp::Connect(const std::string &connString)
 {
+    if ( !ConnectBegin(connString, 0) )
+        return false;
+    for ( ;; )
+    {
+        SDL_Delay(5);
+        const int r = ConnectStep();
+        if ( r != 0 )
+            return r > 0;
+    }
+}
+
+// Reserve the same local sockets that the join will use after the lookup.
+bool NC_STACK_windp::ProbeJoinSocket()
+{
+    if ( !zcli || _cliUsed ) return false;
+    ZNDNet::NetAddr source;
+    if ( !NoIPv6() )
+    {
+        std::vector<Local6::Addr> list;
+        Local6::Addr system, pick;
+        std::string why;
+        bool haveSystem = false;
+        if ( Local6::Gather(&list, &system, &haveSystem, &why) && Local6::Pick(haveSystem ? &system : nullptr, list, &pick) )
+            source = ZNDNet::NetAddr::V6(pick.ip, 0);
+    }
+    return zcli->ProbeSocket(source);
+}
+
+// The join's start: the host looked up and the transport started; ConnectStep follows it. waitMs: how long it waits for
+// the host (0: CONF_CONN_WAIT, the ordinary join; a join without router setup waits for the host's player to paste the
+// reply code). The port is the game's, or the one SetConnectPort gave (an internet code's outside port).
+bool NC_STACK_windp::ConnectBegin(const std::string &connString, uint32_t waitMs)
+{
     if (connType != 2)
         return false;
     
-    IPaddress server;
-    if ( SDLNet_ResolveHost(&server, connString.c_str(), 61234) != 0)
+    ClearRefusal();
+
+    // a text that reads as an invite code is never looked up as a host name: it may hold a hosted game's join key, and a
+    // name lookup sends it to a name server (src/join_target.h CodeLike; the co-op page reads such a text as a code
+    // before it gets here, this catches every other box)
+    if ( JoinTarget::CodeLike(connString) )
+    {
+        SetRefusal(NetJoin::REFUSE_NO_ANSWER, std::string());
         return false;
-    
-    zcli->Start(_myName, server);
-    
-    uint32_t deadTime = SDL_GetTicks() + CONF_CONN_WAIT;
+    }
+
+    std::string lookup = connString;
+#ifdef UA_TEST_HOOKS
+    // test builds: UA_TEST_HOST_ALIAS=<name>=<address> looks <name> up as <address> (a computer name on one computer
+    // whose hosts file cannot be changed); after the gate above, so a code is still refused first
+    if ( const char *a = getenv("UA_TEST_HOST_ALIAS") )
+    {
+        const std::string alias = a;
+        const size_t eq = alias.find('=');
+        if ( eq != std::string::npos && alias.compare(0, eq, connString) == 0 )
+            lookup = alias.substr(eq + 1);
+    }
+#endif
+
+    const uint16_t port = _connPort ? _connPort : NetPort();
+    ZNDNet::NetAddr four, six, source;
+    const bool dual = (_joinCaps.shared || !_joinSecret.empty()) && !NoIPv6();
+    if ( dual && _conn6.Is6() )
+    {
+        if ( Local6::RouteTo(_conn6, &source) )
+            six = _conn6;
+        else
+            printf("[MP-NET] join: no IPv6 route on this computer: %s\n", connString.empty() ? "the host cannot be reached" : "IPv4 only");
+    }
+    if ( !lookup.empty() )
+    {
+        // An invite is already numeric. Never ask DNS for it or discard its IPv6 candidate.
+        if ( dual && !_conn6.Is6() && lookup.find_first_not_of("0123456789.") != std::string::npos )
+            Local6::ResolveName(lookup, port, &four, &six);
+        else
+        {
+            IPaddress server = {};
+            if ( SDLNet_ResolveHost(&server, lookup.c_str(), port) == 0 )
+                four = ZNDNet::FromIPaddress(server);
+        }
+    }
+    if ( !four.Is4() && !six.Is6() )
+    {
+        SetRefusal(NetJoin::REFUSE_NO_ANSWER, std::string());
+        return false;
+    }
+
+    // A client that tried once (timed out or was refused) cannot start again: build a fresh one
+    if ( _cliUsed || !zcli )
+    {
+        if ( zcli )
+        {
+            SDL_Delay(100);   // let its worker threads leave their loops
+            zcli->Stop();
+            delete zcli;
+        }
+        zcli = new ZNDNet::ZNDClient(SERV_STR);
+        zcon = zcli;
+        ApplyJoinIdent();
+    }
+    _cliUsed = true;
+
+    zcli->SetConnectWait(waitMs ? waitMs + 2000 : 0);   // (the transport's own limit a little past this side's)
+    zcli->SetLocalPort(_connLocalPort);
+    bool started;
+    // an internet invite's home-network address (SetConnectHome): at the game's own port, held back until the page
+    // releases it (ConnectReleaseHome)
+    ZNDNet::NetAddr home;
+    if ( _connHome && (_joinCaps.shared || !_joinSecret.empty()) )
+        home = ZNDNet::NetAddr::V4(_connHome, NetPort());
+    if ( six.Is6() )
+    {
+        ZNDNet::NetAddr cand[2];
+        int n = 0;
+        cand[n++] = six;
+        if ( four.Is4() )
+            cand[n++] = four;
+        zcli->SetIPv6(true);
+        // For an invite, keep the reply address identical to the source of the join.
+        started = zcli->StartCandidates(_myName, cand, n, source, home.Is4() ? &home : nullptr);
+    }
+    else if ( home.Is4() && four.Is4() )
+        started = zcli->StartCandidates(_myName, &four, 1, ZNDNet::NetAddr(), &home);
+    else
+        started = zcli->Start(_myName, four);
+    if ( !started )
+    {
+        SetRefusal(NetJoin::REFUSE_NO_ANSWER, std::string());
+        return false;
+    }
+    if ( home.Is4() && _connHomeNow )
+        zcli->ReleaseHeld();
+    _connDeadline = SDL_GetTicks() + (waitMs ? waitMs : (uint32_t)CONF_CONN_WAIT);
+    _connAsked = false;
+    _connPending = true;
+    return true;
+}
+
+void NC_STACK_windp::ConnectCancel()
+{
+    if ( connType == 2 && zcli )
+    {
+        zcli->CancelProbe();
+        zcli->Stop();
+        SetRefusal(NetJoin::REFUSE_NONE, std::string());
+    }
+    _connPending = false;
+}
+
+bool NC_STACK_windp::TakeVersionRefusal(std::string *name, std::string *ident)
+{
+    return zhost && zcon == zhost && zhost->TakeVersionRefusal(name, ident);
+}
+
+bool NC_STACK_windp::StunStart(const std::vector<ZNDNet::Stun::Probe::Server> &servers)
+{
+    if ( !zcon )
+        return false;
+    std::vector<ZNDNet::Stun::Tid> tids(servers.size());
+    for ( ZNDNet::Stun::Tid &t : tids )
+        if ( !ZNDNet::Secure::OsRandom(t.b, sizeof(t.b)) )
+            return false;   // no transaction ids that cannot be guessed: not asked at all
+    zcon->rendezvous.StunStart(zcon->Ticks(), servers, tids);
+    return true;
+}
+
+ZNDNet::Rendezvous::StunView NC_STACK_windp::StunNow() const
+{
+    return zcon ? zcon->rendezvous.StunNow() : ZNDNet::Rendezvous::StunView();
+}
+
+int NC_STACK_windp::PunchStart(uint32_t ip, uint16_t port, uint32_t freeSeats,
+                               const ZNDNet::NetAddr &six, const ZNDNet::NetAddr &local)
+{
+    if ( !zhost || zcon != zhost )
+        return -1;
+    return (int)zhost->rendezvous.PunchStart(zhost->Ticks(), ip, port, freeSeats, six, local);
+}
+
+void NC_STACK_windp::PunchStop()
+{
+    if ( zcon )
+        zcon->rendezvous.PunchStop();
+}
+
+ZNDNet::Rendezvous::PunchesView NC_STACK_windp::PunchNow() const
+{
+    return zcon ? zcon->rendezvous.PunchNow() : ZNDNet::Rendezvous::PunchesView();
+}
+
+uint32_t NC_STACK_windp::PunchesSeen() const
+{
+    return zcon ? zcon->rendezvous.PunchesSeen() : 0;
+}
+
+// one look at a join begun with ConnectBegin: 0 still waiting, 1 joined (as Connect), -1 ended (the refusal is set)
+int NC_STACK_windp::ConnectStep()
+{
+    const int r = ConnectLook();
+    if ( r != 0 )
+        _connPending = false;
+    return r;
+}
+
+int NC_STACK_windp::ConnectLook()
+{
+    if ( connType != 2 || !zcli )
+        return -1;
     bool waitConn = true;
     
-    while (waitConn)
     {
-        SDL_Delay(5);
-
-        if (SDL_GetTicks() > deadTime)
+        // the host's player is being asked to let this computer in: the join waits for the answer (the host refuses by
+        // itself 30 s after showing the request, which may wait behind two others: src/netlib/client.h ASK_WAIT)
+        if ( zcli->Asking() && !_connAsked )
         {
+            _connAsked = true;
+            const uint32_t until = SDL_GetTicks() + ZNDNet::ZNDClient::ASK_WAIT + 2000;
+            if ( (int32_t)(until - _connDeadline) > 0 )
+                _connDeadline = until;
+        }
+        if ( (int32_t)(SDL_GetTicks() - _connDeadline) > 0 )
+        {
+            // Nothing came back. If the system refused our sends, say so (e.g. local network access blocked).
+            if ( zcli->SendsRefused() )
+                SetRefusal(NetJoin::REFUSE_SEND_FAILED, zcli->SendRefusalText());
+            else
+                SetRefusal(NetJoin::REFUSE_NO_ANSWER, std::string());
+            printf("[MP-NET] join: no answer from the host (send failures %u)\n", (unsigned)zcli->SendFailures());
+            fflush(stdout);
             zcli->Stop();
-            return false;
+            return -1;
         }
         
         for(ZNDNet::Event *evt = zcli->Events_PopSystem(); evt != NULL; evt = zcli->Events_PopSystem())
@@ -175,14 +548,78 @@ bool NC_STACK_windp::Connect(const std::string &connString)
                     _sesID = dat->id;
                     _sesName = dat->name;
                     waitConn = false;
+                    // the host's identity came with the join (zcli->HostID()). The session's member list must be here
+                    // too before the join counts as usable: waited for; when it never comes the join fails as
+                    // unanswered (the co-op page tries again) instead of leaving a player with no usable list
+                    bool listed = false;
+                    for ( int i = 0; i < 300 && !listed && !zcli->KickReason(); i++ )
+                    {
+                        ZNDNet::UserInfoVect u;
+                        listed = zcli->GetUsers(u) && !u.empty();
+                        if ( !listed )
+                            SDL_Delay(10);
+                    }
+                    if ( !listed && zcli->KickReason() )
+                    {
+                        // removed while the member list was on its way: the host said why (a friend that arrived at GO:
+                        // the game has already started)
+                        LatchEnd();
+                        if ( !_refusal )
+                            SetRefusal(NetJoin::REFUSE_NO_ANSWER, std::string());
+                        printf("[MP-NET] join: the host removed this computer while its member list was on its way (reason %d)\n",
+                               (int)_kickReason);
+                        fflush(stdout);
+                        delete evt;
+                        zcli->Stop();
+                        return -1;
+                    }
+                    if ( !listed )
+                    {
+                        printf("[MP-NET] join: the session's member list never came (host %llx): the join is abandoned\n",
+                               (unsigned long long)zcli->HostID());
+                        fflush(stdout);
+                        SetRefusal(NetJoin::REFUSE_NO_ANSWER, std::string());
+                        delete evt;
+                        zcli->Stop();
+                        return -1;
+                    }
                 }
                 break;
 
                 case ZNDNet::EVENT_DISCONNECT:
                 case ZNDNet::EVENT_CONNERR:
                     {
+                        if ( evt->type == ZNDNet::EVENT_DISCONNECT && zcli && zcli->KickReason() )
+                        {
+                            // the host removed this joiner and said why (a friend that arrived at GO: the game has
+                            // already started; no seat; other mission data)
+                            LatchEnd();
+                            if ( !_refusal )
+                                SetRefusal(NetJoin::REFUSE_NO_ANSWER, std::string());
+                            printf("[MP-NET] join: the host removed this computer (reason %d)\n", (int)_kickReason);
+                            fflush(stdout);
+                        }
+                        if ( evt->type == ZNDNet::EVENT_CONNERR )
+                        {
+                            const ZNDNet::EventNameID *ne = dynamic_cast<ZNDNet::EventNameID *>(evt);
+                            switch ( evt->value )
+                            {
+                            case ZNDNet::ERR_CONN_CLOSED: SetRefusal(NetJoin::REFUSE_STARTED, std::string()); break;
+                            case ZNDNet::ERR_CONN_FULL: SetRefusal(NetJoin::REFUSE_FULL, std::string()); break;
+                            case ZNDNet::ERR_CONN_NAME: SetRefusal(NetJoin::REFUSE_NAME, std::string()); break;
+                            case ZNDNet::ERR_CONN_SECRET: SetRefusal(NetJoin::REFUSE_SECRET, std::string()); break;
+                            case ZNDNet::ERR_CONN_DENIED: SetRefusal(NetJoin::REFUSE_DENIED, std::string()); break;
+                            case ZNDNet::ERR_CONN_VERSION: SetRefusal(NetJoin::REFUSE_VERSION, ne ? ne->name : std::string()); break;
+                            default: SetRefusal(NetJoin::REFUSE_NO_ANSWER, std::string()); break;
+                            }
+                            printf("[MP-NET] join refused by the host: reason %d (host '%s', this game '%s')\n",
+                                   (int)_refusal, _refusal == NetJoin::REFUSE_VERSION ? _refusalDetail.c_str() : "-",
+                                   _joinIdent.c_str());
+                            fflush(stdout);
+                        }
+                        delete evt;
                         zcli->Stop();
-                        return false;
+                        return -1;
                     }
                     break;
                     
@@ -193,10 +630,13 @@ bool NC_STACK_windp::Connect(const std::string &connString)
         }
     }
     
+    if ( waitConn )
+        return 0;
+
     ReloadUsersList();
     ReloadSessionsList();
     
-    return true;
+    return 1;
 }
 
 bool NC_STACK_windp::IsConnected()
@@ -204,7 +644,58 @@ bool NC_STACK_windp::IsConnected()
     if (connType != 2)
         return false;
     
-    return zcli->GetStatus() == ZNDNet::NetUser::STATUS_CONNECTED;
+    const bool open = zcli->GetStatus() == ZNDNet::NetUser::STATUS_CONNECTED;
+    if ( !open )
+        LatchEnd();   // seen closed: its cause was written before (src/netlib/client.h EndCause)
+    return open;
+}
+
+void NC_STACK_windp::LatchEnd()
+{
+    if ( _endLatched || connType != 2 || !zcli || zcli->EndCause() == ZNDNet::ZNDClient::END_NONE )
+        return;
+    _endLatched = true;
+    _endCause = zcli->EndCause();
+    _endKick = zcli->KickReason();
+    _kickReason = _endKick;
+    // a refusal told on the disconnect: what the joiner shows (its refusal message may not have come)
+    if ( _endKick == kKickStarted )
+        SetRefusal(NetJoin::REFUSE_STARTED, std::string());
+    else if ( _endKick == kKickFull )
+        SetRefusal(NetJoin::REFUSE_FULL, std::string());
+    else if ( _endKick == kKickData && _refusal != NetJoin::REFUSE_DATA )
+        SetRefusal(NetJoin::REFUSE_DATA, std::string());
+    static const char *names[] = {"none", "the host left", "the connection was lost", "the host stopped hearing this computer",
+                                  "removed by the host", "left behind by the host", "refused by the host"};
+    printf("[MP-NET] the connection to the host ended: %s (cause %d, reason %d)\n", names[Ended()], (int)_endCause, (int)_endKick);
+    fflush(stdout);
+}
+
+NC_STACK_windp::EndKind NC_STACK_windp::Ended()
+{
+    LatchEnd();
+    if ( !_endLatched )
+        return END_NONE;
+    if ( _endCause == ZNDNet::ZNDClient::END_TIMEOUT )
+        return END_LOST;
+    if ( _endCause == ZNDNet::ZNDClient::END_REFUSED )
+        return END_REFUSED;
+    switch ( _endKick )
+    {
+    case 0:
+    case kKickHostQuit: return END_HOST_LEFT;   // (0: a host that gives no reason closed its session)
+    case kKickTimedOut: return END_TIMED_OUT;
+    case kKickStarted:
+    case kKickFull:
+    case kKickData: return END_REFUSED;
+    default: return _endKick >= kKickReleased ? END_RELEASED : END_REMOVED;
+    }
+}
+
+uint8_t NC_STACK_windp::PeekKickReason()
+{
+    LatchEnd();
+    return _kickReason;
 }
 
 bool NC_STACK_windp::HasLobby()
@@ -229,14 +720,37 @@ bool NC_STACK_windp::Host(const std::string &gameName, int playerNum)
     if (connType != 1)
         return false;
     
-    zhost->Start(_myName, 61234, gameName, playerNum);
+    // a co-op host also listens on IPv6 (the same port; src/netlib/zndNet.h SetIPv6), with this computer's IPv6 networks
+    // as its home (a source there is a home source, as a private IPv4 address is)
+    if ( (_joinCaps.shared || !_joinSecret.empty()) && !NoIPv6() )
+    {
+        std::vector<Local6::Addr> list;
+        Local6::Addr sys;
+        bool haveSys = false;
+        std::string why;
+        Local6::Gather(&list, &sys, &haveSys, &why);
+        zhost->SetHomeNets6(Local6::HomeNets(list));
+        zhost->SetIPv6(true);
+    }
+    if ( !zhost->Start(_myName, NetPort(), gameName, playerNum) )
+        return false;
+    s_host6Open = zhost->IPv6Open();
+    zhost->SetReasonedTimeout(_joinCaps.shared);
+    zhost->SetSmallRelay(_joinCaps.shared);
     _myID = zhost->GetMyID();
+    printf("[MP-NET] hosting as '%s', addresses: %s\n", _joinIdent.c_str(), LogMask::List(LocalAddresses()).c_str());
+    fflush(stdout);
     
     ReloadUsersList();
     return true;
 }
 
 
+
+bool NC_STACK_windp::HostSocketOpen() const
+{
+    return zhost && zhost->SocketOpen();
+}
 
 size_t NC_STACK_windp::EnumSessions(IDVPair *stak)
 {
@@ -286,7 +800,9 @@ size_t NC_STACK_windp::CloseSession(IDVPair *stak)
     //close session
     if (connType == 1)
     {
-        if (zhost)
+        if (zhost && _joinCaps.shared)
+            zhost->CloseSessionNow(kKickHostQuit);   // a co-op host leaving: every player is told now
+        else if (zhost)
             zhost->CloseSession(0);
     }
     printf("%s\n", __PRETTY_FUNCTION__);
@@ -303,9 +819,56 @@ size_t NC_STACK_windp::GetSessionStatus()
 
 size_t NC_STACK_windp::SetSessionName(const char *sessName)
 {
-    //set session name
-    printf("%s\n", __PRETTY_FUNCTION__);
-    return 0;
+    // the host's advertised session name: a player joining later is told the current one (a shared station's name
+    // carries the selected mission, src/net_shared.h)
+    if ( !zhost || !sessName )
+        return 0;
+    zhost->SetSessionName(sessName);
+    _sesName = sessName;
+    return 1;
+}
+
+std::vector<uint64_t> NC_STACK_windp::FreshMemberIds()
+{
+    // straight from the network library, not the copy the event queue last refreshed (a join may still be queued)
+    std::vector<uint64_t> ids;
+    ZNDNet::UserInfoVect now;
+    if ( zcon && zcon->GetUsers(now) )
+        for ( const ZNDNet::UserInfo &u : now )
+            ids.push_back(u.ID);
+    return ids;
+}
+
+void NC_STACK_windp::KickIdNow(uint64_t id, uint8_t reason)
+{
+    if ( zhost && id && id != _myID )
+        zhost->KickUserWhy(id, reason);   // synchronous: it is out of the session before the next send (the reason
+                                          // goes on the disconnect packet, after its queued sends were cleared)
+}
+
+#ifdef UA_TEST_HOOKS
+void NC_STACK_windp::TestDeafTo(uint64_t id)
+{
+    if ( connType == 1 && zhost )
+        zhost->TestDeafTo(id);
+}
+
+void NC_STACK_windp::TestHostDeaf()
+{
+    if ( connType == 2 && zcli )
+        zcli->TestDeaf();
+}
+#endif
+
+static_assert(NC_STACK_windp::kKickHostQuit == ZNDNet::DISCONNECT_HOST_QUIT && NC_STACK_windp::kKickTimedOut == ZNDNet::DISCONNECT_TIMED_OUT,
+              "the network library's reasons are the game's");
+
+uint8_t NC_STACK_windp::TakeKickReason()
+{
+    LatchEnd();
+    const uint8_t r = _kickReason;
+    _kickReason = 0;
+    return r;
 }
 
 size_t NC_STACK_windp::CreatePlayer(windp_createPlayerMsg *cp)
@@ -414,12 +977,35 @@ size_t NC_STACK_windp::QueueBroadcast(void *data, size_t dataSize, bool garantee
     return dataSize;
 }
 
+bool NC_STACK_windp::BroadcastAllows(uint64_t id) const
+{
+    for ( uint64_t x : _castAllow )
+        if ( x == id )
+            return true;
+    return false;
+}
+
 size_t NC_STACK_windp::BroadcastLowLevel(void *data, size_t dataSize, bool garantee)
 {
     if (!zcon)
         return 0;
+
+    if ( _castAllowOn && zhost )
+    {
+        // a co-op host in a mission: to each active player by its id (checked again here, as the data leaves)
+        for ( uint64_t id : FreshMemberIds() )
+            if ( id && id != _myID && BroadcastAllows(id) )
+                zcon->SendData(id, data, dataSize, (garantee ? ZNDNet::PKT_FLAG_GARANT : 0));
+        _bytesOut += dataSize;
+        _bytesCast += dataSize;
+        _packetsOut++;
+        return dataSize;
+    }
     
     zcon->BroadcastData(data, dataSize, (garantee ? ZNDNet::PKT_FLAG_GARANT : 0));
+    _bytesOut += dataSize;
+    _bytesCast += dataSize;
+    _packetsOut++;
     
     return dataSize;
 }
@@ -434,18 +1020,134 @@ size_t NC_STACK_windp::SendLowLevel(void *data, size_t dataSize, const std::stri
         return 0;
 
     zcon->SendData(id, data, dataSize, (garantee ? ZNDNet::PKT_FLAG_GARANT : 0));
+    _bytesOut += dataSize;
+    _packetsOut++;
  
     return dataSize;
 }
 
+bool NC_STACK_windp::SendTo(uint64_t id, void *data, size_t dataSize, bool garantee)
+{
+    if ( !zcon || !id )
+        return false;
+    FlushBroadcastBuffer();   // in order with what was queued for everyone before it
+    zcon->SendData(id, data, dataSize, (garantee ? ZNDNet::PKT_FLAG_GARANT : 0));
+    _bytesOut += dataSize;
+    _packetsOut++;
+    return true;
+}
+
+uint64_t NC_STACK_windp::HostId() const
+{
+    if ( connType == 1 )
+        return _myID;
+    // the host's id as the session join itself named it (no user list needed); else the list's first entry
+    if ( connType == 2 && zcli && zcli->HostID() )
+        return zcli->HostID();
+    if ( connType == 2 && !_rawUsers.empty() )
+        return _rawUsers.front().ID;
+    return 0;
+}
+
+void NC_STACK_windp::KickIdLater(uint64_t id, uint32_t delayMs, uint8_t reason)
+{
+    if ( !id )
+        return;
+    for (const auto &k : _pendingKicks)
+        if ( k.id == id )
+            return;
+    _pendingKicks.push_back( {id, SDL_GetTicks() + delayMs, reason} );
+}
+
+std::string NC_STACK_windp::HostName() const
+{
+    if ( connType == 1 )
+        return _myName;
+    if ( connType == 2 && !_rawUsers.empty() )
+        return _rawUsers.front().name;
+    return std::string();
+}
+
+void NC_STACK_windp::KickLater(const std::string &name, uint32_t delayMs)
+{
+    // by connection id, not name: a new player who takes the same name later is not affected
+    const uint64_t id = GetUserID(name);
+    if ( !id )
+        return;
+    for (const auto &k : _pendingKicks)
+        if ( k.id == id )
+            return;
+    _pendingKicks.push_back( {id, SDL_GetTicks() + delayMs, 0} );
+}
+
+bool NC_STACK_windp::KickPending(const std::string &name)
+{
+    const uint64_t id = GetUserID(name);
+    for (const auto &k : _pendingKicks)
+        if ( id && k.id == id )
+            return true;
+    return false;
+}
+
+void NC_STACK_windp::RunPendingKicks()
+{
+    if ( _pendingKicks.empty() || !zhost )
+        return;
+    const uint32_t now = SDL_GetTicks();
+    for (size_t i = 0; i < _pendingKicks.size(); )
+    {
+        if ( (int32_t)(now - _pendingKicks[i].when) >= 0 )
+        {
+            if ( _pendingKicks[i].reason )
+                zhost->KickUserWhy(_pendingKicks[i].id, _pendingKicks[i].reason);
+            else
+                zhost->KickUser(_pendingKicks[i].id);
+            _pendingKicks.erase(_pendingKicks.begin() + i);
+        }
+        else
+            i++;
+    }
+}
+
+std::string NC_STACK_windp::LocalAddresses()
+{
+    IPaddress addrs[16];
+    const int n = SDLNet_GetLocalAddresses(addrs, 16);
+    std::string out;
+    for (int i = 0; i < n; i++)
+    {
+        const uint8_t *b = (const uint8_t *)&addrs[i].host;   // network byte order
+        if ( b[0] == 0 || b[0] == 127 || (b[0] == 169 && b[1] == 254) )
+            continue;   // none, loopback, link-local
+        const std::string a = fmt::sprintf("%d.%d.%d.%d", b[0], b[1], b[2], b[3]);
+        if ( out.find(a) != std::string::npos )
+            continue;
+        if ( !out.empty() )
+            out += ", ";
+        out += a;
+    }
+    return out;
+}
+
 bool NC_STACK_windp::Recv(windp_recvMsg *recv)
 {
+    if (!zcon)
+        return false;
+
+    RunPendingKicks();
+
+    // a join still waiting for its host (ConnectBegin): its events are ConnectStep's, none is taken here
+    if ( _connPending )
+        return false;
+
     ZNDNet::Event *evt = zcon->Events_Pop(); 
     
     if (!evt)
         return false;
     
     recv->msgType = RECVMSG_NONE;
+    recv->senderId = 0;
+    recv->leaveType = 0;
     
     bool continueRecv = true;
     
@@ -474,6 +1176,7 @@ bool NC_STACK_windp::Recv(windp_recvMsg *recv)
             
             recv->msgType = RECVMSG_CREATEPLAYER;
             recv->senderName = dat->name;
+            recv->senderId = dat->id;
         }
         break;
 
@@ -485,18 +1188,28 @@ bool NC_STACK_windp::Recv(windp_recvMsg *recv)
             
             recv->msgType = RECVMSG_DESTROYPLAYER;
             recv->senderName = dat->name;
+            recv->senderId = dat->id;   // kept even though the name is already gone from the player list
+            recv->leaveType = dat->value;
         }
         break;
         
         case ZNDNet::EVENT_DATA:
         {
             ZNDNet::EventData *dat = (ZNDNet::EventData *)evt;
+            // the sender's identity first: data from a player the copied list does not know yet (the list arrives
+            // after the session join) makes the copy fresh before anything is dispatched
+            if ( GetUserName(dat->from).empty() )
+            {
+                zcon->GetUsers(_rawUsers);
+                UpdateOwnPlayerIndex();
+            }
             
             recv->msgType = RECVMSG_NORMAL;
             recv->_data.assign(dat->data, dat->data + dat->size);
             recv->data = recv->_data.data();
             recv->size = recv->_data.size();
             recv->senderName = GetUserName(dat->from);
+            recv->senderId = dat->from;
             recv->cast = dat->cast;
         }
         break;
@@ -511,6 +1224,9 @@ bool NC_STACK_windp::Recv(windp_recvMsg *recv)
         case ZNDNet::EVENT_DISCONNECT:
         case ZNDNet::EVENT_CONNERR:
         {
+            // why it ended was written before this event (src/netlib/client.h EndCause): taken, once, with whatever
+            // the host said (the screens read that record, not this event)
+            LatchEnd();
             zcon->Stop();
             continueRecv = false;
         }
@@ -552,8 +1268,9 @@ size_t NC_STACK_windp::LockSession(int *arg)
     // game messages in the lobby and the game stops with an error.
     if (zhost && arg)
     {
-        zhost->ShowSession(*arg == 0);
-        printf("[MP-NET] session %s to new players\n", *arg ? "closed" : "open");
+        zhost->SetRefuseCode(*arg == LOCK_FULL ? ZNDNet::ERR_CONN_FULL : (*arg ? ZNDNet::ERR_CONN_CLOSED : 0));
+        zhost->ShowSession(*arg == LOCK_OPEN);
+        printf("[MP-NET] session %s to new players\n", *arg == LOCK_FULL ? "full, closed" : (*arg ? "closed" : "open"));
         fflush(stdout);
     }
     return 0;
@@ -561,14 +1278,20 @@ size_t NC_STACK_windp::LockSession(int *arg)
 
 size_t NC_STACK_windp::Reset(IDVPair *stak)
 {
+    _castAllow.clear();
+    _castAllowOn = false;
     if (zcli)
     {
         zcli->SendDisconnect();
         zcli->Stop();
+        LatchEnd();   // the final record, once the worker has ended (it outlives the connection)
         delete zcli;
     }
     else if (zhost)
     {
+        // a co-op host leaving tells every player now (and closes admission first); ordinary versus as before
+        if ( _joinCaps.shared )
+            zhost->CloseSessionNow(kKickHostQuit);
         zhost->CloseSession(0);
         zhost->Stop();
         delete zhost;
@@ -577,6 +1300,11 @@ size_t NC_STACK_windp::Reset(IDVPair *stak)
     zcon = NULL;
     zcli = NULL;
     zhost = NULL;
+    s_host6Open = false;
+    _pendingKicks.clear();
+    _joinCaps.Reset();   // the co-op capability belongs to one transport attempt only
+    _joinSecret.clear(); // ... and so does the join secret
+    _joinSecretRule = ZNDNet::ZNDNet::SECRET_EVERYONE;
     // reset
     printf("%s\n", __PRETTY_FUNCTION__);
     return 0;
@@ -673,7 +1401,7 @@ void NC_STACK_windp::ReloadSessionsList()
 uint64_t NC_STACK_windp::GetUserID(const std::string &name)
 {
     for(const ZNDNet::UserInfo& inf : _rawUsers)
-        if (name.compare(inf.name) == 0)
+        if (StriCmp(name, inf.name) == 0)   // the same case rule as the network library and the lobby
             return inf.ID;
     return 0;
 }
@@ -740,8 +1468,16 @@ void UserData::AfterMapChoose()
     {
         case 1:
         {
-            std::string bff = fmt::sprintf("%d%s%s%s%s", netLevelID, "|", p_YW->_netDriver->GetMyName(), "|", p_YW->_buildDate);
-            p_YW->_netDriver->Host(bff, 4);
+            // the level field says the mode too: "S<level>" for a shared station (src/net_shared.h)
+            std::string bff = fmt::sprintf("%s%s%s%s%s", NetShared::LevelField(netLevelID, g_netShared.Host()), "|", p_YW->_netDriver->GetMyName(), "|", p_YW->_buildDate);
+            // the transport admits at most as many players as the map has stations, in one place (atomic); a shared
+            // station: its four seats (the host and three guests, src/net_seats.h; a fifth is refused as full here)
+            const int places = g_netShared.Host() ? NetSeats::kSeats : std::max(2, std::min(4, (int)p_YW->_globalMapRegions.MapRegions[ netLevelID ].RoboCount));
+            if ( !p_YW->_netDriver->Host(bff, places) )
+            {
+                fmt::printf("Could not start the host on UDP port %d\n", (int)NetPort());
+                return;
+            }
             
             p_YW->_isNetGame = true;
             netSel = -1;
@@ -757,6 +1493,12 @@ void UserData::AfterMapChoose()
 
             rdyStart = true;
             lobbyPlayers[0].Ready = true;
+
+            // where the others join: this computer's addresses, first line of the lobby messages
+            const std::string addrs = NC_STACK_windp::LocalAddresses();
+            if ( !CoopPage::Versus::Active() && !addrs.empty() )
+                sub_4D0C24(p_YW, Locale::Text::Advanced(Locale::ADV_COMPUTER),
+                           fmt::sprintf(Locale::Text::Advanced(Locale::ADV_NET_HOST_ADDRESS), addrs));
         }
         break;
             
@@ -873,7 +1615,8 @@ void UserData::AfterMapChoose()
 
         p_YW->_netDriver->FlushBroadcastBuffer();
 
-        std::string bff = fmt::sprintf("%d%s%s%s%s", netLevelID, "|", netPlayerName, "|", p_YW->_buildDate);
+        // the level field says the mode too: "S<level>" for a shared station (src/net_shared.h)
+        std::string bff = fmt::sprintf("%s%s%s%s%s", NetShared::LevelField(netLevelID, g_netShared.Host()), "|", netPlayerName, "|", p_YW->_buildDate);
 
         p_YW->_netDriver->SetSessionName(bff.c_str());
     }
@@ -980,7 +1723,8 @@ void UserData::AfterMapChoose()
     {
         if (isHost)
         {
-            std::string bff = fmt::sprintf("%d%s%s%s%s", netLevelID, "|", netPlayerName, "|", p_YW->_buildDate);
+            // the level field says the mode too: "S<level>" for a shared station (src/net_shared.h)
+        std::string bff = fmt::sprintf("%s%s%s%s%s", NetShared::LevelField(netLevelID, g_netShared.Host()), "|", netPlayerName, "|", p_YW->_buildDate);
 
             if (p_YW->_netDriver->GetProvType() == 4) //MODEM!!!!
                 GFX::Engine.windd_func320(NULL);
@@ -1026,12 +1770,20 @@ void UserData::AfterMapChoose()
 
 void UserData::yw_NetOKProvider()
 {
-    if ( netSel == 0 || netSel == 1 )
+    const bool codes = CoopPage::Versus::Available();
+    const bool host = netSel == 0 || netSel == 2;
+    if ( netSel >= 0 && netSel < (codes ? 4 : 2) )
     {
         GFX::Engine.windd_func320(NULL);
 
-        if ( p_YW->_netDriver->SetMode(netSel == 0) )
+        if ( p_YW->_netDriver->SetMode(host) )
         {
+            if ( codes && netSel < 2 && !CoopPage::Versus::Select(p_YW, host) )
+            {
+                p_YW->_netDriver->Reset(nullptr);
+                GFX::Engine.windd_func321(NULL);
+                return;
+            }
             netSelMode = NETSCREEN_ENTER_NAME;
             netSel = -1;
             network_listvw.firstShownEntries = 0;
@@ -1089,6 +1841,10 @@ void UserData::yw_JoinNetGame()
 
                 for(TDPPlayerData &p : p_YW->_netDriver->GetPlayersData())
                 {
+
+                    if ( p.Index >= lobbyPlayers.size() )
+
+                        continue;   // the lobby has four places
                     lobbyPlayers[p.Index].Name = p.name;
                     
                     if (p.IsItMe())
@@ -1157,6 +1913,10 @@ void UserData::yw_JoinNetGame()
     }
 }
 
+#ifdef UA_TEST_HOOKS
+int g_netTestCrcDelay = 0;   // UA_TEST_NET_CRC_DELAY: menu frames until the held-back data checksum is sent
+#endif
+
 void UserData::JoinLobbyLessGame()
 {
     if (p_YW->_netDriver->IsConnected())
@@ -1174,21 +1934,24 @@ void UserData::JoinLobbyLessGame()
             std::string buf = p_YW->_netDriver->GetCurrentSessionName();
             printf("%s\n", buf.c_str());
 
-            for (size_t i = 0; i < buf.length(); i++)
+            // the host's session name starts with the level id ("S<id>" for a shared station, src/net_shared.h);
+            // anything else is no level
             {
-                if (buf[i] == '|')
-                {
-                    buf.resize(i);
-
-                    netLevelID = std::stoi(buf);
-                    break;
-                }
+                int lv = 0;
+                bool shared = false;
+                NetShared::ParseLevelField(buf, &lv, &shared);
+                netLevelID = lv;
+                yw_NetSharedSetSession(p_YW, false, shared ? lv : 0);
             }
             network_listvw.firstShownEntries = 0;
             netLevelName = p_YW->GetLevelName(netLevelID);
 
             for(TDPPlayerData &p : p_YW->_netDriver->GetPlayersData())
             {
+
+                if ( p.Index >= lobbyPlayers.size() )
+
+                    continue;   // the lobby has four places
                 lobbyPlayers[p.Index].Name = p.name;
 
                 if (p.IsItMe())
@@ -1198,6 +1961,27 @@ void UserData::JoinLobbyLessGame()
             }
                 
             p_YW->_isNetGame = true;
+
+            // the host compares level and rules data before the start (it refuses a player whose data differ);
+            // on this join path the checksum was never sent, so neither side could tell
+#ifdef UA_TEST_HOOKS
+            // UA_TEST_NET_CRC_DELAY=<frames>: this game's data checksum goes out that many menu frames later
+            if ( const char *dl = getenv("UA_TEST_NET_CRC_DELAY") )
+            {
+                g_netTestCrcDelay = std::max(1, atoi(dl));
+                printf("[NET-TEST] data checksum held back for %d frames\n", g_netTestCrcDelay);
+            }
+            else
+#endif
+            if ( netLevelID > 0 && netLevelID < 256 )
+                p_YW->SendCRC(netLevelID);
+
+            // a shared station's guest does not judge its installed data by the session's advertised mission: the host
+            // tells this newcomer the current selection first (src/coop_control.cpp Connected) and its data check for
+            // exactly that mission decides (a missing mission is refused by the host with its reason)
+            if ( g_netShared.Guest() && g_netShared.levelMissing )
+                printf("[SHARED] the advertised mission %d is not on this computer: waiting for the host's current one\n", netLevelID);
+
             netSel = -1;
             netSelMode = NETSCREEN_INSESSION;
             netName = "";
@@ -1248,6 +2032,10 @@ void UserData::JoinLobbyLessGame()
 
                 for(TDPPlayerData &p : p_YW->_netDriver->GetPlayersData())
                 {
+
+                    if ( p.Index >= lobbyPlayers.size() )
+
+                        continue;   // the lobby has four places
                     lobbyPlayers[p.Index].Name = p.name;
                     
                     if (p.IsItMe())
@@ -1332,6 +2120,7 @@ int yw_DestroyPlayer(NC_STACK_ypaworld *yw, const char *playerName)
 
 void UserData::yw_netcleanup()
 {
+    CoopPage::Versus::Stop();
     p_YW->_netDriver->FlushBroadcastBuffer();
 
     if( netSelMode ==NETSCREEN_INSESSION || p_YW->_isNetGameStarted )
@@ -1377,6 +2166,7 @@ void UserData::yw_netcleanup()
     FreeFraction = (World::OWNER_GHOR_BIT | World::OWNER_MYKO_BIT | World::OWNER_TAER_BIT);
     SelectedFraction = World::OWNER_RESIST_BIT;
     remoteMode = false;
+    g_netShared.Reset();   // a shared station's session ends with the session
 
     log_netlog("netcleanup:      ende\n");
 }

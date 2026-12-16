@@ -98,6 +98,8 @@ struct TMovie::Context
     int adst_nb_samples = 0;
 };
 
+TMovie::TickFn TMovie::_tick = NULL;
+
 TMovie::TMovie()
 {
     _ctx = new Context();
@@ -587,6 +589,17 @@ void TMovie::ProcessFrame(uint32_t tm)
 
 void TMovie::ProcessAudio()
 {
+    if ( !SFXEngine::SFXe.AudioStream ) // no audio device: the movie plays without its sound
+    {
+        while (!_ctx->audFrames.empty())
+        {
+            AVFrame *frm = _ctx->audFrames.front();
+            _ctx->audFrames.pop_front();
+            av_frame_free(&frm);
+        }
+        return;
+    }
+
     size_t minLeft = SFXEngine::SFXe.AudioStream->BuffersCapacity() * 2;
     
     while (!_ctx->audFrames.empty())
@@ -1026,8 +1039,13 @@ void TMovie::PlayMovie(const std::string &fname, int volume)
         return;
     }
 
-    SFXEngine::SFXe.AudioStream->stop();
-    SFXEngine::SFXe.AudioStream->setMasterVolume(volume);
+    // no audio device: no stream; the film keeps its own clock and its sound is drained unplayed (ProcessAudio)
+    WALStream *aStream = SFXEngine::SFXe.AudioStream;
+    if ( aStream )
+    {
+        aStream->stop();
+        aStream->setMasterVolume(volume);
+    }
     _ctx->playing = true;
     
     System::EventsAddHandler(TMovie::EventsWatcher);
@@ -1044,9 +1062,23 @@ void TMovie::PlayMovie(const std::string &fname, int volume)
     
     int32_t stime = SDL_GetTicks();
     int32_t nextSync = 0;
+    // a co-op briefing's network tick (src/system/movie.h): read once here; with none set (single player, versus,
+    // the cinema) the loop below runs exactly as before
+    const TickFn tick = _tick;
+    uint32_t nextTick = tick ? SDL_GetTicks() + 100 : 0;
     
     while( _ctx->playing )
     {
+        if ( tick && (int32_t)(SDL_GetTicks() - nextTick) >= 0 )
+        {
+            nextTick = SDL_GetTicks() + 100;
+            if ( !tick() )
+            {
+                _ctx->playing = false;
+                break;
+            }
+        }
+
         int32_t curPts = SDL_GetTicks() - stime;
         if (curPts < 0)
             curPts = 0;
@@ -1060,11 +1092,11 @@ void TMovie::PlayMovie(const std::string &fname, int volume)
             if (!_ctx->audFrames.empty())
                 ProcessAudio();
             
-            if (curPts / 1000 >= nextSync)
+            if (aStream && curPts / 1000 >= nextSync)
             {
                 nextSync = (curPts / 1000) + 1;
                 
-                int32_t ts = (int32_t)SFXEngine::SFXe.AudioStream->GetTS();
+                int32_t ts = (int32_t)aStream->GetTS();
                 
                 if (ts > 0)
                     stime = (((int32_t)SDL_GetTicks() - ts) + stime) / 2;
@@ -1097,8 +1129,8 @@ void TMovie::PlayMovie(const std::string &fname, int volume)
             if (_ctx->vidFrames.empty() && _ctx->audFrames.empty())
             {
                 _ctx->playing = false;
-                if (_ctx->audioStream >= 0)
-                    SDL_Delay(SFXEngine::SFXe.AudioStream->BuffersTime()); //Give time for audio to be played
+                if (_ctx->audioStream >= 0 && aStream)
+                    SDL_Delay(aStream->BuffersTime()); //Give time for audio to be played
                 else
                     SDL_Delay(50);
             }
@@ -1114,7 +1146,8 @@ void TMovie::PlayMovie(const std::string &fname, int volume)
     }
     
     System::EventsDeleteHandler(TMovie::EventsWatcher);
-    SFXEngine::SFXe.AudioStream->stop();
+    if ( aStream )
+        aStream->stop();
     _lastFrames = testFrames;
     if ( _ctx->fpsCap > 0 )
         printf("[FMV] frame rate limit %d: %d frames presented, %d skipped\n", _ctx->fpsCap, _ctx->pacer.shown, _ctx->pacer.skipped);

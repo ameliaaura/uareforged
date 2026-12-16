@@ -24,6 +24,7 @@
 // how often it was shown, and the videos the player has watched (Cinema endings).
 
 #include <string>
+#include <vector>
 
 class NC_STACK_ypaworld;
 struct TInputState;
@@ -58,6 +59,8 @@ void MissionStarted(NC_STACK_ypaworld *yw, bool reload);
 // the next mission start is a look reload (no welcome message, no hint): set by LookReloadMission, read once
 void NoteReload();
 bool TakeReloadStart();
+void ReloadFailed();                      // no reload attempt loaded: the mission is lost, the marker cleared
+void MissionEntered();                    // LevelCommonLoader: presses of the look key from before no longer count
 // in-mission keys (before the world sees them): F10 / Shift+F10, any key hides the hint
 void HandleInput(NC_STACK_ypaworld *yw, TInputState *inpt);
 void Request(Action a);                  // menu rows
@@ -76,6 +79,8 @@ bool HintVisible();                      // the F10 hint is on screen (other tip
 // kept clear of the Map / Squadron / Messages windows, the message lines and the frame rate; drawn once into the
 // retained panel (GFX PanelShow) and shown as one quad. False = no clear place this frame (not drawn).
 bool DrawTipCard(NC_STACK_ypaworld *yw, const std::string &l1, const std::string &l2);
+// the same box with any number of lines (the co-op card)
+bool DrawTipCardLines(NC_STACK_ypaworld *yw, const std::vector<std::string> &lines);
 void TipCardGone();                       // the tip card on screen went (or the mission changed): the next one is placed afresh
 // the first-start benchmark: one line on screen ("Tuning graphics for this computer ..."), Esc ends it at once
 // (as leaving early: the left-early rules apply, GfxSettings::BenchLevelEnded)

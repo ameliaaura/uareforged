@@ -4,3 +4,6 @@
 src/UA_source
 build/
 build-quest/
+
+# stray compiler output
+a.out

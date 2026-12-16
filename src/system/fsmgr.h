@@ -104,6 +104,10 @@ public:
     // file is written, synced and renamed over the old one. On any failure the old
     // file stays exactly as it was (SaveSafety::WriteSave).
     // stage (optional): SaveSafety::WriteStage of the attempt (-1 = path not found)
+    // replaceFile in two halves, for a write made off the main thread: the disk path of `path` (an existing file, or a new
+    // one in an existing folder; false: neither), then, once the file is on disk, the new file noted in the tree
+    static bool replaceTarget(const std::string &path, std::string *diskPath);
+    static void replaceDone(const std::string &path, const std::string &diskPath);
     static bool replaceFile(const std::string &path, const std::string &data, int *stage = NULL, int *err = NULL,
                             bool privateFile = false); // privateFile: owner-only (SaveSafety::WriteSaveEx)
     

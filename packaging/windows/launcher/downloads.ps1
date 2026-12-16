@@ -88,15 +88,45 @@ function Remove-Tree([string]$p) {
     [IO.Directory]::Delete($p, $false)
 }
 
-# hard links (same drive) with a copy as the fallback
-$script:HL = $false
-try {
-    Add-Type -Namespace UaReforged -Name Native -MemberDefinition @'
+# hard links (same drive) with a copy as the fallback; in the same compile (Add-Type runs the C# compiler, which costs
+# time on every start, so there is one) the job object code that ties curl to the launcher (Curl-Job, further down)
+$script:HL = $false; $script:JOB_CODE = $false
+$hlDef = @'
 [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
 public static extern bool CreateHardLink(string lpFileName, string lpExistingFileName, IntPtr lpSecurityAttributes);
 '@
-    $script:HL = $true
-} catch { $script:HL = $false }
+$jobDef = @'
+[StructLayout(LayoutKind.Sequential)] struct JobBasic {
+    public long PerProcessUserTimeLimit, PerJobUserTimeLimit; public uint LimitFlags;
+    public UIntPtr MinimumWorkingSetSize, MaximumWorkingSetSize; public uint ActiveProcessLimit;
+    public UIntPtr Affinity; public uint PriorityClass, SchedulingClass;
+}
+[StructLayout(LayoutKind.Sequential)] struct JobIo { public ulong R, W, O, RB, WB, OB; }
+[StructLayout(LayoutKind.Sequential)] struct JobExtended {
+    public JobBasic BasicLimits; public JobIo Io;
+    public UIntPtr ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed;
+}
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateJobObject(IntPtr sa, string name);
+[DllImport("kernel32.dll", SetLastError = true)] static extern bool SetInformationJobObject(IntPtr job, int cls, ref JobExtended info, uint len);
+[DllImport("kernel32.dll", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+[DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr handle);
+public static IntPtr CreateCurlJob() {
+    IntPtr job = CreateJobObject(IntPtr.Zero, null);
+    if (job == IntPtr.Zero) return IntPtr.Zero;
+    JobExtended e = new JobExtended(); e.BasicLimits.LimitFlags = 0x2000;   // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if (!SetInformationJobObject(job, 9, ref e, (uint)Marshal.SizeOf(typeof(JobExtended)))) { CloseHandle(job); return IntPtr.Zero; }   // 9 = extended limits
+    return job;
+}
+public static bool AssignToJob(IntPtr job, IntPtr process) { return AssignProcessToJobObject(job, process); }
+'@
+try {
+    Add-Type -Namespace UaReforged -Name Native -MemberDefinition ($hlDef + $jobDef)
+    $script:HL = $true; $script:JOB_CODE = $true
+} catch {
+    # the job object code is the newer part: without it curl runs as before, and the log says why
+    Log "curl: not tied to the launcher (job object code did not compile: $($_.Exception.Message))"
+    try { Add-Type -Namespace UaReforged -Name Native -MemberDefinition $hlDef; $script:HL = $true } catch { $script:HL = $false }
+}
 
 function New-HardLink([string]$link, [string]$target) {
     if ($script:HL) { return [UaReforged.Native]::CreateHardLink($link, $target, [IntPtr]::Zero) }
@@ -908,6 +938,26 @@ function Curl-Extra {
     return $script:CURL_EXTRA
 }
 
+# Every curl.exe goes into one job object that Windows ends together with this launcher (kill on job close): when the
+# launcher stops in any way (closed, ended in Task Manager, the system shutting down) curl stops too, so nothing writes
+# on to a partial download after it; the partial download stays and the next start carries on from it. (Windows never
+# stops child processes on its own.) Only curl goes in: the game and the update installer are not touched.
+# Curl-Job makes the job on the first curl start (its code is compiled with the hard links code, above). If it cannot
+# be made, curl runs as before and the log says so.
+$script:CURL_JOB = [IntPtr]::Zero; $script:CURL_JOB_TRIED = $false
+function Curl-Job {
+    if ($script:CURL_JOB_TRIED -or -not $script:JOB_CODE) { return $script:CURL_JOB }
+    $script:CURL_JOB_TRIED = $true
+    try {
+        $script:CURL_JOB = [UaReforged.Native]::CreateCurlJob()
+        if ($script:CURL_JOB -eq [IntPtr]::Zero) { Log 'curl: not tied to the launcher (the job object could not be made)' }
+    } catch {
+        $script:CURL_JOB = [IntPtr]::Zero
+        Log "curl: not tied to the launcher (job object failed: $($_.Exception.Message))"
+    }
+    return $script:CURL_JOB
+}
+
 # Start-Curl <args>: starts curl.exe hidden; its error text goes to $DL_DIR\curl.last (or the support folder)
 function Start-Curl([string[]]$a, [bool]$capture) {
     $errDir = if ($script:DL_DIR) { $script:DL_DIR } else { $SUPPORT }
@@ -918,7 +968,12 @@ function Start-Curl([string[]]$a, [bool]$capture) {
     $psi.Arguments = (($all | ForEach-Object { Quote-Arg ([string]$_) }) -join ' ')
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $capture
-    return [System.Diagnostics.Process]::Start($psi)
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $job = Curl-Job
+    if ($job -ne [IntPtr]::Zero) {
+        try { if (-not [UaReforged.Native]::AssignToJob($job, $p.Handle)) { Log 'curl: not tied to the launcher (job object refused)' } } catch { }
+    }
+    return $p
 }
 
 # Run-Curl <args> <[ref] stdout or $null>: runs to the end (the window keeps answering); returns the exit code
@@ -2533,6 +2588,44 @@ function Stats-Error([string]$code, [string]$detail) {
 # writes goes to the file at once, so engine.log is current while the game runs; a 4 KB buffer held back up to 4 KB).
 # The engine writes its output unbuffered on Windows (main.cpp), so what reaches the pipe before a crash is in the file.
 $script:EngineLogBuffer = 1
+# The logs are capped: engine.log and engine-err.log each take at most $script:EngineLogCap bytes over all the starts
+# of one launch (later starts append); past it one line says so and the rest of the game's output is read and dropped
+# (the game never waits on a full pipe). Network input must never be able to fill the disk through the game's output.
+# The line that says so counts against the cap (room is kept for it), it is written by the read that crosses the cap
+# (also when that is the game's last), and once per log: a later start that finds the log at its cap writes nothing.
+$script:EngineLogCap = 64MB
+if (-not ('UaLogCap2' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Threading.Tasks;
+public static class UaLogCap2 {
+    public static Task Copy(Stream src, Stream dst, long cap) {
+        byte[] note = System.Text.Encoding.ASCII.GetBytes("\r\n[the game's output stops here: this log reached its size limit]\r\n");
+        long left = cap - note.Length - dst.Length;
+        bool told = left < 0;   // (an earlier start of this launch reached the cap: its line is there)
+        return Task.Run(() => {
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = src.Read(buf, 0, buf.Length)) > 0) {
+                if (told)
+                    continue;
+                int take = (int)Math.Min((long)n, left);
+                if (take > 0) {
+                    dst.Write(buf, 0, take);
+                    left -= take;
+                }
+                if (take < n) {
+                    dst.Write(note, 0, note.Length);
+                    told = true;
+                }
+                dst.Flush();
+            }
+        });
+    }
+}
+'@
+}
 function Start-EngineLoop([string]$engine, [string[]]$engineArgs, [string]$workDir, [string]$logDir) {
     $env:UA_RELAUNCH_CODE = '85'
     $script:RestartCapped = $false
@@ -2551,8 +2644,8 @@ function Start-EngineLoop([string]$engine, [string[]]$engineArgs, [string]$workD
         $mode = if ($starts -eq 1) { [IO.FileMode]::Create } else { [IO.FileMode]::Append }
         $elog = New-Object IO.FileStream((Join-Path $logDir 'engine.log'), $mode, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite, $script:EngineLogBuffer)
         $eerr = New-Object IO.FileStream((Join-Path $logDir 'engine-err.log'), $mode, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite, $script:EngineLogBuffer)
-        $t1 = $p.StandardOutput.BaseStream.CopyToAsync($elog)
-        $t2 = $p.StandardError.BaseStream.CopyToAsync($eerr)
+        $t1 = [UaLogCap2]::Copy($p.StandardOutput.BaseStream, $elog, [long]$script:EngineLogCap)
+        $t2 = [UaLogCap2]::Copy($p.StandardError.BaseStream, $eerr, [long]$script:EngineLogCap)
         $p.WaitForExit()
         try { [void]$t1.Wait(5000); [void]$t2.Wait(5000) } catch { }
         $elog.Dispose(); $eerr.Dispose()

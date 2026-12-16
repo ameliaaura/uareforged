@@ -49,6 +49,8 @@ struct Store
     bool titleDismissed = false;// "title = dismissed": NO THANKS on the title card (title Help brings it back)
     bool titleDone = false;     // "title = done": Training Mission 1 was won (the card has done its job)
     uint32_t seen = 0;          // bit per Card: "seen = host,create,..."
+    bool coopSeen = false;      // the co-op card was shown ("coop" in the seen list)
+    bool lookSeen = false;      // the look card was shown, or the player switched the look first ("look")
 };
 
 void Parse(const std::string &text, Store *out);   // unknown lines / keys ignored, bad values = defaults
@@ -89,6 +91,21 @@ bool TitleCardDue(const Store &s, const Facts &f);
 bool HelpBringsBack(const Store &s, const Facts &f);
 // Tips in this mission: tips on, a tips level, single player, desktop.
 bool TipsActive(const Store &s, const Facts &f, int levelId);
+// The co-op card (the first shared mission of this profile): tips on, desktop, not scripted, not seen yet. Any level:
+// what it says is about playing together, not about the mission.
+bool CoopCardDue(const Store &s, const Facts &f, bool sharedMission);
+const uint32_t kCoopDelayMs = 3000;     // the co-op card: this long after the start
+const uint32_t kCoopShowMs = 45000;     // ... stays this long unless its key closes it (it has five lines to read)
+// The look card (the game's two looks, 1998 and Reforged, and how to switch them): once per profile, a few minutes into a
+// single-player mission that is not a Training Mission (their lesson cards have the screen there): tips on, desktop
+// (never VR or the Quest), not multiplayer or co-op, not scripted, and only where the look switch works (the Reforge pack,
+// not a skirmish: switchAvailable). Not seen yet: a player who switched the look before it came never gets it.
+bool TrainingLevel(int levelId);
+bool LookCardDue(const Store &s, const Facts &f, int levelId, bool switchAvailable);
+const uint32_t kLookDelayMs = 240000;   // four minutes of mission time (a pause does not count)
+const uint32_t kLookShowMs = 15000;     // ... on screen this long unless a key or click lets it go (after kGraceMs)
+// The co-op card's close key: the first of `candidates` that no binding uses (0 = none free)
+int FreeKey(const int *candidates, int count, const int *bound, int boundCount);
 
 // ------------------------------------------------------------------ when a card is due
 // What the mission looks like now. Times in milliseconds since the first playable frame.
@@ -126,8 +143,40 @@ const uint32_t kGapMs = 3000;           // between two cards
 // is never due when it was seen, when its job is already done (e.g. the jump card once the player drove a
 // vehicle), or while the state is blocked.
 int NextCard(const Store &s, const State &st);
+// the same with the first squad's steps running (stepsReplace): the cards the step line does instead are passed over
+// before the ranking (never chosen and thrown away, which would hold back every later card)
+int NextCard(const Store &s, const State &st, bool stepsReplace);
 // The shown card's job is done (it goes at once): e.g. the create card once the create list is open.
 bool CardDone(int card, const State &st);
+
+// ------------------------------------------------------------------ the first squad, step by step
+// Training Missions 1 and 2, the Reforged look, tips on: instead of the create cards (which go after a while or at any
+// key) one line says the step the player is on, and stays until that step is really done: "Create a squad: <key>",
+// then (the create list open) "Choose a vehicle in the list" / "Place it on clear ground near your Host Station", then
+// "Squad created" for a moment. Closing the list without a squad brings the first step back. Only the line's own key
+// hides it (for this mission). It starts once the Host Station card is over; a player who already has a squad by then
+// never sees it. The steps read the same state as the cards (the create list, the squads): no new game state.
+enum Step { STEP_NONE = 0, STEP_CREATE, STEP_PLACE, STEP_DONE };
+const uint32_t kStepDoneMs = 4000;      // "Squad created" stays this long
+struct StepState
+{
+    bool started = false;    // the steps began (the Host Station card is over)
+    bool dismissed = false;  // its key hid it (this mission)
+    bool finished = false;   // the first squad came (or was there before the steps began)
+    uint32_t doneAt = 0;     // when it came (STEP_DONE until kStepDoneMs later)
+};
+// the step to show now (STEP_NONE: none); hostCardOver: the Host Station card was shown and has gone
+int FirstSquadStep(StepState *ss, const State &st, bool hostCardOver);
+// while the steps run in a mission, the two create cards are never shown there (nor marked seen)
+inline bool StepsReplace(int card) { return card == CARD_CREATE || card == CARD_CREATE_LIST; }
+// the step line holds the card place from its start until it is done (its "Squad created" moment included) or hidden
+// with its key: no other card takes the place meanwhile but the urgent ones (an attack, a gate), and the line comes back
+// after those
+inline bool StepHoldsPlace(const StepState &ss, const State &st)
+{
+    return ss.started && !ss.dismissed && !(ss.finished && st.now - ss.doneAt >= kStepDoneMs);
+}
+inline bool UrgentCard(int card) { return card == CARD_ATTACK || card == CARD_GATE; }
 
 }
 

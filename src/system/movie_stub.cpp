@@ -49,6 +49,7 @@ bool TMovie::FillEnabled() { return _fillEnabledState > 0; }
 bool TMovie::FillDefaultFromIni() { return false; }
 MovieScaleMode TMovie::ScaleMode() { return MOVIE_SCALE_MAX; }
 
+TMovie::TickFn TMovie::_tick = NULL;
 bool TMovie::OpenFile(const std::string &, bool) { return false; }
 void TMovie::Close() {}
 void TMovie::ReadFrames() {}

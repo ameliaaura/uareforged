@@ -380,6 +380,15 @@ std::string UiFileName(const std::string &rsrcName, SDL_Surface *s)
     return out;
 }
 
+std::string LogName(const std::string &path)
+{
+    std::string p = path;
+    while ( !p.empty() && (p.back() == '/' || p.back() == '\\') )
+        p.pop_back();
+    const size_t s = p.find_last_of("/\\");
+    return s == std::string::npos ? p : p.substr(s + 1);
+}
+
 bool FileExists(const std::string &path)
 {
     return hdFileExists(path);
@@ -411,6 +420,7 @@ int UiLevel()
         lv = gfxLevel("UI", 3);
         if ( lv < 0 ) lv = 0;
         if ( lv > 3 ) lv = 3;
+        GfxSettings::StartLookReforged();   // the look taken with the same start-up settings (Aspect AUTO follows it)
     }
     return lv;
 }
@@ -432,10 +442,10 @@ const std::string &UiRoot()
                 root = v;
                 if ( root.back() != '/' )
                     root += "/";
-                fmt::printf("ui-hd: UI packs from %s\n", root);
+                fmt::printf("ui-hd: UI packs from UA_UI_DIR (its folder %s)\n", LogName(root));
             }
             else if ( v && *v )
-                fmt::printf("ui-hd: UA_UI_DIR %s is not a directory - using hd-textures/\n", v);
+                fmt::printf("ui-hd: UA_UI_DIR is not a directory - using hd-textures/\n");
         }
     }
     return root;
@@ -470,13 +480,19 @@ bool TitlePictureOn()
         if ( UiLevel() >= 2 && UiStyle() == 1 )
 #endif
         {
-            // both twins must be there (else the buttons would sit off the baked slots)
+#if defined(UA_VR_ENABLED)
+            // the headset's panel: both twins must be there (else the buttons would sit off the baked slots)
             const std::string &r = UiRoot();
             const char *pic = "art_640x480_9782a39a.png";
             const bool have = hdFileExists(r + "ui-modern/art/" + pic) && hdFileExists(r + "ui-art/" + pic);
+#else
+            // the desktop composes the title from a pack painting when one is usable, else from the original
+            // (gfx.cpp uiTitleDesktop): its buttons always have their painting
+            const bool have = true;
+#endif
             const char *v = getenv("UA_TITLELOOK");
             on = (have && !(v && v[0] == '0')) ? 1 : 0;
-            fmt::printf("title picture: %s\n", on ? "composed (1998 painting and wordmark + modern frame)"
+            fmt::printf("title picture: %s\n", on ? "composed (1998 painting and wordmark)"
                                                    : (have ? "baked modern picture (UA_TITLELOOK=0)"
                                                            : "baked modern picture (a twin is missing)"));
         }
@@ -485,6 +501,10 @@ bool TitlePictureOn()
     }
     return on == 1;
 }
+
+static bool s_titleContinueRows = false;
+void SetTitleContinueRows(bool on) { s_titleContinueRows = on; }
+bool TitleContinueRows() { return s_titleContinueRows; }
 
 const std::vector<std::string> &UiArtDirs()
 {
@@ -605,7 +625,7 @@ int UiPackScale()
         return scale;
     }
 
-    fmt::printf("ui-hd: pack scale = %dx (%s)\n", scale, s_uiPackDir);
+    fmt::printf("ui-hd: pack scale = %dx (%s)\n", scale, LogName(s_uiPackDir));
     return scale;
 }
 

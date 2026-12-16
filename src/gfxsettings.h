@@ -146,6 +146,11 @@ bool UnsavedChanges();
 // LOOK + QUALITY (desktop; src/gfx_look.h). LookMode() = these drive the preset (a player's file or the first
 // launch; not UA_GFX_PRESET, the VR presets or the Quest's UA_GFX_DEFAULT).
 bool LookMode();
+// The desktop look this run started with: true = Reforged (every column but ORIGINAL and VRCLASSIC), false = 1998.
+// Taken once, at the first call, which the interface's own start-up reading makes (HDTex::UiLevel), so it comes from
+// the same settings as the interface; a look peek (F10) or a look changed in Options for the next start never moves
+// it. The interface sharpness rows (UI, UISTYLE) do not change it. The menus' Aspect AUTO and its hint follow it.
+bool StartLookReforged();
 int GetLook();                       // GfxLook::LOOK_* as saved (LOOK_UNSET before the first-start choice)
 int EffectiveLook();                 // unset -> REFORGED with the pack, else 1998
 int GetQuality();                    // P_LOW..P_ULTRA, or GfxLook::QUALITY_UNSET (AUTO: the next start measures)

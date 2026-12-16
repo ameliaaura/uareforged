@@ -1,3 +1,4 @@
+#include "flyer_recovery.h"
 #include "display_layout.h"
 #include "display_modes.h"
 #ifdef UA_VR_ENABLED
@@ -28,6 +29,9 @@
 #include "profile_patch.h"
 #include "pad_remap.h"
 #include "aituning.h"
+#include "skirmish.h"
+#include "coop_page.h"
+#include "station_turn_game.h"
 
 // The desktop size of the PRIMARY display (display 0) in window units: 0.8.5 and older
 // build their mode list from display 0 only, whatever display the game is on, so the
@@ -528,7 +532,11 @@ int yw_write_user(FSMgr::FileHandle *fil, UserData *usr)
 {
     NC_STACK_ypaworld *yw = usr->p_YW;
 
-    if ( usr->netPlayerName[0] >= ' ' )
+    // a skirmish being started or played never writes the callsign file (the profile and the pre-mission copy written on
+    // its way in carry the in-memory callsign, which can be the loader's "Unnamed" for a saved one; skirmish.h)
+    // nor does a co-op session (its callsign is the session's, the profile's own stays; src/coop_page.h) or the co-op
+    // page's copy of the campaign state
+    if ( usr->netPlayerName[0] >= ' ' && !Skirmish::KeepsCallsignFile() && !CoopPage::KeepsCallsignFile() )
         yw_write_callSign(yw, "callsign.def", usr->netPlayerName.c_str());
 
     fil->printf("new_user\n");
@@ -622,6 +630,19 @@ int yw_write_input(FSMgr::FileHandle *fil, UserData *usr)
 
     // Options "Enemy commanders" (src/aituning.h); versions before 0.8.6 skip the line
     fil->printf("    enemy_commander = %s\n", AITune::ChoiceKey(AITune::Choice()));
+
+    // Recovery of stuck computer-flown aircraft (src/flyer_recovery.h); versions before 0.9.3 skip the line
+    fil->printf("    flyer_recovery = %s\n", FlyerRecovery::Key(FlyerRecovery::Choice()));
+
+    // the co-op display choices (src/coop_prefs.h); versions that do not know a line skip it
+    fil->printf("    coop_awards = %s\n", CoopPrefs::OnOff(CoopPrefs::Current().awards));
+    fil->printf("    hide_invite_codes = %s\n", CoopPrefs::OnOff(CoopPrefs::Current().hideCodes));
+    fil->printf("    player_colours = %s\n", CoopPrefs::ColoursKey(CoopPrefs::Current().seatColours));
+    fil->printf("    coop_host_difficulty = %s\n", CoopPrefs::LevelKey(CoopPrefs::Current().hostLevel));
+    fil->printf("    coop_host_more_players_stronger_enemy = %s\n", CoopPrefs::OnOff(CoopPrefs::Current().hostScaling));
+    fil->printf("    show_pings = %s\n", CoopPrefs::OnOff(CoopPrefs::Current().pings));
+    // single player station turning (src/station_turn_game.h); older versions skip the line
+    fil->printf("    station_turning = %s\n", StationTurnGame::g_solo ? "on" : "off");
 
 #ifdef UA_VR_ENABLED
     for (const std::string &l : yw_VRProfileLines())

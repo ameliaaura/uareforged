@@ -1,3 +1,5 @@
+#include "../flyer_recovery.h"
+#include "../coop_prefs.h"
 #include "../display_layout.h"
 #include "parsers.h"
 #include <strings.h>
@@ -20,6 +22,9 @@ extern int yw_vrProfileCfgVer; // yw_save.cpp (profile version)
 #include "../aituning.h"
 #include "../report_box.h"
 #include "../report_key.h"
+#include "../ally_keys.h"
+#include "../coop_ping.h"
+#include "../station_turn_game.h"
 
 namespace World
 {
@@ -196,6 +201,8 @@ int UserParser::Handle(ScriptParser::Parser &parser, const std::string &p1, cons
 
 // Send Feedback key of the input section being read (src/report_key.h)
 static bool s_reportNamed = false, s_reportNewInput = false;
+static bool s_allyNamed[AllyKeys::COUNT] = {};   // the profile names that ally key (src/ally_keys.h)
+static bool s_pingNamed = false;                  // the profile names the co-op ping key (src/coop_ping.h)
 
 bool InputParser::IsScope(ScriptParser::Parser &parser, const std::string &word, const std::string &opt)
 {
@@ -210,6 +217,9 @@ bool InputParser::IsScope(ScriptParser::Parser &parser, const std::string &word,
         // loaded before
         s_reportNamed = false;
         s_reportNewInput = true;
+        for (bool &n : s_allyNamed)
+            n = false;
+        s_pingNamed = false;
 
         // Engine hum is off unless the profile being loaded asks for it — so a
         // profile saved before the setting existed cannot inherit "on" from
@@ -264,6 +274,14 @@ bool InputParser::IsScope(ScriptParser::Parser &parser, const std::string &word,
 
         // "Enemy commanders" (Options): 1998 unless the profile being loaded says otherwise
         AITune::SetChoice(AITune::CHOICE_1998);
+
+        // Recovery of stuck computer-flown aircraft (src/flyer_recovery.h): off unless the profile says on
+        FlyerRecovery::SetChoice(false);
+
+        // the co-op display choices (src/coop_prefs.h): their defaults unless the profile says otherwise
+        CoopPrefs::Current() = CoopPrefs::Values();
+        // single player station turning (src/station_turn_game.h): off unless the profile says on
+        StationTurnGame::g_solo = false;
 
 #ifdef UA_VR_ENABLED
         // VR comfort vignette: back to the default (Low) unless the profile says otherwise.
@@ -320,12 +338,69 @@ static void ReportKeyAtEnd(NC_STACK_ypaworld &o)
            s_reportNamed ? "the profile's own" : (k ? "default" : "default key taken by another action: unbound"));
 }
 
+// the end of a new_input section: the ally's keys by src/ally_keys.h, into their rows (never the engine's hotkey table)
+// (no log line: a campaign profile load reads exactly as before)
+static void AllyKeysAtEnd(NC_STACK_ypaworld &o)
+{
+#ifndef __ANDROID__
+    static const int slot[AllyKeys::COUNT] = {World::INPUT_BIND_ALLY_HELP, World::INPUT_BIND_ALLY_ATTACK,
+                                             World::INPUT_BIND_ALLY_HOLD, World::INPUT_BIND_ALLY_TALK};
+    for (int a = 0; a < AllyKeys::COUNT; a++)
+    {
+        std::vector<int16_t> other;
+        for (size_t i = 1; i < o._GameShell->InputConfig.size(); i++)
+            if ( i != (size_t)slot[a] )
+            {
+                // every other action (an ally key not decided yet has no key here: new_input cleared it)
+                other.push_back(o._GameShell->InputConfig[i].PKeyCode);
+                other.push_back(o._GameShell->InputConfig[i].NKeyCode);
+            }
+        UserData::TInputConf &k = o._GameShell->InputConfig[slot[a]];
+        const int16_t key = AllyKeys::Choose(s_allyNamed[a], k.PKeyCode, other,
+                                             Input::Engine.GetKeyIDByName(AllyKeys::DefaultKeyName(a)));
+        k.Type = World::INPUT_BIND_TYPE_HOTKEY;
+        k.KeyID = AllyKeys::HotkeyId(a);
+        k.PKeyCode = key > 0 ? key : 0;
+        k.NKeyCode = 0;
+    }
+#else
+    (void)o;
+#endif
+}
+
+// the end of a new_input section: the co-op ping's key by the ally keys' rule (its default only where no other action
+// of the profile has that key), into its row (never the engine's hotkey table)
+static void PingKeyAtEnd(NC_STACK_ypaworld &o)
+{
+#ifndef __ANDROID__
+    std::vector<int16_t> other;
+    for (size_t i = 1; i < o._GameShell->InputConfig.size(); i++)
+        if ( i != (size_t)World::INPUT_BIND_COOP_PING )
+        {
+            other.push_back(o._GameShell->InputConfig[i].PKeyCode);
+            other.push_back(o._GameShell->InputConfig[i].NKeyCode);
+        }
+    UserData::TInputConf &k = o._GameShell->InputConfig[World::INPUT_BIND_COOP_PING];
+    const int16_t key = AllyKeys::Choose(s_pingNamed, k.PKeyCode, other, Input::Engine.GetKeyIDByName(CoopPing::DefaultKeyName()));
+    k.Type = World::INPUT_BIND_TYPE_HOTKEY;
+    k.KeyID = CoopPing::kHotkeyId;
+    k.PKeyCode = key > 0 ? key : 0;
+    k.NKeyCode = 0;
+#else
+    (void)o;
+#endif
+}
+
 int InputParser::Handle(ScriptParser::Parser &parser, const std::string &p1, const std::string &p2)
 {
     if ( !StriCmp(p1, "end") )
     {
         if ( s_reportNewInput )
+        {
             ReportKeyAtEnd(_o);
+            AllyKeysAtEnd(_o);
+            PingKeyAtEnd(_o);
+        }
         s_reportNewInput = false;
         return ScriptParser::RESULT_SCOPE_END;
     }
@@ -450,6 +525,22 @@ int InputParser::Handle(ScriptParser::Parser &parser, const std::string &p1, con
     }
     else if ( !StriCmp(p1, "enemy_commander") )
         AITune::SetChoice(AITune::ChoiceFromKey(p2)); // "1998" / "smarter" (src/aituning.h); older versions skip it
+    else if ( !StriCmp(p1, "flyer_recovery") )
+        FlyerRecovery::SetChoice(FlyerRecovery::FromKey(p2)); // "on" / "off" (src/flyer_recovery.h); older versions skip it
+    else if ( !StriCmp(p1, "coop_awards") )
+        CoopPrefs::Current().awards = CoopPrefs::FromOnOff(p2, CoopPrefs::Values().awards);
+    else if ( !StriCmp(p1, "hide_invite_codes") )
+        CoopPrefs::Current().hideCodes = CoopPrefs::FromOnOff(p2, CoopPrefs::Values().hideCodes);
+    else if ( !StriCmp(p1, "player_colours") )
+        CoopPrefs::Current().seatColours = CoopPrefs::FromColoursKey(p2);
+    else if ( !StriCmp(p1, "coop_host_difficulty") )
+        CoopPrefs::Current().hostLevel = CoopPrefs::FromLevelKey(p2);
+    else if ( !StriCmp(p1, "coop_host_more_players_stronger_enemy") )
+        CoopPrefs::Current().hostScaling = CoopPrefs::FromOnOff(p2, CoopPrefs::Values().hostScaling);
+    else if ( !StriCmp(p1, "show_pings") )
+        CoopPrefs::Current().pings = CoopPrefs::FromOnOff(p2, CoopPrefs::Values().pings);
+    else if ( !StriCmp(p1, "station_turning") )
+        StationTurnGame::g_solo = !StriCmp(p2, "on"); // "on" / "off" (src/station_turn_game.h); older versions skip it
     else if ( !StriCmp(p1, "signatures") )
     {
         // Absent from every profile written before this existed; the scope
@@ -634,6 +725,32 @@ int InputParser::Handle(ScriptParser::Parser &parser, const std::string &p1, con
             int cfgIdex = parser.stoi( Stok::Fast(p1.substr(13), "] \t=\n") );
             if ( cfgIdex == ReportBox::kHotkeyId )
                 s_reportNamed = true; // the profile's own Send Feedback key (or "nop"): kept as it is
+            if ( AllyKeys::ActionOf(cfgIdex) >= 0 || cfgIdex == CoopPing::kHotkeyId )
+            {
+#ifdef __ANDROID__
+                ypa_log_out("WARNING: cannot set hotkey %d with %s\n", cfgIdex, buf.c_str());
+                return ScriptParser::RESULT_OK;   // the Quest has no ally keys: read as 0.8.8 reads it
+#else
+                // the profile's own ally or ping key (or "nop"): its row only, never the engine's hotkey table
+                const int a = AllyKeys::ActionOf(cfgIdex);
+                const std::string name = Stok::Fast(buf, " :\t\n");
+                const int16_t kc = name.empty() ? (int16_t)-1 : Input::Engine.GetKeyIDByName(name);
+                if ( kc < 0 || (kc > 0 && Input::Engine.KeyMatrix.at(kc).IsSlider) )
+                {
+                    ypa_log_out("WARNING: cannot set hotkey %d with %s\n", cfgIdex, buf.c_str());
+                    return ScriptParser::RESULT_OK;   // as an unknown key name: the default rule decides
+                }
+                if ( a >= 0 )
+                    s_allyNamed[a] = true;
+                else
+                    s_pingNamed = true;
+                UserData::TInputConf &row = _o._GameShell->InputConfig[UserData::InputIndexFromConfig(World::INPUT_BIND_TYPE_HOTKEY, cfgIdex)];
+                row.Type = World::INPUT_BIND_TYPE_HOTKEY;
+                row.KeyID = cfgIdex;
+                row.PKeyCode = kc;
+                return ScriptParser::RESULT_OK;
+#endif
+            }
 
             if ( !Input::Engine.SetHotKey(cfgIdex, buf) )
             {
@@ -3595,6 +3712,11 @@ int LevelMapsParser::Handle(ScriptParser::Parser &parser, const std::string &p1,
         _o._lvlOwnMap = ReadMapAsPlaneBytes(parser);
         if ( !_o._lvlOwnMap.IsOk() )
             return ScriptParser::RESULT_BAD_DATA;
+        // an owner is 0..7 (a damaged file must not index the per-owner tables; the saved-game reader checks the same)
+        for ( int y = 0; y < (int)_o._lvlOwnMap.Height(); y++ )
+            for ( int x = 0; x < (int)_o._lvlOwnMap.Width(); x++ )
+                if ( _o._lvlOwnMap(x, y) >= World::CVFractionsCount )
+                    return ScriptParser::RESULT_BAD_DATA;
 
         _m.ReadedPartsBits |= TLevelDescription::BIT_OWN;
     }

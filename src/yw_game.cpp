@@ -9,10 +9,14 @@
 #include <string.h>
 #include <math.h>
 #include "env.h"
+#include "join_run_net.h"
 #include "includes.h"
 #include "yw_internal.h"
 #include "pad_script.h"
 #include "yw.h"
+#include "skirmish.h"
+#include "coop_page.h"
+#include "kill_credit_hooks.h"
 #include "game_clock.h"
 #include "yw_net.h"
 #include "windp.h"
@@ -35,6 +39,7 @@
 #include "background_mode.h"
 #include "wrapal.h"
 #include "render_scale.h"
+#include "look_switch.h"
 #include <algorithm>
 #include <chrono>
 #include <limits>
@@ -218,6 +223,7 @@ int NC_STACK_ypaworld::LevelCommonLoader(TLevelDescription *mapp, int levelID, i
     _msgTimestampGates = 0;
     _msgTimestampPSUnderAtk = 0;
     _framesElapsed = 0;
+    LookSwitch::MissionEntered(); // F10 presses from before this mission no longer count (not on a look reload)
 
     _levelInfo.LevelID = levelID;
     _levelInfo.Mode = a5;
@@ -291,6 +297,11 @@ int NC_STACK_ypaworld::LevelCommonLoader(TLevelDescription *mapp, int levelID, i
     _dbgTotalRoboCountMax = 0;
     
     _playerOwner = 0;
+
+    // every mission starts with the 1998 rule (every owner only its own friend); a skirmish sets its alliance after
+    // this (skirmish.h)
+    Relations::Reset();
+    Skirmish::OnLevelLoad(this, _isNetGame ? -1 : levelID); // never in a network game
     
     /* Set hidden fractions to default world's*/
     _hiddenFractions = _worldHiddenFractions;
@@ -389,7 +400,9 @@ int NC_STACK_ypaworld::LevelCommonLoader(TLevelDescription *mapp, int levelID, i
     if ( next_tod + 2490 > 2512 )
         next_tod = 0;
 
-    writeTOD(this, "tod.def", next_tod);
+    // a skirmish (skirmish.h) and a co-op session (coop_page.h) leave the profile's tip of the day where it was
+    if ( !Skirmish::Active() && !CoopPage::KeepsTipOfDay() )
+        writeTOD(this, "tod.def", next_tod);
 
     if ( diskScreenImage )
     {
@@ -408,6 +421,7 @@ int NC_STACK_ypaworld::LevelCommonLoader(TLevelDescription *mapp, int levelID, i
 
     _history.Clear();
     _historyLastIsTimeStamp = false;
+    KillCredit::LevelReset();   // a shared session's kill credits start with the mission's history (kill_credit_hooks.h)
 
     audio_volume = SFXEngine::SFXe.getMasterVolume();
 
@@ -439,6 +453,8 @@ int NC_STACK_ypaworld::LevelCommonLoader(TLevelDescription *mapp, int levelID, i
 
         _energyAccumMap.Clear();
         _nextPSForUpdate = 0;
+        _powerSweepAcc = 0.0f;
+        _rateMode = FrameRate::RateMode();   // the 1998 rules until this mission's rate is known
 
         _inBuildProcess.clear();
 
@@ -510,6 +526,7 @@ bool NC_STACK_ypaworld::LoadTypeMap(const std::string &mapName)
 bool NC_STACK_ypaworld::LoadOwnerMap(const std::string &mapName)
 {
     _countSectorsPerOwner.fill(0);
+    std::fill(std::begin(_sectorsHandedTo), std::end(_sectorsHandedTo), 0);
 
     if ( _lvlOwnMap.IsNull() )
         _lvlOwnMap = World::LoadMapDataFromImage(mapName);
@@ -595,7 +612,23 @@ bool NC_STACK_ypaworld::yw_createRobos(const std::vector<MapRobo> &Robos)
         
         bool first = true;
 
-        for ( const MapRobo &roboInf : Robos)
+        const std::vector<MapRobo> *robos = &Robos;
+        bool skirmish = false;
+        // a skirmish: a multiplayer map as a solo game (skirmish.h): its chosen stations, the player's first
+        std::vector<MapRobo> skirmishRobos;
+        if ( Skirmish::Active() )
+        {
+            skirmishRobos = Skirmish::Robos(Robos);
+            robos = &skirmishRobos;
+            skirmish = true;
+            if ( !skirmishRobos.empty() )
+                _levelInfo.UserMask = 1 << skirmishRobos.front().Owner;
+        }
+
+        size_t created = 0;
+        bool playerCreated = false;
+
+        for ( const MapRobo &roboInf : *robos )
         {
             ypaworld_arg136 v14;
             v14.stPos = vec3d::X0Z(roboInf.Pos) - vec3d::OY(30000.0);
@@ -615,13 +648,21 @@ bool NC_STACK_ypaworld::yw_createRobos(const std::vector<MapRobo> &Robos)
 
             if ( robo )
             {
+                created++;
+                if ( first )
+                    playerCreated = true;
+
                 int v20 = 0;
 
                 ypaworld_func134(robo);
 
                 int v12;
 
-                if ( !first )
+                if ( skirmish )
+                {
+                    v12 = roboInf.Energy / 4; // every station as a network game starts it
+                }
+                else if ( !first )
                 {
                     v12 = roboInf.Energy;
                 }
@@ -684,6 +725,15 @@ bool NC_STACK_ypaworld::yw_createRobos(const std::vector<MapRobo> &Robos)
             }
             
             first = false;
+        }
+
+        // a skirmish needs every requested station, the player's first: otherwise the start is refused here,
+        // before anything that needs the player's station (buddies, gates, the interface) is set up
+        if ( skirmish && (!playerCreated || created != robos->size()) )
+        {
+            Skirmish::StartFailed(playerCreated ? "a requested station could not be created"
+                                                : "the player's station could not be created");
+            return false;
         }
     }
     return true;
@@ -968,6 +1018,9 @@ void NC_STACK_ypaworld::CellSetOwner(cellArea *cell, uint8_t owner)
 
         _countSectorsPerOwner[cell->owner]--;
         _countSectorsPerOwner[owner]++;
+#ifdef UA_TEST_HOOKS
+        Skirmish::NoteSector(cell->owner, owner);
+#endif
 
         cell->owner = owner;
     }
@@ -989,10 +1042,48 @@ void NC_STACK_ypaworld::CellSetNewOwner(cellArea *cell, NC_STACK_ypabact *a5, in
 
         energon[0] = 0;
 
+        if ( !Relations::Any() )
+        {
+            // the 1998 rule, unchanged: the strongest owner, the old owner on a tie
+            for (int i = 0; i < World::FRACTION_MAXCOUNT; i++)
+            {
+                if ( energon[i] > energon[newOwner] )
+                    newOwner = i;
+            }
+        }
+        else
+        {
+        // The strongest side takes the sector, a side being an owner and its allies (relations.h): a sector
+        // never changes hands between allies, it stays with its owner while that owner's side is the
+        // strongest. Then the side's strongest member holds it. With no alliance every side is one owner,
+        // so this is the 1998 rule unchanged (the strongest owner, the old owner on a tie).
+        int sideEnergy[World::FRACTION_MAXCOUNT];
         for (int i = 0; i < World::FRACTION_MAXCOUNT; i++)
         {
-            if ( energon[i] > energon[newOwner] )
+            sideEnergy[i] = 0;
+            for (int j = 0; j < World::FRACTION_MAXCOUNT; j++)
+            {
+                if ( Relations::Friendly(i, j) )
+                    sideEnergy[i] += energon[j];
+            }
+        }
+
+        for (int i = 0; i < World::FRACTION_MAXCOUNT; i++)
+        {
+            if ( sideEnergy[i] > sideEnergy[newOwner] )
                 newOwner = i;
+        }
+
+        if ( newOwner != cell->owner )
+        {
+            int strongest = newOwner;
+            for (int i = 0; i < World::FRACTION_MAXCOUNT; i++)
+            {
+                if ( Relations::Allied(newOwner, i) && energon[i] > energon[strongest] )
+                    strongest = i;
+            }
+            newOwner = strongest;
+        }
         }
     }
 
@@ -3532,11 +3623,9 @@ void NC_STACK_ypaworld::sb_0x456384(const Common::Point &cellId, int ownerid2, i
             }
         }
 
-        if ( _isNetGame )
-        {
-            if ( robo != _userRobo )
-                v43 = 0;
-        }
+        // building guns are made only where that station is simulated (versus: by its player; shared: the host)
+        if ( _isNetGame && !NetSimulatesRobo(robo) )
+            v43 = 0;
 
         if ( !a7 )
         {
@@ -3612,6 +3701,8 @@ void NC_STACK_ypaworld::sb_0x456384(const Common::Point &cellId, int ownerid2, i
                     bvMsg.msgID = UAMSG_BUILDINGVHCL;
                     bvMsg.tstamp = _timeStamp;
                     bvMsg.owner = ownerid2;
+                    if ( NetIsShared() )
+                        bvMsg.msgCnt = robo->_gid;   // shared station: the guns' station (src/net_shared.h)
 
                     NetBroadcastMessage(&bvMsg, sizeof(bvMsg), true);
                 }
@@ -3632,7 +3723,7 @@ void NC_STACK_ypaworld::DestroyAllGunsInSector(cellArea *cell)
     {
         int v5 = 0;
 
-        if ( _isNetGame )
+        if ( NetVersus() )   // (a shared mission's host destroys them as solo play does; its guests copy the result)
         {
             // In netgame only destroy own units
             if ( itUnit->_owner == _userUnit->_owner )
@@ -3686,6 +3777,13 @@ bool NC_STACK_ypaworld::BuildingConstructBegin(cellArea *cell, uint8_t buildID, 
     if (it != _inBuildProcess.end())
         return false;
     
+#ifdef UA_TEST_HOOKS
+    // test aid UA_TEST_BUILD_SLOW=<factor> in a network game: every construction takes that many times as long (a saved
+    // game can be taken while one is under way)
+    if ( _isNetGame )
+        if ( const char *slow = getenv("UA_TEST_BUILD_SLOW") )
+            cTime *= std::max(1, atoi(slow));
+#endif
     TConstructInfo &bldProc = _inBuildProcess[cell->Id];
     bldProc.CellID = cell->CellId;
     bldProc.Time = 0;
@@ -3812,29 +3910,65 @@ NC_STACK_ypabact * NC_STACK_ypaworld::FindBactByCmdOwn(uint32_t commandID, char 
 
 void NC_STACK_ypaworld::BuildingConstructUpdate(int dtime)
 {
+    KillCredit::Frame(this);   // a shared session's host: its end time and roster (kill_credit_hooks.h; nothing elsewhere)
     for(auto it  = _inBuildProcess.begin(); it != _inBuildProcess.end(); )
     {
         TConstructInfo &bldProc = it->second;
         bldProc.Time += dtime;
 
-        if ( bldProc.Time >= bldProc.EndTime )
+        // a shared station's guest: the building stands when the host says so (yw_net.cpp, its build message), not on
+        // this machine's own clock (a hit on the finished building would be dropped while it still shows as building)
+        if ( bldProc.Time >= bldProc.EndTime && !NetIsSharedGuest() )
         {
-            cellArea &rCell = _cells( bldProc.CellID );
+            const TConstructInfo done = bldProc;
+            it = _inBuildProcess.erase(it);
+            BuildingConstructFinish(done.CellID, done.Owner, done.BuildID);
+        }
+        else
+            ++it;
+    }
+}
+
+void NC_STACK_ypaworld::BuildingConstructFinishNet(const Common::Point &cellId, int owner, uint8_t buildID)
+{
+    for (auto it = _inBuildProcess.begin(); it != _inBuildProcess.end(); ++it)
+        if ( it->second.CellID == cellId )
+        {
+            _inBuildProcess.erase(it);
+            break;
+        }
+    BuildingConstructFinish(cellId, owner, buildID);
+}
+
+void NC_STACK_ypaworld::BuildingConstructFinish(const Common::Point &cellId, int owner, uint8_t buildID)
+{
+    {
+        {
+            cellArea &rCell = _cells( cellId );
             rCell.PurposeType = cellArea::PT_NONE;
             rCell.PurposeIndex = 0;
 
-            sb_0x456384(bldProc.CellID, bldProc.Owner, bldProc.BuildID, 0);
-
-            if ( bldProc.Owner == _userRobo->_owner )
+            sb_0x456384(cellId, owner, buildID, 0);
+            yw_NetSharedBuilt(this, cellId, owner, buildID);   // shared host: tell the guests (src/net_shared.h)
+#ifdef UA_TEST_HOOKS
+            if ( _isNetGame )
             {
-                if ( _buildProtos[ bldProc.BuildID ].ModelID )
+                printf("[SAVE-TEST] building %d finished at %d,%d (owner %d) at mission time %d ms\n", (int)buildID, cellId.x, cellId.y, owner,
+                       (int)_timeStamp);
+                fflush(stdout);
+            }
+#endif
+
+            if ( owner == _userRobo->_owner )
+            {
+                if ( _buildProtos[ buildID ].ModelID )
                 {
                     yw_arg159 arg159;
 
                     arg159.unit = _userRobo;
                     arg159.Priority = 65;
 
-                    switch( _buildProtos[ bldProc.BuildID ].ModelID )
+                    switch( _buildProtos[ buildID ].ModelID )
                     { 
                         case 1:
                         arg159.MsgID = 36;
@@ -3856,10 +3990,7 @@ void NC_STACK_ypaworld::BuildingConstructUpdate(int dtime)
                     ypaworld_func159(&arg159);
                 }
             }
-            it = _inBuildProcess.erase(it);
         }
-        else
-            ++it;
     }
 }
 
@@ -3945,7 +4076,7 @@ void ypaworld_func64__sub6(NC_STACK_ypaworld *yw)
             yw->_reloadRatioClamped[i] = (float)v15 / (float)v13[i];
             yw->_reloadRatioPositive[i] = (float)v15 / (float)v13[i];
 
-            if ( yw->_isNetGame )
+            if ( yw->NetVersus() )
             {
                 if ( yw->_levelUnitLimitType == 1 )
                 {
@@ -4201,14 +4332,22 @@ static std::string SaveLoadDigest(NC_STACK_ypaworld *yw)
     return s;
 }
 
+// the soak aid's save / load round trip (src/soak_aid.cpp)
+std::string yw_DevSaveDigest(NC_STACK_ypaworld *yw)
+{
+    return SaveLoadDigest(yw);
+}
+
 void ypaworld_SaveLoadProbe(NC_STACK_ypaworld *yw)
 {
     static int phase = -1;
     static double saveAt = 0, loadAt = 0, t = 0;
     if ( phase < 0 )
     {
+        // UA_TEST_SAVELOAD=<save s>,<load s>: a save, then a load of it; a negative save time: only the load of the save
+        // the profile has (a save made by another build)
         const char *e = getenv("UA_TEST_SAVELOAD");
-        phase = (e && sscanf(e, "%lf,%lf", &saveAt, &loadAt) == 2 && loadAt > saveAt) ? 0 : 9;
+        phase = (e && sscanf(e, "%lf,%lf", &saveAt, &loadAt) == 2 && loadAt > saveAt) ? (saveAt < 0 ? 1 : 0) : 9;
     }
     if ( phase >= 3 )
         return;
@@ -4307,6 +4446,8 @@ void NC_STACK_ypaworld::DoSectorsEnergyRecalc()
 
 void NC_STACK_ypaworld::sub_4D12D8(int id, int a3)
 {
+    if ( JoinRunNet::SuperFollowsHost() )
+        return;   // a shared mission's guest: the host's transition only (src/join_run_net.h)
     TMapSuperItem &sitem = _levelInfo.SuperItems[id];
 
     sitem.State = TMapSuperItem::STATE_ACTIVE;
@@ -4332,6 +4473,7 @@ void NC_STACK_ypaworld::sub_4D12D8(int id, int a3)
 
     sitem.PCell->PurposeType = cellArea::PT_STOUDSON;
     sitem.PCell->PurposeIndex = id;
+    JoinRunNet::HostSuperChanged(this, id);   // a shared mission's host: its guests take it
 
     yw_arg159 arg159;
     arg159.unit = 0;
@@ -4358,6 +4500,8 @@ void NC_STACK_ypaworld::sub_4D12D8(int id, int a3)
 
 void NC_STACK_ypaworld::sub_4D1594(int id)
 {
+    if ( JoinRunNet::SuperFollowsHost() )
+        return;   // a shared mission's guest: the host's transition only (src/join_run_net.h)
     TMapSuperItem &sitem = _levelInfo.SuperItems[id];
 
     sitem.State = TMapSuperItem::STATE_STOPPED;
@@ -4373,6 +4517,7 @@ void NC_STACK_ypaworld::sub_4D1594(int id)
 
     sitem.PCell->PurposeType = cellArea::PT_STOUDSON;
     sitem.PCell->PurposeIndex = id;
+    JoinRunNet::HostSuperChanged(this, id);   // a shared mission's host: its guests take it
 
     yw_arg159 arg159;
     arg159.unit = 0;
@@ -4399,6 +4544,8 @@ void NC_STACK_ypaworld::sub_4D1594(int id)
 
 void NC_STACK_ypaworld::sub_4D1444(int id)
 {
+    if ( JoinRunNet::SuperFollowsHost() )
+        return;   // a shared mission's guest: the host's transition only (src/join_run_net.h)
     TMapSuperItem &sitem = _levelInfo.SuperItems[id];
     sitem.State = TMapSuperItem::STATE_TRIGGED;
     sitem.TriggerTime = _timeStamp;
@@ -4414,6 +4561,7 @@ void NC_STACK_ypaworld::sub_4D1444(int id)
 
     sitem.PCell->PurposeType = cellArea::PT_STOUDSON;
     sitem.PCell->PurposeIndex = id;
+    JoinRunNet::HostSuperChanged(this, id);   // a shared mission's host: its guests take it
 
     sitem.LastRadius = 0;
 
@@ -4815,6 +4963,8 @@ bool NC_STACK_ypaworld::sub_4D12A0(int owner)
 
 void NC_STACK_ypaworld::sub_4D16C4(int id)
 {
+    if ( JoinRunNet::SuperFollowsHost() )
+        return;   // a shared mission's guest: the host's transition only (src/join_run_net.h)
     TMapSuperItem &sitem = _levelInfo.SuperItems[id];
 
     sitem.State = TMapSuperItem::STATE_INACTIVE;
@@ -4834,6 +4984,7 @@ void NC_STACK_ypaworld::sub_4D16C4(int id)
 
     sitem.PCell->PurposeType = cellArea::PT_STOUDSON;
     sitem.PCell->PurposeIndex = id;
+    JoinRunNet::HostSuperChanged(this, id);   // a shared mission's host: its guests take it
 
     yw_arg159 arg159;
     arg159.unit = NULL;
@@ -4958,7 +5109,7 @@ void NC_STACK_ypaworld::ypaworld_func64__sub19__sub2__sub0__sub0(uint8_t activat
         {
             int v9 = 1;
 
-            if ( _isNetGame )
+            if ( NetVersus() )   // (a shared mission's host: as solo play; its guests copy the result)
             {
                 if ( bct->_owner != _userUnit->_owner || bct->_owner == activate || bct->_status == BACT_STATUS_DEAD )
                     v9 = 0;
@@ -4999,6 +5150,11 @@ void NC_STACK_ypaworld::ypaworld_func64__sub19__sub2__sub0(int id)
 
     if ( sitem.CurrentRadius > 300 && sitem.CurrentRadius - sitem.LastRadius > 200 && sitem.CurrentRadius < v19 )
     {
+#ifdef UA_TEST_HOOKS
+        if ( sitem.LastRadius == 0 && _isNetGame )   // test builds: when a network game's blast wave starts
+            printf("[NET-TEST] super item %d blast wave at %d s (%s)\n", id, _timeStamp / 1000,
+                   NetIsSharedGuest() ? "shown only, the host's result follows" : "hits sectors and units here");
+#endif
         float v9 = (2 * sitem.CurrentRadius) * C_PI / 150.0;
 
         sitem.LastRadius = sitem.CurrentRadius;
@@ -5025,7 +5181,9 @@ void NC_STACK_ypaworld::ypaworld_func64__sub19__sub2__sub0(int id)
                     arg129.OwnerID = sitem.ActivateOwner;
                     arg129.unit = 0;
 
-                    ypaworld_func129(&arg129);
+                    // a shared station's guest shows the wave only: the sectors it breaks come from the host
+                    if ( !NetIsSharedGuest() )
+                        ypaworld_func129(&arg129);
 
                     _fxLimit = v12;
                 }
@@ -5138,11 +5296,11 @@ void NC_STACK_ypaworld::VoiceMessageUpdate()
 
 void ypaworld_func64__sub3(NC_STACK_ypaworld *yw)
 {
-    if ( yw->_userUnit->_pSector->owner != yw->_userRobo->_owner )
+    if ( !Relations::Friendly(yw->_userUnit->_pSector->owner, yw->_userRobo->_owner) )
     {
         if ( yw->_userUnit->_pSector->owner )
         {
-            if ( yw->_ownerOldCellUserUnit == yw->_userRobo->_owner || !yw->_ownerOldCellUserUnit )
+            if ( Relations::Friendly(yw->_ownerOldCellUserUnit, yw->_userRobo->_owner) || !yw->_ownerOldCellUserUnit )
             {
                 if ( yw->_timeStamp - yw->_msgTimestampEnemySector > 10000 )
                 {
@@ -5213,7 +5371,9 @@ void NC_STACK_ypaworld::EnableLevelPasses()
                 _globalMapRegions.MapRegions[ lvl ].Status = TMapRegionInfo::STATUS_ENABLED;
         }
     }
-    else if ( _levelInfo.State == TLevelInfo::STATE_ABORTED && !yw_RestoreVehicleData() )
+    // a skirmish has no restart file (an old one of the same level id is not its own); its definitions are read again
+    // when the level is taken down (skirmish.h)
+    else if ( _levelInfo.State == TLevelInfo::STATE_ABORTED && !Skirmish::DefinitionsPending() && !yw_RestoreVehicleData() )
     {
         ypa_log_out("yw_RestoreVehicleData() failed.\n");
     }
@@ -5228,7 +5388,8 @@ void NC_STACK_ypaworld::NetReleaseMissiles(NC_STACK_ypabact *bact)
         
         if ( misl->_primTtype == BACT_TGT_TYPE_UNIT )
         {
-            misl->_primT.pbact->DeleteAttacker(misl, 0);
+            if ( misl->_primT.pbact )
+                misl->_primT.pbact->DeleteAttacker(misl, 0);
             misl->_primTtype = BACT_TGT_TYPE_NONE;
         }
 
@@ -5248,7 +5409,8 @@ void NC_STACK_ypaworld::sub_4F1BE8(NC_STACK_ypabact *bct)
     {
         NC_STACK_ypagun *gun = dynamic_cast<NC_STACK_ypagun *>( bct );
 
-        if ( gun->IsRoboGun() )
+        // a mounted gun can outlive its station (or be cut loose from it at level end)
+        if ( gun && gun->IsRoboGun() && bct->_host_station )
         {
             for (World::TRoboGun &pgun : bct->_host_station->GetGuns())
             {
@@ -6527,7 +6689,8 @@ void NC_STACK_ypaworld::debug_info_draw(TInputState *inpt)
                 FontUA::next_line(&dbg_txt);
             }
 
-            int this_time = GameClock::DisplaySeconds((uint32_t)_timeStamp, 1024); // game_clock.h
+            // (a friend who joined a running co-op mission sees the host's mission time: src/join_run_net.h)
+            int this_time = GameClock::DisplaySeconds((uint32_t)((int64_t)_timeStamp + JoinRunNet::MissionTimeOrigin()), 1024); // game_clock.h
             int all_time;
 
             if ( _isNetGame )
@@ -6971,6 +7134,8 @@ void NC_STACK_ypaworld::HistoryAktCreate(NC_STACK_ypabact *bact)
 
 void NC_STACK_ypaworld::HistoryAktKill(NC_STACK_ypabact *bact)
 {
+    KillCredit::OnDeath(this, bact);   // a shared session's host: who gets this kill (kill_credit_hooks.h); the record is unchanged
+
     if ( bact->_killer )
     {
         uint8_t owners = (bact->_killer->_owner << 3) | bact->_owner;

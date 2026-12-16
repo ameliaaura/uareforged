@@ -24,7 +24,9 @@ function Ok([string]$m) { $script:PASS++; Write-Output "ok   $m" }
 function Bad([string]$m, [string]$text = '') { $script:FAIL++; Write-Output "FAIL $m"; if ($text) { $text -split "`r?`n" | Select-Object -Last 30 | ForEach-Object { Write-Output "     | $_" } } }
 
 # ---------------------------------------------------------------- every launcher script parses
-foreach ($f in @('UA-Reforged.ps1', 'downloads.ps1', 'quest.ps1', 'update.ps1')) {
+# Parse and stage the same scripts, including dependencies loaded before the launcher opens its log.
+$launcherScripts = @('UA-Reforged.ps1', 'downloads.ps1', 'quest.ps1', 'update.ps1', 'firewall.ps1')
+foreach ($f in $launcherScripts) {
     $errs = $null; [void][System.Management.Automation.PSParser]::Tokenize([IO.File]::ReadAllText((Join-Path $Launcher $f)), [ref]$errs)
     if (@($errs).Count -eq 0) { Ok "$f parses" } else { Bad "$f does not parse" (($errs | ForEach-Object { "$($_.Token.StartLine): $($_.Message)" }) -join "`n") }
 }
@@ -311,7 +313,7 @@ if ($l.Contains('SPACE get ok') -and $l.Contains('PICKED') -and $l.Contains('sto
 # an install folder: the launcher scripts, this build's version, and an engine that exits at once
 function New-Inst([string]$name, [bool]$engine) {
     $i = "$T\$name"; [void][IO.Directory]::CreateDirectory("$i\launcher"); [void][IO.Directory]::CreateDirectory("$i\engine\res"); [void][IO.Directory]::CreateDirectory("$i\engine\fonts")
-    foreach ($f in @('UA-Reforged.ps1', 'downloads.ps1', 'quest.ps1', 'update.ps1')) { Copy-Item (Join-Path $Launcher $f) "$i\launcher\" }
+    foreach ($f in $launcherScripts) { Copy-Item (Join-Path $Launcher $f) "$i\launcher\" }
     $txt = [IO.File]::ReadAllText($DLTXT) -replace '(?m)^app_version\t.*\r?\n', ''
     [IO.File]::WriteAllText("$i\launcher\downloads.txt", $txt + "app_version`t0.8.6`n")
     if ($engine) { Copy-Item (Join-Path $env:SystemRoot 'System32\whoami.exe') "$i\engine\UA-Reforged-engine.exe" }
@@ -328,6 +330,8 @@ function Run-Launcher([string]$inst, [string]$data, [string]$links, $envs) {
     $psi.EnvironmentVariables['UA_DATA_DIR'] = $data; $psi.EnvironmentVariables['UA_LINKS_FILE'] = "$T\links-run.json"
     $psi.EnvironmentVariables['UA_LINKS_ALLOW_LOCAL'] = '1'; $psi.EnvironmentVariables['UA_PACK_NOUI'] = '1'; $psi.EnvironmentVariables['UA_QUEST_USB'] = '0'
     foreach ($k in $envs.Keys) { $psi.EnvironmentVariables[$k] = [string]$envs[$k] }
+    # The separate firewall_test.ps1 exercises the offer with a stand-in.
+    $psi.EnvironmentVariables['UA_FIREWALL_OFF'] = '1'
     $pr = [System.Diagnostics.Process]::Start($psi)
     if (-not $pr.WaitForExit(180000)) { try { $pr.Kill() } catch { }; return 999 }
     return $pr.ExitCode

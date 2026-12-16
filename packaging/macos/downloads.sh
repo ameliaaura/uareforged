@@ -519,17 +519,38 @@ dl_ui_start() { # dl_ui_start <title>
 dl_ui_end() { [ -n "$SETUP_ON" ] && return 0; dl_ui_close; }
 dl_ui_close() { [ -n "${UI_PID:-}" ] && kill "$UI_PID" 2>/dev/null; UI_PID=""; [ -n "${UI_DIR:-}" ] && rm -f "$UI_DIR/status" "$UI_DIR/cancel"; return 0; }
 dl_wait() { # wait for a background job; 130 = the player pressed Cancel
-    local pid=$1
+    local pid=$1 rc
+    # while it runs, a launcher that is told to stop (SIGTERM, SIGHUP, or Ctrl-C in its terminal: SIGINT; the job
+    # itself ignores SIGINT, as every background job of a script does) stops the job too (dl_stop)
+    DL_JOB=$pid; trap 'dl_stop TERM' TERM; trap 'dl_stop HUP' HUP; trap 'dl_stop INT' INT
     while kill -0 "$pid" 2>/dev/null; do
-        if [ -f "$UI_DIR/cancel" ]; then pkill -P "$pid" 2>/dev/null; kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; return 130; fi
+        if [ -f "$UI_DIR/cancel" ]; then dl_job_end; return 130; fi
         [ -n "${DL_PROGRESS:-}" ] && "$DL_PROGRESS"
         # a download with a known size never grows past it (also when the server sends no length)
         if [ -n "${DL_MAXSIZE:-}" ] && [ -n "${DL_FILE:-}" ] && [ "$(fsize "$DL_FILE")" -gt "$DL_MAXSIZE" ]; then
-            pkill -P "$pid" 2>/dev/null; kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; return 63
+            dl_job_end; return 63
         fi
         sleep 0.5
     done
-    wait "$pid"
+    wait "$pid"; rc=$?
+    trap - TERM HUP INT; DL_JOB=""
+    return $rc
+}
+dl_job_end() { # stop the job dl_wait waits for: its children (curl, head, unzip) first, then the job itself
+    # (the traps go after the kill, so a second signal in between still stops the job)
+    [ -n "${DL_JOB:-}" ] && { pkill -P "$DL_JOB" 2>/dev/null; kill "$DL_JOB" 2>/dev/null; wait "$DL_JOB" 2>/dev/null; }
+    trap - TERM HUP INT; DL_JOB=""; return 0
+}
+# dl_stop <signal>: the launcher was told to stop during a download or an unpack. Without this the launcher went and
+# its curl kept writing on its own. Now the job and its children stop first (the partial download stays as it is and
+# the next start carries on from it), the progress window and the links.json read go too, and then the launcher ends
+# by the same signal.
+dl_stop() {
+    dl_job_end
+    [ -n "${LINKS_PRE_PID:-}" ] && kill "$LINKS_PRE_PID" 2>/dev/null
+    dl_ui_close
+    echo "download: the launcher was told to stop ($1); the download stopped with it and the partial download stays for next time"
+    trap - "$1"; kill -s "$1" $$
 }
 # dl_redir: curl's redirect arguments. DL_NOREDIR=1 (pack updates): no redirect at all and https only (http only to
 # 127.0.0.1 in test runs), so the file comes from the checked address itself; else up to 8 redirects as before.
@@ -1842,14 +1863,33 @@ stats_error() {
 # the game: a change only a new start shows), with the same arguments and environment, at most 6 starts in a row.
 # Sets rc (the last exit code; 85 at the cap counts as a normal end) and RESTART_CAPPED=1 when the cap stopped a
 # restart, after telling the player (UA_NOTICE_AUTO: logged only).
+# The game's output goes through log_cap: launcher.log ($LOG) takes at most UA_LOG_CAP bytes (64 MB) in all; past it
+# one line says so and the rest of the game's output is read and dropped (the game never waits on a full pipe), so
+# network input can never fill the disk through the game's output. The cap is sticky (after the first line that does
+# not fit nothing more is written, not even a shorter line), the line that says so counts against the cap (room is kept
+# for it and for the launcher's own few lines between starts), and it is written once per log: a later start of the
+# same launch that finds it there writes nothing. launcher.sh moves a launcher.log past half the cap to
+# launcher.old.log at each launch, so every launch has at least half the cap for itself.
+UA_LOG_MARK="[the game's output stops here: this log reached its size limit]"
+UA_LOG_RESERVE=512   # (the line above and the launcher's lines between starts: "engine exit", "restart: ...")
+log_cap() {
+    LC_ALL=C awk -v left="$1" -v told="${2:-0}" -v mark="$UA_LOG_MARK" '
+        told == 1 { next }
+        { n = length($0) + 1; if (left >= n) { print; fflush(); left -= n } else { print mark; fflush(); told = 1 } }'
+}
 engine_run_loop() {
     export UA_RELAUNCH_CODE=85
-    local starts=0
+    local starts=0 logsz told
     RESTART_CAPPED=0
     while :; do
         starts=$((starts + 1))
-        "$ENGINE" "$@"
-        rc=$?
+        logsz=0; told=0
+        if [ -n "${LOG:-}" ] && [ -f "$LOG" ]; then
+            logsz=$(wc -c < "$LOG" | tr -d ' ')
+            grep -qF "$UA_LOG_MARK" "$LOG" && told=1   # (an earlier start of this launch reached the cap)
+        fi
+        "$ENGINE" "$@" 2>&1 | log_cap $(( ${UA_LOG_CAP:-67108864} - logsz - UA_LOG_RESERVE )) $told
+        rc=${PIPESTATUS[0]}
         echo "engine exit $rc"
         if [ $rc -eq 85 ] && [ $starts -lt 6 ]; then echo "restart: starting the game again"; continue; fi
         if [ $rc -eq 85 ]; then

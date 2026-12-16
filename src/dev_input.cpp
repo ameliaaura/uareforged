@@ -15,6 +15,7 @@
 //     mapclick:<wx>:<wz>    left click on world position wx,wz of the open map
 //     mapmove:<wx>:<wz>     the mouse to that map position (no click)
 //     mapclick:enemy        left click on the open map on the enemy unit nearest to the selected squad
+//     mapmiddle:<wx>:<wz>   middle click there on the open map (a co-op ping)
 //     squad:<n>             select the n-th squad of the host station (as clicking it does)
 //     save / load           the in-mission menu's Save / Load (slot 0)
 //     shot[:<name>]         a screenshot of this frame into UA_SHOT_DIR (from the second mission of a run: <name>_m<n>)
@@ -212,10 +213,10 @@ void GameplayFrame(NC_STACK_ypaworld *yw)
             Move(w.x, w.y);
             printf("devinput: frame %d mouse to map %s,%s = window %d,%d\n", s_frame, s.a.c_str(), s.b.c_str(), w.x, w.y);
         }
-        else if ( s.op == "click" || s.op == "rclick" || s.op == "mapclick" )
+        else if ( s.op == "click" || s.op == "rclick" || s.op == "mapclick" || s.op == "mapmiddle" )
         {
             Common::Point w(atoi(s.a.c_str()), atoi(s.b.c_str()));
-            if ( s.op == "mapclick" )
+            if ( s.op == "mapclick" || s.op == "mapmiddle" )
             {
                 float wx = atof(s.a.c_str()), wz = atof(s.b.c_str());
                 if ( s.a == "enemy" && !yw_DevNearestEnemy(yw, &wx, &wz) )
@@ -227,7 +228,7 @@ void GameplayFrame(NC_STACK_ypaworld *yw)
                 printf("devinput: frame %d map %s -> logical %d,%d -> window %d,%d (map %s)\n", s_frame,
                        (s.a + "," + s.b).c_str(), l.x, l.y, w.x, w.y, yw_DevMapOpen() ? "open" : "CLOSED");
             }
-            const uint8_t btn = s.op == "rclick" ? SDL_BUTTON_RIGHT : SDL_BUTTON_LEFT;
+            const uint8_t btn = s.op == "rclick" ? SDL_BUTTON_RIGHT : s.op == "mapmiddle" ? SDL_BUTTON_MIDDLE : SDL_BUTTON_LEFT;
             Move(w.x, w.y);
             Button(w.x, w.y, btn, true);
             s_ups.push_back({s_frame + 1, w.x, w.y, btn});

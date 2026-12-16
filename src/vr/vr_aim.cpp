@@ -23,6 +23,9 @@
 #include <algorithm>
 
 #include "vr_aim.h"
+#include "vr_font.h"
+#include "../coop_tactical.h"
+#include "../coop_ping.h"
 #include "vr_gl.h"
 #include "vr_overlay.h"
 #include "../system/gfx.h"
@@ -195,6 +198,124 @@ bool Strip(const M4 &proj, const double a[3], const double b[3], double w, float
     return true;
 }
 
+// One cached name strip per seat. The shared player snapshot is sampled once per
+// gameplay frame. Both eyes project the same world point, including head motion.
+struct PlayerTag
+{
+    double position[3] = {};
+    std::string name, uploaded;
+    GLuint tex = 0;
+    int width = 0;
+    bool active = false;
+};
+PlayerTag g_tags[CoopTactical::kSeats];
+uint32_t g_tagFrame = 0;
+bool g_haveTags = false;
+
+void UploadName(PlayerTag &tag, int seat)
+{
+    if (tag.tex && tag.uploaded == tag.name)
+        return;
+    const auto colour = CoopTactical::SeatColour(seat);
+    const int width = (int)tag.name.size() * 6 + 3;
+    const int height = 11;
+    std::vector<uint8_t> pixels(width * height * 4, 0);
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+        {
+            // STYLE_TEXTURE already flips V. Keep the bridge font's top row first.
+            uint8_t *px = &pixels[(y * width + x) * 4];
+            const int col = (x - 2) / 6, bit = (x - 2) % 6;
+            if (y >= 2 && y < 9 && x >= 2 && col < (int)tag.name.size() && bit < 5 &&
+                (Lettering::kFont[Lettering::Index(tag.name[col])][y - 2] & (16 >> bit)))
+            {
+                px[0] = colour.r;
+                px[1] = colour.g;
+                px[2] = colour.b;
+                px[3] = 255;
+            }
+            else
+                px[3] = 184;
+        }
+    if (!tag.tex)
+        glGenTextures(1, &tag.tex);
+    glBindTexture(GL_TEXTURE_2D, tag.tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    GLint stride = 0, alignment = 4;
+    glGetIntegerv(GL_UNPACK_ROW_LENGTH, &stride);
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+    glPixelStorei(GL_UNPACK_ALIGNMENT, alignment);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, stride);
+    tag.uploaded = tag.name;
+    tag.width = width;
+}
+
+// a world place in this eye's space; false when outside the depth range
+bool EyePoint(const double position[3], const M4 &eyeFromCentre, double nearZ, double farZ, double e[3])
+{
+    double w[3], c[3];
+    for (int j = 0; j < 3; ++j)
+        w[j] = position[j] - g_camPos[j];
+    g_camRows.Apply(w, c);
+    for (int j = 0; j < 3; ++j)
+        e[j] = eyeFromCentre.m[j][0]*c[0] + eyeFromCentre.m[j][1]*c[1] + eyeFromCentre.m[j][2]*c[2] + eyeFromCentre.m[j][3];
+    return e[2] > nearZ && e[2] < farZ;
+}
+
+void NameStrip(const M4 &proj, const double e[3], PlayerTag &tag, int seat)
+{
+    UploadName(tag, seat);
+    const double h = 0.030 * e[2], half = 0.5 * h * tag.width / 11;
+    float q[4][4];
+    bool visible = true;
+    for (int k = 0; k < 4; ++k)
+    {
+        const double corner[3] = {e[0] + (k == 1 || k == 2 ? half : -half), e[1] - (k < 2 ? 1 : 2)*h, e[2]};
+        visible = visible && Clip(proj, corner, q[k]);
+    }
+    if (visible)
+        Overlay::Quad(q, Overlay::STYLE_TEXTURE, 1, 1, 1, 1, tag.tex);
+}
+
+void PlayerNames(const M4 &proj, const M4 &eyeFromCentre, double nearZ, double farZ)
+{
+    for (int i = 0; i < CoopTactical::kSeats; ++i)
+    {
+        PlayerTag &tag = g_tags[i];
+        double e[3];
+        if (tag.active && EyePoint(tag.position, eyeFromCentre, nearZ, farZ, e))
+            NameStrip(proj, e, tag, i);
+    }
+}
+
+// The players' pings (src/coop_ping.h): a ring in the player's colour that keeps opening out, the name and kind above
+// it; sampled once per gameplay frame like the name tags.
+PlayerTag g_pingTags[CoopPing::kBoardMax];
+int g_pingSeat[CoopPing::kBoardMax];
+float g_pingPulse[CoopPing::kBoardMax];
+int g_pings = 0;
+
+void PingMarks(const M4 &proj, const M4 &eyeFromCentre, double nearZ, double farZ)
+{
+    for (int i = 0; i < g_pings; ++i)
+    {
+        double e[3];
+        if (!EyePoint(g_pingTags[i].position, eyeFromCentre, nearZ, farZ, e))
+            continue;
+        const auto rgb = CoopTactical::SeatColour(g_pingSeat[i]);
+        float q[4][4];
+        if (Billboard(proj, e, 1.0 + 2.0 * g_pingPulse[i], q))
+            Overlay::Quad(q, Overlay::STYLE_RETICLE, rgb.r / 255.0f, rgb.g / 255.0f, rgb.b / 255.0f, 0.95f);
+        NameStrip(proj, e, g_pingTags[i], g_pingSeat[i]);
+    }
+}
+
 GLuint g_cursorTex = 0;
 const void *g_cursorSurf = NULL;
 
@@ -203,8 +324,25 @@ const void *g_cursorSurf = NULL;
 // f0..f1, so scripted runs can click exact widgets (Settings rows, tool bar).
 struct PtrKey { int f0 = 0, f1 = 0; double x = 0, y = 0; };
 std::vector<PtrKey> g_ptrScript;
+bool g_testAim = false;           // TestAim: the ray toward this panel pixel (test builds' scripted laser clicks)
+double g_testAimX = 0, g_testAimY = 0;
 
 } // namespace
+
+void Shutdown()
+{
+    for (PlayerTag &tag : g_tags)
+    {
+        if (tag.tex)
+            glDeleteTextures(1, &tag.tex);
+        tag = PlayerTag();
+    }
+    g_haveTags = false;
+    if (g_cursorTex)
+        glDeleteTextures(1, &g_cursorTex);
+    g_cursorTex = 0;
+    g_cursorSurf = nullptr;
+}
 
 void Init()
 {
@@ -241,7 +379,16 @@ void FrameStart(const ControllerState ctrl[2])
     const M3 r = QuatToM3(g_right.aimPose.orientation);
     const double o[3] = {g_right.aimPose.position.x, g_right.aimPose.position.y, g_right.aimPose.position.z};
     double d[3] = {-r.m[0][2], -r.m[1][2], -r.m[2][2]}; // aim forward = -Z
-    for (const PtrKey &k : g_ptrScript)
+    std::vector<PtrKey> keys = g_ptrScript;
+    if (g_testAim)
+    {
+        PtrKey t;
+        t.f0 = t.f1 = (int)g_frame;
+        t.x = g_testAimX;
+        t.y = g_testAimY;
+        keys.push_back(t);
+    }
+    for (const PtrKey &k : keys)
     {
         if (g_frame < (uint64_t)k.f0 || g_frame > (uint64_t)k.f1 || g_panelW <= 0 || g_panelH <= 0)
             continue;
@@ -296,6 +443,19 @@ void FrameStart(const ControllerState ctrl[2])
     }
 }
 
+void PanelPixels(int *w, int *h)
+{
+    *w = g_panelW;
+    *h = g_panelH;
+}
+
+void TestAim(bool on, double x, double y)
+{
+    g_testAim = on;
+    g_testAimX = x;
+    g_testAimY = y;
+}
+
 static bool PointerOn()
 {
     if (!g_ptrHit)
@@ -323,12 +483,20 @@ void DrawEye(int eye, const ViewState &views, const M4 &eyeFromCentre, double zn
 {
     const bool reticle = !noReticle && g_aim.valid && g_frame - g_aim.frame <= 2;
     const bool beam = PointerOn() && g_panel.mode == PANEL_COCKPIT;
-    if (!reticle && !beam)
+    // The miniature has its own seat rings. Suppress full-scale world labels
+    // together with the reticle when only the panel laser is drawn.
+    const bool names = !noReticle && (g_haveTags || g_pings > 0) && g_frame - g_tagFrame <= 2;
+    if (!reticle && !beam && !names)
         return;
     if (!Overlay::Begin())
         return;
     const M4 proj = UaAsymFrustum(views.eye[eye].fov, zn, zf);
 
+    if (names)
+    {
+        PlayerNames(proj, eyeFromCentre, zn, zf);
+        PingMarks(proj, eyeFromCentre, zn, zf);
+    }
     if (reticle)
     {
         const double w[3] = {g_aim.point.x - g_camPos[0], g_aim.point.y - g_camPos[1], g_aim.point.z - g_camPos[2]};
@@ -437,6 +605,46 @@ void NotePanel(const PanelLayer &panel, int panelW, int panelH, const PanelLayer
 
 void Gameplay(NC_STACK_ypaworld *yw)
 {
+    g_haveTags = false;
+    g_pings = 0;
+    if (yw && yw->_userUnit && CoopPing::g_any)
+    {
+        g_tagFrame = g_frame;
+        CoopPing::Mark marks[CoopPing::kBoardMax];
+        const int n = CoopPing::Marks(yw, marks, CoopPing::kBoardMax);
+        for (int i = 0; i < n; ++i)
+        {
+            PlayerTag &tag = g_pingTags[i];
+            tag.position[0] = marks[i].x;
+            tag.position[1] = marks[i].y;
+            tag.position[2] = marks[i].z;
+            tag.name.assign(marks[i].label, 0, 28);
+            g_pingSeat[i] = marks[i].seat;
+            g_pingPulse[i] = CoopPing::Pulse(marks[i].age);
+        }
+        g_pings = n;
+    }
+    if (yw && yw->_userUnit && CoopTactical::View().shown)
+    {
+        g_tagFrame = g_frame;
+        for (int i = 0; i < CoopTactical::kSeats; ++i)
+        {
+            PlayerTag &tag = g_tags[i];
+            tag.active = false;
+            if (i == CoopTactical::MySeat())
+                continue;
+            NC_STACK_ypabact *u = CoopTactical::PlayerUnit(yw, i, false);
+            if (!u || u == yw->_userUnit)
+                continue;
+            tag.position[0] = u->_position.x;
+            tag.position[1] = u->_position.y;
+            tag.position[2] = u->_position.z;
+            const auto &name = CoopTactical::View().seat[i].name;
+            tag.name.assign(name, 0, 20);
+            tag.active = !tag.name.empty();
+            g_haveTags = g_haveTags || tag.active;
+        }
+    }
     if (!yw || !yw->_userUnit)
         return;
 

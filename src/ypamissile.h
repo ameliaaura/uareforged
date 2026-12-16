@@ -3,6 +3,7 @@
 
 #include "nucleas.h"
 #include "ypabact.h"
+#include "kill_credit.h"
 
 class NC_STACK_ypamissile: public NC_STACK_ypabact
 {
@@ -134,6 +135,10 @@ protected:
     float _mislRadiusTank   = 0.0;
     float _mislRadiusFlyer  = 0.0;
     float _mislRadiusRobo   = 0.0;
+
+public:
+    // a shared session's host: whose kill this projectile makes, fixed when it was fired (src/kill_credit_hooks.h)
+    KillCredit::Origin _killOrigin;
 };
 
 #endif // YMISSILE_H_INCLUDED

@@ -18,7 +18,7 @@ class NC_STACK_winp: public NC_STACK_idev
 public:
     enum 
     {
-        MAXCHARQUEUE = 8,
+        MAXCHARQUEUE = 64,   // (a slow frame can bring a whole typed or tool-typed code: kept, not dropped)
         MAXJOYMAP    = 32,
         MAXJOYHAT    = 4,
     };
@@ -71,19 +71,55 @@ public:
     static uint32_t TakePadPresses();   // down edges since the last call (bit = PadRemap button)
     static uint32_t PadHeld();          // buttons held now
     static void SetPadPage(bool open);  // page open: no button does its action
+    // A text field that takes the system's committed text whole (a co-op chat line, src/coop_chat.h): while set and it
+    // answers true, a text input event (kind 1, its UTF-8 text) or an input method's composition update (kind 2, the
+    // text being composed, empty when it ended) goes to it instead of the byte queue. Unset (the default) or answering
+    // false, nothing changes for any other field.
+    typedef bool (*TextSinkFn)(int kind, const char *text);
+    static void SetTextSink(TextSinkFn fn);
+    // ... and each key press as it comes, in the system's event order with the text (scancode, a held key's repeat);
+    // only watched: the key reaches the game's key state as before
+    typedef void (*KeySinkFn)(int scancode, bool repeat);
+    static void SetKeySink(KeySinkFn fn);
+    // the next typed character still queued after this frame's TInputState::chr (0: none); a text field takes them all
+    // in one frame, so typing faster than the frame rate loses nothing
+    static int TakeChar();
+    // the system pointer is in the window and not in a bar beside a boxed menu (its last move said so)
+    static bool PointerInside();
+    static int WheelRows();   // vertical wheel motion this input frame, positive towards older lines
+    // a menu reads these buttons itself (bit = PadRemap button): their bindings do not fire, the others' do; 0 = none.
+    // Given back, a button still held waits for a release; taken, earlier presses of it are dropped
+    static void SetPadOwned(uint32_t mask);
+    static uint32_t PadOwned();
     static void SuppressHeldPad();      // buttons held now do nothing until released (bindings or a menu changed)
     // TV mode's pad pointer (menus without a mouse): the game says each frame whether a menu that
     // wants it is up (the shell, the in-mission menu); the stick / D-pad then moves the pointer,
     // A clicks, B is Esc. Only in TV mode.
     static void SetPadPointer(bool want);
+    static bool PadPointerOn();         // TV mode's pad pointer drove the pointer at the last poll (A clicks at it)
     // the look switch key (src/look_switch.h): presses of F10 since the last call, first keydown
     // only (key repeat ignored); 0 none, 1 F10, 2 Shift+F10 (Shift as it was on that keydown)
-    static int TakeLookKeyPress();
+    // stale (optional): set when the press came before the current mission was entered (then 0 is returned)
+    static int TakeLookKeyPress(bool *stale = nullptr);
+    // a mission was entered (LevelCommonLoader): presses from before it no longer count, unless it is a look
+    // switch's own reload of the same mission
+    static void NoteMissionEntered(bool lookReload);
+    // the mission's start work has run (LookSwitch::MissionStarted): a press kept since the entry is handed out now
+    static void NoteMissionStarted();
     // F1's first keydown (never its repeats) in the last 300 ms, taken once: Help on the title / Options screens
     static bool TakeHelpKeyPress();
     static bool TakeKeymapChanged(); // SDL said the keyboard layout changed (since the last call)
+    static uint32_t FocusGains();    // how often the game's window got the focus back (the player switched back to it)
+    static bool TakePasteChord();    // a paste chord (Ctrl+V; macOS also Cmd+V) was pressed since the last call, at most 1 s ago
     // this frame's KbdLastHit came from an auto-repeat keydown (a held key): the Help action ignores it
     static bool LastHitWasRepeat();
+    // A text line over the game has the input (the co-op chat inside a mission, src/coop_chat.h). On: no pad button or
+    // stick control (the throttle lever included) does its action and every slider's build-up is cleared. Off: the
+    // sliders are cleared again, and each key, mouse button, pad button and stick control still held does nothing until
+    // it is released (pressed again, it acts as usual); nothing else is held back.
+    static void SetTextCapture(bool on);
+    static bool TextCapture();
+    static int HeldBackKeys();   // keys / mouse buttons held back now (log)
     static int TakePadHotkey();         // next hotkey id pressed on the pad, -1 = none
     static uint32_t PadInputButtons();  // input buttons held through the pad (bit = index)
     static int PadStyle();              // PadRemap::Style of the open controller

@@ -50,6 +50,7 @@ protected:
     static int Lua_WrldGetPowerStations(lua_State *l);
     static int Lua_WrldGetGates(lua_State *l);
     static int Lua_WrldExitTutorialWindow(lua_State *l);
+    static int Lua_WrldLessonGoalMet(lua_State *l);
     static int Lua_WrldIsRoboMapOpen(lua_State *l);
 
     static int Lua_BactStartIterateKids(lua_State *l);

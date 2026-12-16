@@ -5,11 +5,15 @@
  * window, passes its own arguments on (for example -env Ghor_env), waits for it and
  * returns its exit code. The script does the rest (game folder, Reforge pack, start).
  * Only one copy runs at a time.
+ * A join link start ("UA Reforged.exe" -joinlink "%1", registered by Setup.exe) passes on only a checked link
+ * (join_arg.h); a damaged one starts the game with no arguments.
  *
  * Build: x86_64-w64-mingw32-gcc -municode -mwindows -O2 -s launcher-stub.c stub.res.o -o "UA Reforged.exe"
  */
 #include <windows.h>
 #include <wchar.h>
+
+#include "join_arg.h"
 
 #define MAXCMD 32768
 
@@ -58,6 +62,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show)
         fail(L"UA Reforged is incomplete (launcher\\UA-Reforged.ps1 is missing). Please install it again.");
         return 1;
     }
+
+    /* a join link: only the checked link goes on (never the raw text from the web) */
+    static wchar_t linkArgs[JOINARG_MAX + 32];
+    const int jl = join_arg_check(args, linkArgs, sizeof linkArgs / sizeof linkArgs[0]);
+    if (jl == 1)
+        args = linkArgs;
+    else if (jl < 0)
+        args = NULL;
 
     int len = _snwprintf(cmd, MAXCMD,
                          L"\"%ls\" -NoLogo -NoProfile -NonInteractive -Sta -ExecutionPolicy Bypass "

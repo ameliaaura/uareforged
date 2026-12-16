@@ -30,6 +30,7 @@ enum Mode
     KEYS_RESET = 24,    // Reset Defaults from custom keys: 1998 (left) or WASD (right)?
     NEWCOMER = 31,      // "New to Urban Assault? Start here:" on the title (src/newcomer.h): START HERE / NO THANKS
     KEYS_ASK = 32,      // a new player's keys question on the title (src/keys_ask.h): 1998 KEYS / MODERN (WASD)
+    JOIN_LINK = 33,     // the game was started by a join link (src/join_link.h): "Join this game?" JOIN / BACK
 };
 
 inline bool Keys(int mode)
@@ -37,7 +38,7 @@ inline bool Keys(int mode)
     return mode >= KEYS_SWITCH && mode <= KEYS_RESET;
 }
 
-// what closing the box does beyond closing it (modes 7..12, 21..24, 31 and 32; 1..6 run their 1998 code on OK)
+// what closing the box does beyond closing it (modes 7..12, 21..24 and 31..33; 1..6 run their 1998 code on OK)
 enum Action
 {
     ACT_NONE = 0,
@@ -56,6 +57,8 @@ enum Action
     ACT_NEWCOMER_NO,    // NO THANKS (and Esc): not shown again until title Help brings it back
     ACT_KEYSASK_1998,   // the keys question: 1998 KEYS (and Enter / Esc): nothing changes
     ACT_KEYSASK_MODERN, // MODERN (WASD): the Input page's WASD switch, saved
+    ACT_JOINLINK_JOIN,  // the join link's question: JOIN (Join a friend opens with the link's invite, waiting for Enter)
+    ACT_JOINLINK_BACK,  // BACK (and Esc): the link is dropped, the title stays
 };
 
 inline Action Answer(int mode, bool ok)
@@ -68,6 +71,7 @@ inline Action Answer(int mode, bool ok)
     case TUNING_FILE: return ok ? ACT_TUNING_TURN_OFF : ACT_TUNING_KEEP;
     case NEWCOMER:    return ok ? ACT_NEWCOMER_START : ACT_NEWCOMER_NO;
     case KEYS_ASK:    return ok ? ACT_KEYSASK_1998 : ACT_KEYSASK_MODERN;
+    case JOIN_LINK:   return ok ? ACT_JOINLINK_JOIN : ACT_JOINLINK_BACK;
     case KEYS_SWITCH:
     case KEYS_CONFLICT:
     case KEYS_WHICH:

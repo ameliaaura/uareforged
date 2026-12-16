@@ -14,8 +14,13 @@ namespace Aim
 {
 
 void Init();
+void Shutdown();
 // After PollControllers: laser ray vs the last submitted panel quad.
 void FrameStart(const ControllerState ctrl[2]);
+// Test builds: the ray turned toward panel pixel (x, y) in the next FrameStart calls (on = false: back to the pose)
+void TestAim(bool on, double x, double y);
+// the 2D panel's size in pixels, as the last NotePanel gave it
+void PanelPixels(int *w, int *h);
 // Engine centre-eye camera for this frame (UAV rows incl. the cull scale, eye
 // position in world units), set at the end of BeginWorldView.
 void SetCentreCamera(const M3 &rowsScaled, const double pos[3]);

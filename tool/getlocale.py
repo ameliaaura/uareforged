@@ -1,160 +1,107 @@
-#!/usr/bin/python
+#!/usr/bin/env python3
+"""Convert a game language DLL's string tables to the engine's UTF-8 .lng format."""
 
-import sys
+import argparse
 import os
-import re
-
-dryrun = False
-
-
-class PESection:
-	VAddr = 0
-	VSize = 0
-	Addr = 0
-	Size = 0
-	Name = ""
-
-class FileHash:
-	filename = ""
-	hsh = ""
-
-class ResNamed:
-	nameOFf = 0
-	sz      = 0
-
-class ResID:
-	ID = 0
-	off = 0
-
-class ResDir:
-	named = None
-	ids   = None
-
-Sections = dict()
-
-def read4int(fl):
-	return int.from_bytes( fl.read(4) , byteorder='little' )
-
-def read2int(fl):
-	return int.from_bytes( fl.read(2) , byteorder='little' )
-
-def readSections(fl):
-	global Sections
-	Sections.clear()
-	
-	fl.seek(0)
-	if fl.read(2) != b'MZ':
-		return False
-	
-	fl.seek(0x3C) #e_lfanew
-	PE_POS = read4int(fl)
-	
-	fl.seek(PE_POS)
-	if read4int(fl) != 0x4550:
-		return False
-	
-	fl.seek(PE_POS + 6) #sec Numb
-	secNumb = read2int(fl)
-	
-	i = 0
-	while i < secNumb:
-		fl.seek(PE_POS + 0xF8 + i * 0x28) #sections
-		name = fl.read(8)
-		pes = PESection()
-		pes.VSize = read4int(fl)
-		pes.VAddr = read4int(fl)
-		pes.Size  = read4int(fl)
-		pes.Addr  = read4int(fl)
-		pes.Name = name.decode("ascii", errors='ignore').strip('\x00')
-		
-		Sections[pes.Name] = pes
-		
-		i += 1
-	
-	return True
-
-def ReadResDir(fl):
-	fl.seek(12, 1)
-	nmd = read2int(fl)
-	ids = read2int(fl)
-	
-	dr = ResDir()
-	dr.named = list()
-	dr.ids = list()
-	
-	for i in range(nmd):
-		r = ResNamed()
-		r.nameOFf = read4int(fl) & 0xFFFFFF
-		r.sz = read4int(fl) & 0xFFFFFF
-		dr.named.append(r)
-	
-	for i in range(ids):
-		r = ResID()
-		r.ID = read4int(fl) & 0xFFFFFF
-		r.off = read4int(fl) & 0xFFFFFF
-		dr.ids.append(r)
-	
-	return dr
-
-##### main:
-if len(sys.argv) < 2:
-	print("Usage: python3 getlocale.py locale.dll [locale.lng]")
-	os.exit(0)
-	
-f = open(sys.argv[1], "rb")
-readSections(f)
-
-out = None
-
-if len(sys.argv) > 2:
-	out = open(sys.argv[2], "wb")
-else:
-	nm = sys.argv[1]
-	nm = re.sub("\.(...)", ".", nm) + "lng"
-	out = open(nm, "wb")
+from pathlib import Path
+import struct
+import tempfile
 
 
-if ".rsrc" in Sections:
-	rsrc = Sections[".rsrc"]
-	f.seek(rsrc.Addr)
-	
-	doff = rsrc.Addr - rsrc.VAddr
+def read_exact(stream, size):
+    data = stream.read(size)
+    if len(data) != size:
+        raise ValueError("incomplete language file")
+    return data
 
-	root = ReadResDir(f)
-	for rt in root.ids:
-		if (rt.ID == 6):
-			f.seek(rsrc.Addr + rt.off)
-			dir1 = ReadResDir(f)
-			
-			for d1 in dir1.ids:
-				
-				#print(hex(d1.ID))
-				f.seek(rsrc.Addr + d1.off)
-				
-				dir2 = ReadResDir(f) #Here ID - is langID?
-								
-				for d2 in dir2.ids:
-					
-					f.seek(rsrc.Addr + d2.off)
-					
-					
-					strsOff = read4int(f) + doff
-					sz = read4int(f)
-					
-					txtID = 0
-					
-					f.seek(strsOff)
-					while(sz > 0):
-						strLen = read2int(f)
-						sz -= 2
-						s = f.read(strLen * 2).decode("UTF-16LE")
-						sz -= strLen * 2
-						
-						if strLen:
-							s = s.replace("\n", "\\")
-							fm = "{:d}  = {}\n".format(((d1.ID - 1) << 4) + txtID, s)
-							out.write(fm.encode("UTF-8"))
-						
-						txtID += 1
 
-out.close()
+def read_number(stream, size):
+    return int.from_bytes(read_exact(stream, size), "little")
+
+
+def resource_section(stream):
+    if read_exact(stream, 2) != b"MZ":
+        raise ValueError("expected a language DLL")
+    stream.seek(0x3C)
+    header = read_number(stream, 4)
+    stream.seek(header)
+    if read_exact(stream, 4) != b"PE\0\0":
+        raise ValueError("missing DLL header")
+    stream.seek(header + 6)
+    sections = read_number(stream, 2)
+    stream.seek(header + 20)
+    optional_size = read_number(stream, 2)
+    stream.seek(header + 24 + optional_size)
+    for _ in range(sections):
+        name, address, size, start = struct.unpack("<8s4xIII16x", read_exact(stream, 40))
+        if name.rstrip(b"\0") == b".rsrc":
+            return address, read_exact_at(stream, start, size)
+    raise ValueError("no language resources")
+
+
+def read_exact_at(stream, offset, size):
+    stream.seek(offset)
+    return read_exact(stream, size)
+
+
+def numbered_entries(resources, offset):
+    # Names precede the numbered entries. The game uses numbered string tables.
+    named, count = struct.unpack_from("<HH", resources, offset + 12)
+    first = offset + 16 + 8 * named
+    for i in range(count):
+        number, child = struct.unpack_from("<II", resources, first + i * 8)
+        yield number, child & 0x7FFFFFFF
+
+
+def strings(stream):
+    address, data = resource_section(stream)
+    for kind, tables in numbered_entries(data, 0):
+        if kind != 6:  # RT_STRING
+            continue
+        for block, languages in numbered_entries(data, tables):
+            for _, entry in numbered_entries(data, languages):
+                location, length = struct.unpack_from("<II", data, entry)
+                pos = location - address
+                end = pos + length
+                if not block or pos < 0 or end > len(data):
+                    raise ValueError("invalid language table")
+                # Each block holds 16 length-prefixed UTF-16 strings, including empty slots.
+                for slot in range(16):
+                    if pos == end:
+                        break
+                    size = 2 * struct.unpack_from("<H", data, pos)[0]
+                    pos += 2
+                    if pos + size > end:
+                        raise ValueError("incomplete translation")
+                    if size:
+                        text = data[pos:pos + size].decode("utf-16le").replace("\n", "\\")
+                        yield 16 * (block - 1) + slot, text
+                    pos += size
+
+
+def convert(source, destination):
+    if destination.exists() and source.samefile(destination):
+        raise ValueError("input and output must be different files")
+    with source.open("rb") as stream, tempfile.TemporaryDirectory(dir=destination.parent) as stage:
+        path = Path(stage) / "locale.lng"
+        with path.open("w", encoding="utf-8", newline="\n") as out:
+            for number, text in strings(stream):
+                out.write(f"{number}  = {text}\n")
+        if not path.stat().st_size:
+            raise ValueError("no translations found")
+        os.replace(path, destination)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path, metavar="locale.dll")
+    parser.add_argument("destination", nargs="?", type=Path, metavar="locale.lng")
+    args = parser.parse_args()
+    try:
+        convert(args.source, args.destination or args.source.with_suffix(".lng"))
+    except (OSError, ValueError, struct.error) as error:
+        parser.exit(1, f"{args.source}: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

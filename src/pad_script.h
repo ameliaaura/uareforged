@@ -27,6 +27,9 @@ void Tick();             // once per input poll
 bool Active();
 void MissionStarted();   // first frame of a mission (m= times)
 void PageOpened();       // the CONTROLLER BUTTONS page opened (p= times)
+#ifdef UA_TEST_HOOKS
+bool TestPress(const char *button, bool down); // test builds: a button of the virtual pad now (false: no pad attached)
+#endif
 }
 
 #endif

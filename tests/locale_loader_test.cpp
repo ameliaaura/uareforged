@@ -263,6 +263,24 @@ int main()
         }
     }
 
+    // 9. the Advanced block ends at ADV_MAX - 1: a catalogue's text for an id
+    // past the old end (1199) is read; one past the table is skipped without harm; ids the catalogue lacks fall back
+    // to the built-in English as before
+    {
+        // (the last text keeps the English one's conversions: a "%d" there must be in the catalogue's text too)
+        const std::string last = std::string("LAATSTE ") + DefaultStrings::Advanced[ADV_MAX - 1];
+        Write("Dutch.lng", Line(0, "Ja") + Line(1, "Nee") + Line(LBL_ADVANCED + 1250, "NIEUW 1250")
+              + Line(LBL_ADVANCED + ADV_MAX - 1, last) + Line(LBL_ADVANCED + ADV_MAX, "VOORBIJ")
+              + Line(LBL_ADVANCED + 1199, "OUD EINDE"));
+        Check(Load("Dutch"), "a catalogue with ids past the old Advanced end loads");
+        Check(Adv(1250) == "NIEUW 1250", "an id in the new range (1250) is read");
+        Check(Adv(ADV_MAX - 1) == last, "the last id of the block is read");
+        Check(Adv(1199) == "OUD EINDE", "the old last id (1199) is still read");
+        Check(Text::Get(LBL_ADVANCED + ADV_MAX, "past") == "past", "an id past the table: the caller's default, not the file's text");
+        Check(Adv(1300) == DefaultStrings::Advanced[1300], "an id the catalogue lacks: the built-in English (empty when unused)");
+        Check(Adv(ADV_KEYS_CUSTOM) == DefaultStrings::Advanced[ADV_KEYS_CUSTOM], "a known id the catalogue lacks: English");
+    }
+
     // 8. a desktop VR session (and the Quest build) keep the 0.8.5 behaviour: no built-ins, English() by name
     Text::SetBuiltinGate(Gate);
     g_vr = true;

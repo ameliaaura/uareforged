@@ -6,15 +6,27 @@
 #include <stddef.h>
 #include <string.h>
 #include "yw.h"
+#include "station_log.h"
+#include "skirmish.h"
 #include "reforge_marks.h"
 #include "ypamissile.h"
 #include "reforge_trails.h"
 #include "yparobo.h"
+#include "mg_sight.h"
+#include "shared_play.h"
+#include "kill_credit_hooks.h"
 #include "yw_net.h"
+#include "coop_combat.h"
 
 #include "log.h"
 
 #include <math.h>
+#include <algorithm>
+#include <vector>
+
+#ifdef UA_TEST_HOOKS
+uint64_t g_mislScans = 0, g_mislScanTicks = 0; // the added-station scans (test_reliability.cpp UA_TEST_MG_COST)
+#endif
 
 size_t NC_STACK_ypamissile::Init(IDVList &stak)
 {
@@ -169,10 +181,28 @@ void NC_STACK_ypamissile::AI_layer1(update_msg *arg)
         _yls_time -= arg->frameTime;
 
 
+    // a homing target that became an ally's (or was one: a station's gun after its sector changed hands) is let
+    // go: the missile stops following it; it keeps its last steering vector (_target_vec, which still feeds its
+    // thrust), so it carries on towards where the target was when it was let go (relations.h)
+    if ( _primTtype == BACT_TGT_TYPE_UNIT && Relations::Allied(_owner, _primT.pbact->_owner) )
+    {
+#ifdef UA_TEST_HOOKS
+        Skirmish::NoteDropped("a homing missile's target is an ally's");
+#endif
+        _primT.pbact->DeleteAttacker(this, 0);
+        _primTtype = BACT_TGT_TYPE_NONE;
+    }
+
     if ( _primTtype )
     {
         if ( _primTtype == BACT_TGT_TYPE_UNIT )
+        {
+#ifdef UA_TEST_HOOKS
+            if ( Relations::Allied(_owner, _primT.pbact->_owner) )
+                Skirmish::NoteForbidden(Skirmish::F_MISSILE_STEER, this, _primT.pbact->_owner);
+#endif
             _target_vec = _primT.pbact->_position - _position;
+        }
         else
             _target_vec = _primTpos - _position;
     }
@@ -191,7 +221,11 @@ bool NC_STACK_ypamissile::TubeCollisionTest()
     int collisionCount = 0;
     float collisionSumRadius = 0.0;
 
-    bool a5 = _mislEmitter->getBACT_inputting();
+    // a player's shot meets friendly units, a computer's passes them. A shared co-op host decides it by who drove the
+    // launcher when the shot left (its kill origin, fixed at launch: the host player or a guest through its lease), so a
+    // driver who leaves or takes the launcher later does not change a shot already flying (src/coop_combat.h); every
+    // other game by the launcher's own input now, as before.
+    bool a5 = _killOrigin.why != KillCredit::W_NONE ? _killOrigin.cls == KillCredit::C_PLAYER : _mislEmitter->getBACT_inputting();
 
     if ( !a5 )
         a5 = getBACT_viewer();
@@ -224,6 +258,13 @@ bool NC_STACK_ypamissile::TubeCollisionTest()
         pCells[1] = arg130.pcell;
     }
 
+    // The units to test: those of the crossed sectors (in their order), then any host station standing in another
+    // sector whose collision spheres can still reach this step: a big station's model reaches over sector lines.
+    // A sphere at distance d from the step's start can only be hit when d < step + sphere radius + 2 * weapon
+    // radius (the two tests below), and a sphere centre lies within |coll_pos| of the station's position.
+    static std::vector<NC_STACK_ypabact *> candidates; // (reused: one test at a time)
+    candidates.clear();
+
     for (int i = 0; i < 3; i++)
     {
         if ( i == 0 || pCells[i] != pCells[i - 1] )
@@ -232,6 +273,64 @@ bool NC_STACK_ypamissile::TubeCollisionTest()
                 ypa_log_out("ypamissile_func70__sub0 NULL sector i = %d, 621: %f %f 62D: %f %f \n", i, _position.x, _position.z, _old_pos.x, _old_pos.z);
 
             for ( NC_STACK_ypabact* &bct : pCells[i]->unitsList )
+                candidates.push_back(bct);
+        }
+    }
+
+    const size_t inCrossed = candidates.size();
+    const float stepLen = (_position - _old_pos).length();
+    const float wpnRobo = (_mislRadiusRobo != 0.0) ? _mislRadiusRobo : _radius;
+#ifdef UA_TEST_HOOKS
+    const uint64_t scan0 = SDL_GetPerformanceCounter();
+#endif
+
+    for ( NC_STACK_ypabact *st : _world->_unitsList )
+    {
+        if ( st->_bact_type != BACT_TYPES_ROBO || st->_status == BACT_STATUS_DEAD )
+            continue;
+        if ( std::find(candidates.begin(), candidates.begin() + inCrossed, st) != candidates.begin() + inCrossed )
+            continue; // already in a crossed sector
+
+        float reach = 0.0; // farthest sphere surface from the station's position
+        if ( World::rbcolls *colls = st->getBACT_collNodes() )
+        {
+            for (const World::TRoboColl &c : colls->roboColls)
+                if ( c.robo_coll_radius >= 0.01 )
+                    reach = std::max(reach, (float)c.coll_pos.length() + c.robo_coll_radius);
+        }
+        else
+            reach = st->_radius;
+
+        if ( (st->_position - _old_pos).length() <= stepLen + reach + 2.0 * wpnRobo + 1.0 )
+            candidates.push_back(st);
+    }
+#ifdef UA_TEST_HOOKS
+    g_mislScanTicks += SDL_GetPerformanceCounter() - scan0;
+    g_mislScans++;
+#endif
+
+    // An added station (one standing in another sector) is hit where the missile's path meets it, not at its far
+    // origin, and only if no scenery stands on the path before that point (the in-sector units are as before).
+    // (`pullBack`: the sphere radius the impact is set back by afterwards; none for a point already on the path)
+    auto addedHitAt = [&](NC_STACK_ypabact *b, const vec3d &pathDir, float pathLen, const vec3d &toSphere, float radius,
+                          vec3d *at, float *pullBack) -> bool
+    {
+        if ( std::find(candidates.begin() + inCrossed, candidates.end(), b) == candidates.end() )
+        {
+            *at = b->_position;
+            *pullBack = radius;
+            return true;
+        }
+        const float entry = MgSight::EntryDistance(toSphere.dot(pathDir), (pathDir * toSphere).length(), radius);
+        *at = _old_pos + pathDir * std::min(pathLen, entry);
+        *pullBack = 0.0;
+        float d;
+        return !_world->SceneryTrace(_old_pos, *at, &d);
+    };
+
+    {
+        { // (the test of each unit below is unchanged)
+            for ( NC_STACK_ypabact *bct : candidates )
             {
                 if ( bct == this || bct == _mislEmitter || bct->_bact_type == BACT_TYPES_MISSLE || bct->_status == BACT_STATUS_DEAD )
                     continue;
@@ -244,7 +343,7 @@ bool NC_STACK_ypamissile::TubeCollisionTest()
                         continue;
                 }
 
-                if ( !a5 && bct->_owner == _mislEmitter->_owner )
+                if ( !a5 && Relations::Friendly(bct->_owner, _mislEmitter->_owner) )
                 {
                     continue;
                 }
@@ -253,7 +352,7 @@ bool NC_STACK_ypamissile::TubeCollisionTest()
                 {
                     NC_STACK_ypagun *gun = dynamic_cast<NC_STACK_ypagun *>( _mislEmitter );
 
-                    if (bct->_owner == _owner)
+                    if (Relations::Friendly(bct->_owner, _owner))
                     {
                         if (gun->IsRoboGun())
                         {
@@ -348,13 +447,16 @@ bool NC_STACK_ypamissile::TubeCollisionTest()
                             {
                                 /*  Tube collision test, not cylinder!
                                     Will hit only when distance ~ wpn_radius */
-                                if ( sqrt( POW2(dist_vect_len) + POW2(vp_len) ) > fabs(to_enemy_len - wpn_radius) )
+                                vec3d hitAt;
+                                float pullBack;
+                                if ( sqrt( POW2(dist_vect_len) + POW2(vp_len) ) > fabs(to_enemy_len - wpn_radius)
+                                     && addedHitAt(bct, dist_vect, dist_vect_len, to_enemy, radius, &hitAt, &pullBack) )
                                 {
                                     NC_STACK_ypabact *a1 = _world->getYW_userHostStation();
 
-                                    collisionSumRadius += radius;
+                                    collisionSumRadius += pullBack;
                                     collisionCount++;
-                                    collisionSumPosition += bct->_position;
+                                    collisionSumPosition += hitAt;
 
                                     bct->_status_flg &= ~BACT_STFLAG_LAND;
 
@@ -392,7 +494,7 @@ bool NC_STACK_ypamissile::TubeCollisionTest()
                                     float v46;
                                     float v47;
 
-                                    if ( v83 || bct->getBACT_viewer() )
+                                    if ( v83 || bct->getBACT_viewer() || SharedPlay::DrivenByGuest(bct) )   // a guest drives it (src/shared_play.h)
                                     {
                                         v46 = v92 * (100 - bct->_shield);
                                         v47 = 250;
@@ -410,8 +512,18 @@ bool NC_STACK_ypamissile::TubeCollisionTest()
                                         arg84.energy = -v92;
                                         arg84.unit = _mislEmitter;
 
-                                        if ( a1->_owner == _owner || !_world->_isNetGame )
+#ifdef UA_TEST_HOOKS
+                                        StationLog::Path("missile", v46 / std::max(1.0f, 100.0f - (float)bct->_shield), v47);
+#endif
+                                        // a shared co-op host: a direct hit between player-driven units of the
+                                        // side does no damage while direct friendly fire is off (src/coop_combat.h;
+                                        // the missile still hits)
+                                        if ( (a1->_owner == _owner || !_world->NetVersus()) &&
+                                             !CoopCombat::SpareHit(_world, _mislEmitter, bct, _killOrigin, CoopCombat::HIT_PROJECTILE) )
+                                        {
+                                            KillCredit::ShotScope shot(_killOrigin, bct);   // the origin fixed at launch
                                             bct->ModifyEnergy(&arg84);
+                                        }
                                     }
 
                                     break;
@@ -494,7 +606,7 @@ void NC_STACK_ypamissile::AI_layer3(update_msg *arg)
 
             if ( !(_mislFlags & FLAG_MISL_IGNOREBUILDS) || _pSector->PurposeType == cellArea::PT_NONE )
             {
-                if ( _world->_userRobo->_owner == _owner || !_world->_isNetGame )
+                if ( _world->NetSimulates(_owner) )   // the machine that simulates the shooter hits the sector
                 {
                     yw_arg129 v25;
 
@@ -596,7 +708,7 @@ void NC_STACK_ypamissile::AI_layer3(update_msg *arg)
 
                     if ( !(_mislFlags & FLAG_MISL_IGNOREBUILDS) || _pSector->PurposeType == cellArea::PT_NONE )
                     {
-                        if ( _world->_userRobo->_owner == _owner || !_world->_isNetGame )
+                        if ( _world->NetSimulates(_owner) )   // the machine that simulates the shooter hits the sector
                         {
                             yw_arg129 v25;
 
@@ -721,6 +833,7 @@ void NC_STACK_ypamissile::SetState(setState_msg *arg)
 void NC_STACK_ypamissile::Renew()
 {
     NC_STACK_ypabact::Renew();
+    _killOrigin = KillCredit::Origin();
 
     _mislFlags  = 0;
     _mislDelayTime = 0;
@@ -840,7 +953,7 @@ void NC_STACK_ypamissile::Impact()
         {
             int v10 = 1;
 
-            if ( _world->_isNetGame )
+            if ( _world->NetVersus() )
             {
                 if ( _owner != bct->_owner )
                     v10 = 0;
@@ -851,7 +964,7 @@ void NC_STACK_ypamissile::Impact()
         }
     }
 
-    if ( _world->_isNetGame )
+    if ( _world->NetVersus() )   // (a shared mission's guests take positions from the host: no impulses)
     {
         uamessage_impulse impMsg;
         impMsg.msgID = UAMSG_IMPULSE;

@@ -318,6 +318,10 @@ struct InputNode
 
 
 namespace Input {
+#ifdef UA_TEST_HOOKS
+uint64_t &SimFrameCounter();   // TEST ONLY: UA_SIM_FPS's simulated frames so far (inpt.cpp)
+#endif
+
 class INPEngine
 {
 public:
@@ -363,6 +367,7 @@ public:
     virtual void ForceFeedback(uint8_t state, uint8_t effID, float p1 = 0.0, float p2 = 0.0, float p3 = 0.0, float p4 = 0.0);
 
     virtual void ResetSlider(int sldr);
+    void ResetSliders();   // every slider's built-up value and slew back to rest
     
     int16_t GetHotKeyID(int16_t keycode);
     int16_t GetHotKey(uint16_t id);

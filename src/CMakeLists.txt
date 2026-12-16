@@ -6,6 +6,27 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 # Anonymous usage stats (docs/usage-stats.md): the build identifier sent in crash reports (the source
 # commit of a release build; "dev" for local builds) and the test-only crash switch (never in releases).
 set(UA_BUILD_ID "dev" CACHE STRING "Build identifier for crash reports (e.g. the source commit)")
+set(UA_RELEASE_LABEL "" CACHE STRING "Shown after the version number for a test release, e.g. beta 2 (empty for a final release)")
+# Network games are played only between exactly the same build (net_join.h). A build without an explicit id (a
+# development build) is named after its source commit, "dev-<12 hex>", so development builds of one commit play
+# together on every platform and never with a release; without a checkout it is "dev-unknown", which plays with
+# nobody. Releases pass the commit itself (packaging/release-id.sh).
+if(UA_BUILD_ID STREQUAL "dev" OR UA_BUILD_ID STREQUAL "")
+	execute_process(COMMAND git rev-parse HEAD WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+		OUTPUT_VARIABLE _ua_commit OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET RESULT_VARIABLE _ua_git)
+	if(_ua_git EQUAL 0 AND _ua_commit MATCHES "^[0-9a-f]+$")
+		string(SUBSTRING "${_ua_commit}" 0 12 _ua_commit)   # a fixed prefix of the full id, as release-id.sh
+		set(UA_BUILD_ID "dev-${_ua_commit}")
+	else()
+		set(UA_BUILD_ID "dev-unknown")
+	endif()
+endif()
+if(NOT UA_BUILD_ID MATCHES "^[A-Za-z0-9._+-]+$" OR UA_BUILD_ID MATCHES "^.{41}")
+	message(FATAL_ERROR "UA_BUILD_ID may hold letters, digits and . _ + - (40 at most)")
+endif()
+if(NOT UA_RELEASE_LABEL MATCHES "^[A-Za-z0-9 .+-]*$" OR UA_RELEASE_LABEL MATCHES "^.{25}")
+	message(FATAL_ERROR "UA_RELEASE_LABEL may hold letters, digits, space and . + - (24 at most)")
+endif()
 option(UA_TEST_HOOKS "Test builds: UA_TEST_CRASH=segv|abort forces a crash in the first mission" OFF)
 if(APPLE)
 	# the macOS sender uses NSURLSession (Foundation, a system framework SDL already loads)
@@ -60,11 +81,10 @@ set(SOURCES
 	network.cpp
 	netlib/client.cpp
 	netlib/client_threads.cpp
-	netlib/server.cpp
-	netlib/server_session.cpp
-	netlib/server_threads.cpp
+	netlib/netsecure.cpp
 	netlib/single.cpp
 	netlib/single_threads.cpp
+	netlib/udpio.cpp
 	netlib/zndNet.cpp
 	nucleas.cpp
 	obj3d.cpp
@@ -79,12 +99,14 @@ set(SOURCES
 	pad_remap.cpp
 	key_layout.cpp
 	dev_input.cpp
+	soak_aid.cpp
 	pad_script.cpp
 	joy_bind.cpp
 	joy_devices.cpp
 	joy_script.cpp
 	stick_page.cpp
 	shell_panel.cpp
+	campaign_ui.cpp
 	pause_menu.cpp
 	report_box.cpp
 	report_logic.cpp
@@ -98,6 +120,48 @@ set(SOURCES
 	usage_stats.cpp
 	usage_stats_crash.cpp
 	usage_stats_platform.cpp
+	order_queue.cpp
+	order_queue_parse.cpp
+	remote_orders.cpp
+	remote_orders_codec.cpp
+	shared_play.cpp
+	coop_control.cpp
+	coop_flow_engine.cpp
+	coop_manifest_engine.cpp
+	coop_difficulty_engine.cpp
+	station_flight_engine.cpp
+	station_turn_engine.cpp
+	coop_save_engine.cpp
+	coop_tactical.cpp
+	coop_targets.cpp
+	coop_marks.cpp
+	coop_ping.cpp
+	coop_map.cpp
+	coop_chat.cpp
+	coop_combat.cpp
+	coop_diag.cpp
+	join_run_engine.cpp
+	join_link.cpp
+	clip_quiet.cpp
+	kill_credit.cpp
+	kill_credit_engine.cpp
+	coop_report.cpp
+	coop_report_text.cpp
+	coop_awards.cpp
+	code_mask.cpp
+	relations.cpp
+	skirmish.cpp
+	skirmish_config.cpp
+	skirmish_setup.cpp
+	skirmish_page.cpp
+	coop_page.cpp
+	net_helper_game.cpp
+	net_punch.cpp
+	meet_client.cpp
+	lan_find_net.cpp
+	local6.cpp
+	teammate_link.cpp
+	teammate_proto.cpp
 	rsrc.cpp
 	sample.cpp
 	skeleton.cpp
@@ -148,6 +212,10 @@ set(SOURCES
 	app_restart.cpp
 	game_clock.cpp
 	test_probes.cpp
+	flyer_watch.cpp
+	station_log.cpp
+	test_reliability.cpp
+	flyer_recovery.cpp
 	yw_func2.cpp
 	yw_game.cpp
 	yw_game_ui.cpp
@@ -320,6 +388,34 @@ target_include_directories(${UA_TARGET} PUBLIC
 
 endif()
 
+# The co-op host's router port forwarding (src/net_helper.h): UPnP with the home link's gateway. The engine's own code
+# searches and talks to the router (net_helper_net.cpp, net_helper_upnp.cpp); miniupnpc 2.3.3 (BSD-3-Clause, kept
+# unchanged in third_party/miniupnpc) supplies the small XML parser the helper reads the router's XML with. Built into the engine on every desktop platform (no
+# download, no system package). The Quest app leaves it out: its lobby row then says the helper is not in this build.
+if(ANDROID)
+	option(UA_UPNP "Co-op host: router port forwarding over UPnP" OFF)
+else()
+	option(UA_UPNP "Co-op host: router port forwarding over UPnP" ON)
+endif()
+# Joining without router setup (src/net_punch.cpp): the STUN servers' names are looked up with the system's resolver
+# ... and this computer's IPv6 addresses for the invite code are read from the adapter list (src/local6.cpp)
+if(WIN32)
+	target_link_libraries(${UA_TARGET} ws2_32 iphlpapi)
+endif()
+if(UA_UPNP)
+	set(_ua_mu ${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniupnpc)
+	enable_language(C)
+	add_library(ua_miniupnpc STATIC ${_ua_mu}/src/minixml.c)
+	target_include_directories(ua_miniupnpc PUBLIC ${_ua_mu}/src)
+	set_target_properties(ua_miniupnpc PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
+	target_sources(${UA_TARGET} PRIVATE net_helper_upnp.cpp net_helper_net.cpp)
+	target_compile_definitions(${UA_TARGET} PRIVATE UA_UPNP=1)
+	target_link_libraries(${UA_TARGET} ua_miniupnpc)
+	if(WIN32)
+		target_link_libraries(${UA_TARGET} ws2_32 iphlpapi)
+	endif()
+endif()
+
 if(UA_GLES)
 	target_compile_definitions(${UA_TARGET} PUBLIC UA_GLES=1)
 endif()
@@ -390,6 +486,8 @@ if(APPLE)
 	target_link_libraries(${UA_TARGET} "-framework Foundation")
 	# Import saves: the folder window (NSOpenPanel)
 	target_sources(${UA_TARGET} PRIVATE folder_pick_apple.mm)
+	# the join page's invite offer: whether a clipboard read would ask the player (NSPasteboard accessBehavior)
+	target_sources(${UA_TARGET} PRIVATE clip_quiet_apple.mm)
 	target_link_libraries(${UA_TARGET} "-framework AppKit")
 	# the resolution list's native entry: the panel's own mode (system/display_native.cpp); the screens' names
 	# (system/display_apple.mm)
@@ -399,7 +497,11 @@ elseif(WIN32)
 	target_link_libraries(${UA_TARGET} winhttp bcrypt shell32 ole32) # shell32/ole32: the Pictures folder (look switch compare shots)
 	target_link_libraries(${UA_TARGET} uuid) # Import saves: the folder dialog (IFileOpenDialog)
 endif()
-target_compile_definitions(${UA_TARGET} PRIVATE UA_BUILD_ID="${UA_BUILD_ID}")
+target_compile_definitions(${UA_TARGET} PRIVATE UA_BUILD_ID="${UA_BUILD_ID}" UA_RELEASE_LABEL="${UA_RELEASE_LABEL}")
+option(UA_MEET_LIVE "Enable short invites through the public meeting service" OFF)
+if(UA_MEET_LIVE AND NOT UA_TEST_HOOKS)
+    target_compile_definitions(${UA_TARGET} PRIVATE UA_MEET_LIVE=1)
+endif()
 if(UA_TEST_HOOKS)
 	target_compile_definitions(${UA_TARGET} PRIVATE UA_TEST_HOOKS=1)
 endif()

@@ -1,31 +1,40 @@
 #ifndef TITLE_PICTURE_H_INCLUDED
 #define TITLE_PICTURE_H_INCLUDED
 
-// The title picture of the Reforged menu style (UI >= 2, STYLE MODERN), composed once when it loads from the
-// two hi-density twins the UI pack already has for the 1998 title painting:
-//   modern  ui-modern/art{,4}/art_640x480_9782a39a.png  frame lines, panel, 7 baked button slots
-//   classic ui-art{,4}/art_640x480_9782a39a.png          the 1998 painting and its worn chrome wordmark, upscaled
-// Nothing is painted: every output pixel is a mix of those two pictures (tone, masks, a vignette).
-//   - the painting shows round the panel, toned to the modern steel blue, corners and bottom edge darker;
-//   - the modern frame lines stay on top, a little softer;
-//   - the 1998 wordmark replaces the modern box, slightly larger;
-//   - the panel's baked slots and dividers are cleared, a very soft (blurred) trace of the painting shows
-//     through evenly, and the modern picture's own slot frame is placed under each of the eight buttons.
-// The eight title buttons are spaced evenly to match (ButtonY). No SDL, no GL: tests/title_picture_test.cpp.
+// The Reforged title uses the pack's high-density twin of the original
+// painting (ui-art{,4}/art_640x480_9782a39a.png). Desktop draws live controls
+// on the painting. The headset layout also needs the panel and button
+// frames from the modern twin (ui-modern/art{,4}/art_640x480_9782a39a.png).
+// No SDL, no GL: tests/title_picture_test.cpp.
 // UA_TITLELOOK=0 keeps the baked modern picture and the 1998 button places (troubleshooting).
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace TitlePicture
 {
 
 // ---- layout: fractions of the logical screen height (the picture is drawn over the whole screen) ----
-static const int    kButtons    = 8;              // single, multi, input, options, save/load, cinema, help, quit
+// SKIRMISH (src/skirmish_page.h) is a desktop button: the Quest and the VR builds have no page for it, and their title
+// keeps the eight buttons and places it had before
+#if defined(__ANDROID__) || defined(UA_VR_ENABLED)
+static const bool   kSkirmishButton = false;
+#else
+static const bool   kSkirmishButton = true;
+#endif
+static const int    kSkirm      = kSkirmishButton ? 1 : 0;
+// CO-OP CAMPAIGN (src/coop_page.h) right after SKIRMISH; in every build: the Quest and the VR builds have it too (a VR
+// player joins a friend's co-op game from it), right after NETWORK there, so their title has nine buttons
+static const bool   kCoopButton = true;
+static const int    kCoop       = kCoopButton ? 1 : 0;
+static const int    kButtons    = 8 + kSkirm + kCoop; // single, multi, [skirmish], co-op, input, options, save/load, cinema,
+                                                      // help, quit
 static const double kFirstY     = 0.2291666666666666; // the 1998 first button
-static const double kStepY      = 0.081;           // even step; the last button lands on the 1998 last one
+// even; the last button on the 1998 last one (eight buttons: the step they always had)
+static const double kStepY      = kButtons > 8 ? (0.7958333333333333 - kFirstY) / (kButtons - 1) : 0.081;
 static const double kLangX      = 0.872;           // language button, clear of the screen edge
 static const double kCornerY    = 0.948;           // language button and version label baseline
 static const double kVerX       = 0.43;
@@ -46,11 +55,59 @@ static const float kMarkCX = 320.f, kMarkCY = 49.f;          // the 1998 wordmar
 
 inline float SlotTop(int i) { return (float)(ButtonY(i) * 480.0) - kSlotOffY; }
 
-// ---- look ----
-static const float kPaint  = 0.80f;   // painting strength round the panel
+// ---- CONTINUE (src/continue_logic.h): when the profile has a game to continue, CONTINUE is the first button and a
+// caption line under it says what it loads; otherwise the title is exactly as above. Eleven buttons then (desktop): continue,
+// single, multi, skirmish, co-op, input, options, save/load, cinema, help, quit. The panel version has a slot under each.
+static const int    kButtonsC  = kButtons + 1;
+static const double kContY     = kFirstY;  // CONTINUE: in GAME's place (the baked slot; clear of the wordmark's edge)
+static const double kContCapY  = 0.2792;   // the caption line under it
+static const double kContNextY = 0.3333;   // GAME (room for a 5 % caption line); the others evenly down to QUIT
+static const double kContLastY = 0.81;     // QUIT: a 5 % button still ends inside the panel
+inline double ButtonYC(int i)
+{
+    return i <= 0 ? kContY : kContNextY + (i - 1) * (kContLastY - kContNextY) / (kButtonsC - 2);
+}
+// on whole picture units, so every slot's thin lines come out as sharp as the baked one
+inline float SlotTopC(int i) { return std::round((float)(ButtonYC(i) * 480.0) - kSlotOffY); }
+// the height of each slot strip in picture units: the baked slot's rows, squeezed as a whole (both edges kept) when the
+// buttons stand closer than the strip plus a 3-unit gap (the eleven buttons with CONTINUE); otherwise the baked height
+inline float SlotStripH(bool continueRows)
+{
+    const float step = (float)((continueRows ? (kContLastY - kContNextY) / (kButtonsC - 2) : kStepY) * 480.0);
+    return std::min(kSlotH, step - 3.f);
+}
+// The 1998 look: the 1998 painting has a button slab under each of the seven 1998 places. SKIRMISH and CO-OP CAMPAIGN
+// go into the 1998 gap between NETWORK and INPUT (port buttons without a slab, as CINEMA); one of them alone (CO-OP in
+// the Quest and the VR builds, which have no SKIRMISH) sits in the middle of that gap, the two share it evenly from
+// NETWORK's slab to INPUT's. One alone with CONTINUE takes the places SKIRMISH alone had before CO-OP came.
+// With CONTINUE: CONTINUE, its caption, GAME, NETWORK, SKIRMISH (and CO-OP) above INPUT, which keeps its place; the
+// builds with CO-OP start CONTINUE a little higher (still clear of the wordmark) so six buttons fit, spaced evenly from
+// GAME to INPUT. INPUT and below keep their 1998 places; CINEMA keeps its place in the gap before HELP.
+// A title button is 3.3 % of the screen tall at every interface size (kClassicBtnH: with room to spare).
+static const bool   kBothExtra = kSkirmishButton && kCoopButton;   // SKIRMISH and CO-OP (desktop)
+static const bool   kOneExtra = kSkirmishButton != kCoopButton;    // one of them (CO-OP alone: the Quest and the VR builds)
+static const double kClassicSkirmY = kBothExtra ? 0.35 : 0.3708;
+static const double kClassicCoopY = kBothExtra ? 0.3917 : 0.3708;
+static const double kClassicCinemaY = 0.6541666666666667;
+static const double kClassicContY = kBothExtra ? 0.18 : 0.2291666666666666,
+                    kClassicContCapY = kBothExtra ? 0.22 : 0.2708,
+                    kClassicGameY = kBothExtra ? 0.2583 : 0.3083333333333334,
+                    kClassicNetY = kBothExtra ? 0.3021 : (kOneExtra ? 0.35 : 0.3708),
+                    kClassicSkirmYC = kBothExtra ? 0.3458 : 0.3917,
+                    kClassicCoopYC = kBothExtra ? 0.3896 : 0.3917;
+static const double kClassicBtnH = 0.04;
+static const double kClassicBtnDrawnH = 0.033;
+
+// Only the headset picture needs the panel and a new background when
+// the CONTINUE layout changes. Desktop buttons draw their own faces.
+#if defined(UA_VR_ENABLED) || defined(__ANDROID__)
+static const bool kUsesPanel = true;
+#else
+static const bool kUsesPanel = false;
+#endif
+static const float kPaint = 0.80f, kLines = 0.70f;
 static const float kVig    = 0.55f;   // corner darkening
 static const float kBottom = 0.45f;   // darkening toward the bottom edge (version label, language button)
-static const float kLines  = 0.70f;   // modern frame lines
 static const float kPanelP = 0.10f;   // painting trace in the panel (blurred)
 static const float kMarkScale = 1.12f;
 
@@ -78,11 +135,115 @@ inline void Tone(const float *c, float k, float *o)
         o[q] = (0.55f * c[q] + 0.45f * l * tone[q]) * k;
 }
 
+// The desktop controls float on the painting. Keep the wordmark, cable
+// runs and metalwork at the original scale. The seven old button faces are
+// part of the painting. Bridge those strips with the closest clean rows so
+// the gaps in either live layout show a continuous background.
+// The two expansion titles (Ghorkov Ghorbg.iff, Taerkasten TAERBG.IFF) carry their seven faces, with captions, in the
+// same places: baseLights = false composes them the same way (strips bridged, control area and footer darkened, the
+// same contrast) without the base painting's own lights (blue on its coils, amber and the lamp at its mast, the lens),
+// which belong to places only that painting has.
+inline void Desktop(const uint8_t *classic, int pitch, int W, int H, uint8_t *out, int oPitch, bool baseLights = true)
+{
+    const float k = W / 640.f;
+    auto row = [&](float y) {
+        return classic + size_t(std::max(0,std::min(H-1,int(y*k))))*pitch;
+    };
+    // A soft horizontal average of just the fourteen clean rows keeps
+    // individual flecks of chrome from becoming vertical streaks.
+    const int centers[] = {118,156,216,254,292,352,390};
+    const int count = sizeof(centers)/sizeof(*centers);
+    std::vector<uint8_t> fill(size_t(W)*8*count);
+    for ( int j=0; j<2*count; ++j )
+    {
+        const auto *sample = row(centers[j/2]+(j%2 ? 18 : -13));
+        auto *blur = fill.data()+size_t(W)*4*j;
+        const int radius = int(7*k);
+        for ( int q=0; q<3; ++q )
+        {
+            int sum = 0;
+            for ( int i=-radius; i<W; ++i )
+            {
+                if ( i+radius < W ) sum += sample[4*(i+radius)+q];
+                if ( i>radius ) sum -= sample[4*(i-radius-1)+q];
+                if ( i>=0 ) blur[4*i+q] = sum/(1+std::min(i,radius)+std::min(W-1-i,radius));
+            }
+        }
+    }
+    for ( int y=0; y<H; ++y )
+    {
+        const float v = (y+0.5f)/k;
+        const uint8_t *p = classic + size_t(y)*pitch;
+        uint8_t *dst = out + size_t(y)*oPitch;
+        const uint8_t *top = nullptr, *bottom = nullptr;
+        float t = 0.f;
+        for ( int i=0; i<count; ++i )
+        {
+            const int center = centers[i];
+            if ( v >= center-13 && v < center+18 )
+            {
+                top = fill.data()+size_t(W)*8*i;
+                bottom = top+size_t(W)*4;
+                t = Smooth(center-13,center+18,v);
+                break;
+            }
+        }
+        // The help line crosses the lower chrome fittings on hover.
+        const float foot = 1.f - 0.57f*Smooth(413,438,v);
+        for ( int x=0; x<W; ++x, p+=4, dst+=4 )
+        {
+            const float u = (x+0.5f)/k;
+            const float strip = top ? Smooth(202,208,u)*(1.f-Smooth(428,434,u)) : 0.f;
+            const float shade = BoxMask(u,v,212,109,425,405,27);
+            float c[3];
+            for ( int q=0; q<3; ++q )
+            {
+                c[q] = p[q];
+                if ( strip > 0 )
+                {
+                    const int i = x*4+q;
+                    c[q] += strip*((1-t)*top[i]+t*bottom[i]-c[q]);
+                }
+            }
+
+            // Cool reflected light on the left-hand coils and warm light
+            // around the mast. Preserve black recesses and bright chrome.
+            auto light = [u,v](float cx, float cy, float w, float h) {
+                const float dx = (u-cx)/w, dy = (v-cy)/h;
+                const float f = 1.f/(1.f+dx*dx+dy*dy);
+                return f*f;
+            };
+            const float blue = light(83,202,140,178)+0.65f*light(584,317,85,169);
+            const float warm = light(477,295,80,103)+0.55f*light(462,138,65,63);
+            const float lamp = 175*light(460,132,2,2) + 95*light(460,132,9,8) + 48*light(460,132,36,1);
+            const float lens = 39*light(69,248,8,12) + 13*light(68,247,27,16);
+            const float lum = Lum(c);
+            const float gain = (1.58f-0.58f*Smooth(28,188,lum))*(1.f-0.67f*shade)*foot;
+            const float falloff = (1.f-shade)*std::min(1.f,lum/60.f);
+            const float cool = blue*falloff, amber = warm*falloff;
+            float lift[] = {-6*cool+55*amber+lamp, 23*cool+20*amber+0.55f*lamp+lens, 38*cool+0.23f*lamp+1.2f*lens};
+            if ( !baseLights )
+                lift[0] = lift[1] = lift[2] = 0.f;
+            for ( int q=0; q<3; ++q )
+            {
+                float value = (c[q]+(c[q]-lum)*0.14f-2.f)*gain+lift[q];
+                dst[q] = uint8_t(std::max(0.f,std::min(255.f,value+0.5f)));
+            }
+            dst[3] = 255;
+        }
+    }
+}
+
 // Compose into `out` (RGBA, 8 bit each, alpha 255). `modern` and `classic` are RGBA of the same size W x H
 // (W = 640 k). Rows may be padded (pitches in bytes).
+// Desktop only reads classic. On the panel layout continueRows chooses
+// the CONTINUE slots (ButtonYC) or the standard ones (ButtonY).
 inline void Compose(const uint8_t *modern, int mPitch, const uint8_t *classic, int cPitch, int W, int H,
-                    uint8_t *out, int oPitch)
+                    uint8_t *out, int oPitch, bool continueRows = false)
 {
+    if ( !kUsesPanel )
+        return Desktop(classic,cPitch,W,H,out,oPitch);
+
     const float k = (float)W / 640.f;
     auto M = [&](int x, int y) { return modern + (size_t)y * mPitch + (size_t)x * 4; };
     auto C = [&](int x, int y) { return classic + (size_t)y * cPitch + (size_t)x * 4; };
@@ -168,12 +329,14 @@ inline void Compose(const uint8_t *modern, int mPitch, const uint8_t *classic, i
         const float uy = (y + 0.5f) / k;
         // which slot strip (if any) this row is in, and the matching source row
         int srcRow = -1;
-        for ( int i = 0; i < kButtons; i++ )
+        const float stripH = SlotStripH(continueRows);
+        for ( int i = 0; i < (continueRows ? kButtonsC : kButtons); i++ )
         {
-            const float t = SlotTop(i);
-            if ( uy >= t && uy < t + kSlotH )
+            const float t = continueRows ? SlotTopC(i) : SlotTop(i);
+            if ( uy >= t && uy < t + stripH )
             {
-                srcRow = std::min(H - 1, std::max(0, (int)((kSlotSrcY + (uy - t)) * k)));
+                const float off = stripH < kSlotH ? (uy - t) * (kSlotH / stripH) : (uy - t);
+                srcRow = std::min(H - 1, std::max(0, (int)((kSlotSrcY + off) * k)));
                 break;
             }
         }
@@ -201,7 +364,9 @@ inline void Compose(const uint8_t *modern, int mPitch, const uint8_t *classic, i
                 const uint8_t *a = M(x, rowA), *b = M(x, rowB);
                 float g[3];
                 G(ux, uy, g);
-                const bool inSlotX = ux >= kSlotX0 && ux < kSlotX1;
+                // The desktop controls draw their own accent strip. Keep the
+                // baked cyan end cap from peeking out beside the live strip.
+                const bool inSlotX = ux >= (kSkirmishButton ? 213.f : kSlotX0) && ux < kSlotX1;
                 const uint8_t *sp = (srcRow >= 0 && inSlotX) ? M(x, srcRow) : nullptr;
                 for ( int q = 0; q < 3; q++ )
                 {
@@ -237,6 +402,79 @@ inline void Compose(const uint8_t *modern, int mPitch, const uint8_t *classic, i
             dp[3] = 255;
         }
     }
+}
+
+// ---- Desktop: which title paintings are composed, and from which file (src/system/gfx.cpp uiTitleDesktop) ----
+// The three title paintings the desktop composes (the base title and the expansion titles Ghorkov Ghorbg.iff and
+// Taerkasten TAERBG.IFF), by the content key of the original 640x480 painting (bitmap.cpp UiFileName: FNV-1a over the
+// converted pixel bytes); `canonical` gets the name of its pack files.
+// The key depends on the byte order of the converted pixels. A display that reports ARGB8888/RGB888 (macOS, and the
+// usual Windows and Linux desktops) stores B,G,R,A in memory: those are the pack names. A display that reports
+// ABGR8888/BGR888 (GLES, some X11 setups) stores R,G,B,A, which gives the second key of each painting; both name the
+// same pack files. Measured from the paintings the game dumps (UA_UI_DUMP=1), hashed in both orders.
+enum { TITLE_NONE = 0, TITLE_BASE, TITLE_EXPANSION };
+struct TitleKey { const char *key; const char *canonical; int kind; };
+static const TitleKey kTitleKeys[] = {
+    {"art_640x480_9782a39a.png", "art_640x480_9782a39a.png", TITLE_BASE},
+    {"art_640x480_5fa99291.png", "art_640x480_5fa99291.png", TITLE_EXPANSION},   // Ghorkov
+    {"art_640x480_ce3ff6e8.png", "art_640x480_ce3ff6e8.png", TITLE_EXPANSION},   // Taerkasten
+    {"art_640x480_14b79ebe.png", "art_640x480_9782a39a.png", TITLE_BASE},        // the same three, R,G,B,A order
+    {"art_640x480_2c673b8d.png", "art_640x480_5fa99291.png", TITLE_EXPANSION},
+    {"art_640x480_15f08ba8.png", "art_640x480_ce3ff6e8.png", TITLE_EXPANSION},
+};
+
+inline int TitleKind(const std::string &key, std::string *canonical = nullptr)
+{
+    for ( const TitleKey &t : kTitleKeys )
+        if ( key == t.key )
+        {
+            if ( canonical )
+                *canonical = t.canonical;
+            return t.kind;
+        }
+    return TITLE_NONE;
+}
+
+// The pack files a desktop title is composed from, best first, for a UI surface n times 640x480: the 4x painting
+// (ui-art4/) when the surface is 4x or more, then the 3x one (ui-art/). Each folder holds one density only. n = 1: none
+// (the original itself is composed, at 1x).
+struct Source { const char *dir; int density; };
+inline std::vector<Source> DesktopSources(int n)
+{
+    std::vector<Source> v;
+    if ( n >= 4 )
+        v.push_back(Source{"ui-art4/", 4});
+    if ( n >= 2 )
+        v.push_back(Source{"ui-art/", 3});
+    return v;
+}
+
+// A decoded painting (w x h) is usable from that folder: exactly its density times 640x480.
+inline bool SourceFits(const Source &s, int w, int h)
+{
+    return w == 640 * s.density && h == 480 * s.density;
+}
+
+// The source to compose from: the first of DesktopSources(n) that `decode` reads (decode(source, &w, &h): false = the
+// file is missing or does not decode) at its folder's density; -1 = none (then the original painting, enlarged to the
+// surface's density). A broken or wrong-sized 4x file never hides a good 3x one.
+template <class Decode>
+inline int PickSource(int n, Decode decode)
+{
+    const std::vector<Source> v = DesktopSources(n);
+    for ( size_t i = 0; i < v.size(); i++ )
+    {
+        int w = 0, h = 0;
+        if ( decode(v[i], &w, &h) && SourceFits(v[i], w, h) )
+            return (int)i;
+    }
+    return -1;
+}
+
+// The density the original is enlarged to when no pack painting is usable: the surface's, at most 6x.
+inline int OriginalDensity(int n)
+{
+    return std::max(1, std::min(n, 6));
 }
 
 } // namespace TitlePicture

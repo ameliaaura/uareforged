@@ -1,4 +1,5 @@
 #ifdef UA_VR_ENABLED
+#include "shared_play.h"
 #include "vr/vr.h"
 #endif
 #include <inttypes.h>
@@ -9,8 +10,11 @@
 #include <math.h>
 
 #include "yw.h"
+#include "blast_area.h"
+#include "kill_credit_hooks.h"
 #include "ypacar.h"
 #include "yw_net.h"
+#include "frame_rate.h"
 
 #include "log.h"
 
@@ -150,13 +154,13 @@ void NC_STACK_ypacar::DoKamikaze()
         }
     }
 
-    int v13 = v53 / World::CVSectorLength;
-
-    for (int i = 0; i < v13; i++)
+    // the units: every sector the blast can reach, in all directions, and in them every unit within the blast's
+    // radius that is not already dead (blast_area.h). The damage amount is as before.
+    // (a shared session's host: the blast is the kill of whoever drives the sled as it goes off; kill_credit_hooks.h)
+    const KillCredit::Origin blastOrigin = KillCredit::ShotOrigin(this, KillCredit::K_BLAST);
+    for ( const std::pair<int, int> &o : BlastArea::Offsets( BlastArea::SectorReach(v53, World::CVSectorLength) ) )
     {
-        int v59 = sqrt( POW2( i ) + POW2( v13 ) );
-
-        for (int j = 0; j <= v59; j++ )
+        const int i = o.first, j = o.second;
         {
             Common::Point pt = _cellId + Common::Point(i, j);
 
@@ -164,9 +168,8 @@ void NC_STACK_ypacar::DoKamikaze()
             {
                 for ( NC_STACK_ypabact* &v19 : _world->SectorAt(pt).unitsList )
                 {
-                    int v63 = 0;
-
-                    if ( v19 != this )
+                    if ( v19 != this && v19->_status != BACT_STATUS_DEAD
+                         && BlastArea::InRange( (_position - v19->_position).length(), v53 ) )
                     {
                         if ( v19->_bact_type != BACT_TYPES_MISSLE )
                         {
@@ -175,46 +178,24 @@ void NC_STACK_ypacar::DoKamikaze()
                             int v26 = exp(tmp.length() * -2.8 / World::CVSectorLength) * _carBlast;
                             int v67 = ((1.0 - (float)v19->_shield * 0.01) * (float)v26);
 
-                            v19->_energy -= v67;
-
-                            if ( _world->_isNetGame )
-                            {
-                                v63 = 1;
-
-                                uamessage_vhclEnergy veMsg;
-                                veMsg.msgID = UAMSG_VHCLENERGY;
-                                veMsg.tstamp = _world->_timeStamp;
-                                veMsg.owner = v19->_owner;
-                                veMsg.id = v19->_gid;
-                                veMsg.energy = -v67;
-
-                                _world->NetBroadcastMessage(&veMsg, sizeof(veMsg), true);
-                            }
+                            // the same damage, through the ordinary damage path with the sled as the killer: the kill
+                            // is credited, a station's death hands its sectors over (yparobo.cpp Die), and in versus
+                            // an opponent's unit is damaged on its own machine (the energy message carries the
+                            // killer), which then applies its death; own units are damaged here
+                            bact_arg84 hit;
+                            hit.energy = -v67;
+                            hit.unit = this;
+                            KillCredit::ShotScope shot(blastOrigin, v19);   // a shared session's host: the blast's credit
+                            v19->ModifyEnergy(&hit);
                         }
-
-                        if ( v19->_energy <= 0 || v19->_bact_type == BACT_TYPES_MISSLE )
+                        else
                         {
+                            // a missile in the blast is destroyed, as before
                             setState_msg arg78;
                             arg78.setFlags = 0;
                             arg78.unsetFlags = 0;
                             arg78.newStatus = BACT_STATUS_DEAD;
-
-                            if ( v19->_bact_type == BACT_TYPES_MISSLE )
-                                v19->SetState(&arg78);
-                            else
-                                v19->SetStateInternal(&arg78);
-
-                            if ( v19->_bact_type == BACT_TYPES_ROBO )
-                            {
-                                if ( !v63 )
-                                {
-                                    yw_arg177 arg177;
-                                    arg177.bact = v19;
-                                    arg177.field_4 = _owner;
-
-                                    _world->ypaworld_func177(&arg177);
-                                }
-                            }
+                            v19->SetState(&arg78);
                         }
                     }
                 }
@@ -435,7 +416,10 @@ void NC_STACK_ypacar::User_layer(update_msg *arg)
         {
             if ( _carKamikaze )
             {
-                DoKamikaze();
+                // a shared station's guest cannot blow up the car it drives (its death and the blast are the host's
+                // to decide; src/shared_play.h): the button does nothing there
+                if ( !SharedPlay::GuestDrives(this) )
+                    DoKamikaze();
             }
             else
             {
@@ -501,7 +485,14 @@ void NC_STACK_ypacar::User_layer(update_msg *arg)
             {
                 _thraction = 0;
 
-                if ( fabs(_fly_dir_length) >= 4.0 )
+                // high-rate rules: a frame brakes as much as its share of a 60 fps frame (FrameRate::HandbrakeDamp)
+                const float shortBrake = FrameRate::HandbrakeDamp(v78, arg->frameTime, _world->HighRate());
+
+                if ( fabs(_fly_dir_length) >= 4.0 && shortBrake > 0.0f )
+                {
+                    _fly_dir_length *= shortBrake;
+                }
+                else if ( fabs(_fly_dir_length) >= 4.0 )
                 {
                     float v75 = 1.0 - v78 * 4.0;
 
@@ -601,12 +592,14 @@ int NC_STACK_ypacar::AlignVehicleAI(float dtime, vec3d *pNormal)
     if ( vaxis.normalise() > 0.0 )
     {
         float v56 = clp_acos( _rotation.AxisY().dot( normal ) );
+        const float angleLeft = v56;
         float v45 = _maxrot * 2.0 * dtime;
 
         if ( v56 > v45 )
             v56 = v45;
 
-        if ( fabs(v56) < 0.01 )
+        // (at high frame rates the capped turn is always below 0.01: FrameRate::SlopeTurnKept)
+        if ( fabs(v56) < 0.01 && !FrameRate::SlopeTurnKept(angleLeft, _maxrot, 0.01f, _world->HighRate()) )
             v56 = 0.0;
 
         _rotation *= mat3x3::AxisAngle(vaxis, v56);
@@ -954,12 +947,13 @@ int NC_STACK_ypacar::AlignVehicleUser(float dtime, const vec3d &oldDir)
         if ( vaxis.normalise() > 0.0 )
         {
             float angle = clp_acos( _rotation.AxisY().dot( tmp3 ) );
+            const float angleLeft = angle;
             float maxrot = _maxrot * 2.0 * dtime;
 
             if ( angle > maxrot )
                 angle = maxrot;
 
-            if ( fabs(angle) > v173 )
+            if ( fabs(angle) > v173 || FrameRate::SlopeTurnKept(angleLeft, _maxrot, v173, _world->HighRate()) )
                 _rotation *= mat3x3::AxisAngle(vaxis, angle);
         }
     }

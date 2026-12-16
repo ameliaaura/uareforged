@@ -146,7 +146,7 @@ void ypaworld_func2__sub0__sub1(NC_STACK_ypaworld *yw, NC_STACK_ypabact *bact1, 
 void create_squad_man(NC_STACK_ypaworld *yw);
 void sb_0x4d7c08__sub0(NC_STACK_ypaworld *yw);
 
-void draw_tooltip(NC_STACK_ypaworld *yw);
+void draw_tooltip(NC_STACK_ypaworld *yw, bool keyboardHint = false);
 void yw_DrawSaveNotice(NC_STACK_ypaworld *yw);
 
 void sub_4C40AC(NC_STACK_ypaworld *yw);
@@ -162,6 +162,8 @@ public:
     int field_2B4;
     int field_2B8;
     NC_STACK_ypabact *field_2BC;
+    uint32_t dragSquadCmd = 0; // the dragged unit's squad (command id) and the unit itself (id): squad_index.h
+    uint32_t dragGid = 0;
     int16_t field_2C0;
     int16_t field_2C2;
     int16_t field_2C4;

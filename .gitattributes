@@ -1,0 +1,3 @@
+# third-party source and licence texts kept exactly as released upstream: no whitespace checks there
+src/third_party/** -whitespace
+packaging/windows/licenses/** -whitespace

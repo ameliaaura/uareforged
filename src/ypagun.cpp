@@ -7,8 +7,10 @@
 #include <string.h>
 #include <math.h>
 #include "yw.h"
+#include "skirmish.h"
 #include "ypagun.h"
 #include "yparobo.h"
+#include "frame_rate.h"
 
 size_t NC_STACK_ypagun::Init(IDVList &stak)
 {
@@ -195,6 +197,19 @@ void NC_STACK_ypagun::AI_layer3(update_msg *arg)
             break;
         }
 
+        // the target may have become an ally's (a sector and its guns changed hands): dropped, never fired at
+        if ( Relations::Allied(_owner, _secndT.pbact->_owner) )
+        {
+#ifdef UA_TEST_HOOKS
+            Skirmish::NoteDropped("a gun's target became an ally's");
+#endif
+            setTarget_msg arg67;
+            arg67.tgt_type = BACT_TGT_TYPE_NONE;
+            arg67.priority = 1;
+            SetTarget(&arg67);
+            break;
+        }
+
         vec3d vTgt = _secndT.pbact->_position - _position;
 
         float dist = vTgt.length();
@@ -254,6 +269,7 @@ void NC_STACK_ypagun::AI_layer3(update_msg *arg)
         }
 
         float MaxRot = _maxrot * fTime;
+        const float xzLeft = xz_delta;
 
         if ( xz_delta >= 0.0 )
         {
@@ -266,7 +282,9 @@ void NC_STACK_ypagun::AI_layer3(update_msg *arg)
                 xz_delta = -MaxRot;
         }
 
-        if ( fabs(xz_delta) > 0.001 )
+        // (at high frame rates the capped turn of a slow gun is always below 0.001: FrameRate::CappedTurnKept,
+        // high-rate rules only)
+        if ( fabs(xz_delta) > 0.001 || FrameRate::CappedTurnKept(xzLeft, _maxrot, 0.001f, _world->HighRate()) )
             _rotation *= mat3x3(_gunRott, xz_delta);
 
         vec3d invRed = -_gunRott;
@@ -282,13 +300,14 @@ void NC_STACK_ypagun::AI_layer3(update_msg *arg)
             y_want = -_gunMaxDown;
 
         float y_delta = y_want - y_angle;
+        const float yLeft = y_delta;
 
         if ( y_delta > MaxRot )
             y_delta = MaxRot;
         else if ( y_delta < -MaxRot )
             y_delta = -MaxRot;
 
-        if ( fabs(y_delta) > 0.001 )
+        if ( fabs(y_delta) > 0.001 || FrameRate::CappedTurnKept(yLeft, _maxrot, 0.001f, _world->HighRate()) )
             _rotation = mat3x3::RotateX(y_delta * 0.3) * _rotation;
 
         bact_arg75 arg75;
@@ -442,7 +461,8 @@ void NC_STACK_ypagun::User_layer(update_msg *arg)
 
             float yRot = arg->inpt->Sliders[0] * _maxrot * fTime;
 
-            if ( fabs( yRot ) > 0.001 )
+            // (the 0.001 minimum is judged per 60 fps frame: FrameRate::RateTurnKept)
+            if ( FrameRate::RateTurnKept(yRot, fTime, 0.001, _world->HighRate()) )
             {
                 vec3d tmp = _gunRott * _gunBasis;
 
@@ -462,7 +482,7 @@ void NC_STACK_ypagun::User_layer(update_msg *arg)
 
             float xRot = arg->inpt->Sliders[1] * _maxrot * fTime;
 
-            if ( fabs(xRot) > 0.001 )
+            if ( FrameRate::RateTurnKept(xRot, fTime, 0.001, _world->HighRate()) )
             {
                 vec3d tmp = -_gunRott;
                 float xAngle = clp_asin( tmp.dot( _rotation.AxisZ() ) );
@@ -489,6 +509,10 @@ void NC_STACK_ypagun::User_layer(update_msg *arg)
 
 void NC_STACK_ypagun::FightWithBact(bact_arg75 *arg)
 {
+#ifdef UA_TEST_HOOKS
+    if ( arg->target.pbact && Relations::Allied(_owner, arg->target.pbact->_owner) )
+        Skirmish::NoteForbidden(Skirmish::F_GUN_FIRE, this, arg->target.pbact->_owner);
+#endif
     vec3d vTgt = arg->target.pbact->_position - _position;
 
     float dist = vTgt.length();
@@ -498,7 +522,10 @@ void NC_STACK_ypagun::FightWithBact(bact_arg75 *arg)
 
     vTgt /= dist;
 
-    if ( dist <= 2400.0 && vTgt.dot( _rotation.AxisZ() ) >= 0.95 )
+    // a machine gun does not fire at a target behind scenery on its shot line (mg_sight.h); other weapons unchanged
+    const bool inArc = dist <= 2400.0 && vTgt.dot( _rotation.AxisZ() ) >= 0.95;
+    const bool mgCovered = inArc && _gunType == GUN_TYPE_PROTO && MinigunTargetCovered(arg->target.pbact);
+    if ( inArc && !mgCovered )
     {
         if ( _gunType == GUN_TYPE_REAL )
         {
@@ -510,6 +537,7 @@ void NC_STACK_ypagun::FightWithBact(bact_arg75 *arg)
             arg79.weapon = _weapon;
             arg79.g_time = arg->g_time;
             arg79.flags = (!getBACT_inputting() ? 4 : 0);
+            arg79.coopLof = arg->target.pbact;   // (a co-op host's enemy gun: not into cover, src/coop_difficulty_game.h)
 
             if ( LaunchMissile(&arg79) )
             {
@@ -640,6 +668,7 @@ void NC_STACK_ypagun::Renew()
 
     _gunFlags = 0;
     _gunDownTime = 0;
+    _roboMount = -1;   // (a recycled gun is no station's until a station places it)
 
     setBACT_extraViewer(true);
 

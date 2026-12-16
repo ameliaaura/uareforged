@@ -69,6 +69,10 @@ struct ResBitmap
     SDL_Surface *uiArt = NULL;
     int8_t uiArtScale = 0;
     bool uiArtTried = false;
+    bool uiTitle1xTried = false;   // a 1x UI surface: whether this is a title painting to compose at 1x (gfx.cpp uiArtFor)
+    // uiArt is the composed Reforged title picture (src/title_picture.h), with the CONTINUE slots or the eight
+    bool uiTitle = false;
+    bool uiTitleRows = false;
     // UI graphics: a region MASK (8-bit, campaign map) replicated uiMaskScale times
     // (nearest), so BlitScaleMasked can cut a k x picture twin by the same ids.
     SDL_Surface *uiMaskK = NULL;
@@ -155,6 +159,10 @@ struct windd_arg256
 
 namespace GFX
 {
+// The display mode file (env/vid.def) is not written while this is on: a co-op guest's mission and a practice replay
+// change the mode as any mission does, but the file stays this computer's own (src/coop_page.h)
+void KeepModeFile(bool keep);
+bool ModeFileKept();
 
 #ifndef GFXSHORTINDEX    
     
@@ -190,7 +198,7 @@ enum RFLAGS
     RFLAGS_VR_NOCLIP = (1 << 15), // VR: not cut by the diorama slab clip (a unit in the hand)
     RFLAGS_FX_ALPHA  =      (1 << 11), // reforge fx (UA_FX pack): alpha-blended sprite, only set by reforge_fx
     RFLAGS_SHADOW_HOST =    (1 << 12), // reforge shadows: host station / its guns = lighter caster; only set when shadows are on
-    RFLAGS_NO_GLOW   =      (1 << 13), // reforge GLOW: never a bloom source (HD rotor blur cards, obj3d / rotor_disc.h)
+    RFLAGS_NO_GLOW   =      (1 << 13), // reforge GLOW: never a bloom source (HD rotor / prop blur cards, obj3d / rotor_disc.h)
 };    
 
 struct __attribute__((packed)) TGLColor
@@ -533,6 +541,7 @@ struct ScreenFont
     int hiHeight = 0;       // pt size ttfFontHi was opened at (0 = not open)
 
     std::list<ScreenText *> entries;
+    std::vector<ScreenText *> spare;   // drawn records kept for the next texts (no allocation per text in a steady frame)
 };
     
 struct GfxMode
@@ -619,6 +628,8 @@ public:
     static uint32_t FpsMaxTicks;
     static uint32_t FpsMaxHz;          // desktop: the cap in frames per second (0 = uncapped)
     static bool FpsCapFollowsDisplay;  // desktop: the cap is the display's refresh rate
+    static uint32_t FpsScreenHz;       // desktop: the window's display refresh rate (0 = unknown)
+    uint32_t PacedHz() const;          // the rate the cap or the synced screen holds frames to (0 = none)
     void DisplayChanged();             // desktop: the window moved to another display
 
 protected:
@@ -648,6 +659,7 @@ public:
     bool _bdTexOfGone = false;         // the fill was built from a picture freed since
     int _bdKeyW = 0, _bdKeyH = 0, _bdKeyBox = 0;   // the screen size and box the fill was shaded for
     bool _bdLogged = false;
+    bool _bdDrawn = false;             // drawn in this frame already (BeginFrame clears it): never over what came after
 
     // Hi-res UI text layer (see gfx.cpp for the full rationale).
     void RecreateTextSurface();
@@ -758,6 +770,7 @@ public:
     void RebuildModeList();            // for the window's current display
     bool ModeListStale();              // the window's display / pixel scale changed since the build
     void SetLayoutPhase(bool mission); // shell (false) / mission (true), on every transition
+    bool LayoutMission() const { return _layoutMission; }
     uint32_t ModeListGeneration() const { return _modeListGen; }
     // Choosing the native entry needs the screen's real pixels from the next start
     // (DisplayModes::NativeNeedsPixels for the list's last build).
@@ -1025,7 +1038,12 @@ public:
     float GetProjectionNear() const { return _frustumNear; }; 
     float GetProjectionFar() const { return _frustumFar; }; 
     // width in logical pixels of a button / menu caption as it is drawn (the TTF menu font); -1 = no TTF font
-    int TextWidth(const std::string &text);
+    int TextWidth(const std::string &text);   // (glyph fallback aware)
+    // Glyph fallback for a text the UI font cannot draw (a player's callsign in Cyrillic or Japanese while the
+    // interface font is Latin-only): such a text, and only such a text, is measured and drawn with the first bundled
+    // face that has all its characters: Liberation Sans (the engine's alias for Arial: Latin, Cyrillic, Greek), else
+    // Textar (its alias for the Japanese 1998 font). A text the UI font can draw takes the unchanged path.
+    bool TextNeedsFallback(const std::string &text);
     
 protected:
     void initPolyEngine();
@@ -1034,6 +1052,10 @@ protected:
     void DrawScreenText();
     void AddScreenText(const std::string &string, int p1, int p2, int p3, int p4, int flag);
     void DrawTextEntry(const ScreenText *txt);
+    void DrawTextEntryFont(const ScreenText *txt);
+    int FallbackFor(const std::string &text);   // the fallback face for a text (-1: the UI font draws it)
+    bool EnsureFallbackFont(int i);
+    void ReleaseFallbackFont();
 
     
     void win3d_func274__sub0(FSMgr::FileHandle *fil);
@@ -1465,6 +1487,12 @@ public:
     int _sceneBeginned;
 
     ScreenFont _font;
+    std::list<ScreenText *> _fontNodes;   // list nodes of drawn texts, taken again by the next texts (DrawScreenText)
+    std::string _textRecord;              // a text command's bytes as it is read (kept between commands)
+    // the glyph fallback faces (TextNeedsFallback): [0] Liberation Sans, [1] Textar
+    TTF_Font *_fbFont[2] = {NULL, NULL}, *_fbFontHi[2] = {NULL, NULL};
+    int _fbHeight[2] = {0, 0}, _fbHiHeight[2] = {0, 0};
+    bool _fbMissing[2] = {false, false};   // that face could not be opened at that height
 
     float _corrW, _corrIW;
     float _corrH, _corrIH;
@@ -1472,6 +1500,7 @@ public:
     
     bool _glext = false;
     bool _vbo = false;
+    bool _texEnv = true;       // the context has a texture environment (not a core or forward-compatible profile)
     
     // Display class
     SDL_Color _field_4 = {0}; // Color?

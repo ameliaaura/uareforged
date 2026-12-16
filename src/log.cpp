@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include "log.h"
+#include "log_cap.h"
 #include "system/fsmgr.h"
 #include "utils.h"
 
@@ -15,14 +16,40 @@ void ypa_log__ypa_general_log()
     }
 }
 
+// The whole of env/ypa_log.txt (general lines and the network's below) takes at most 64 MB in one run: past it one line
+// says so and nothing more is written (src/log_cap.h: sticky, the line that says so inside the cap)
+static LogCap s_logCap(64 * 1024 * 1024, 128);
+
+// a line of `n` bytes may still be written (false: the cap is reached; the line that says so was written once)
+static bool LogRoom(FSMgr::FileHandle *f, size_t n)
+{
+    switch ( s_logCap.Take(n) )
+    {
+    case LogCap::WRITE: return true;
+    case LogCap::MARK: f->printf("[the log reached %u MB in this run: nothing more is written to it]\n", (unsigned)(s_logCap.max >> 20)); break;
+    case LogCap::DROP: break;
+    }
+    return false;
+}
+
 void ypa_log_out(const char *format, ...)
 {
-    va_list va;
+    if ( s_logCap.full )
+        return;
+    va_list va, vb;
     va_start(va, format);
+    va_copy(vb, va);
+    char probe[1];
+    const int need = vsnprintf(probe, sizeof(probe), format, vb);
+    va_end(vb);
     FSMgr::FileHandle *f = FSMgr::iDir::openFileAlloc("env/ypa_log.txt", "a");
     if ( f )
     {
-        f->vprintf(format, va);
+        if ( LogRoom(f, need > 0 ? (size_t)need : 0) )
+        {
+            const int n = f->vprintf(format, va);
+            s_logCap.Wrote(n > 0 ? (size_t)n : 0);
+        }
         delete f;
     }
     va_end(va);
@@ -62,15 +89,38 @@ void init_dinputlog()
 }
 
 
+// The network log (env/ypa_log.txt) takes at most kNetLogMax bytes in one run: lines past that are dropped, after one
+// line that says so (network input must never be able to fill the disk). Its lines that network input can cause are
+// also rate-limited where they are written (src/net_ratelimit.h LogLine).
+static const size_t kNetLogMax = 16 * 1024 * 1024;
+static size_t s_netLogBytes = 0;
+
 void log_netlog(const char *format, ...)
 {
-    va_list va;
+    if ( s_netLogBytes >= kNetLogMax || s_logCap.full )
+        return;
+
+    va_list va, vb;
     va_start(va, format);
+    va_copy(vb, va);
+    char probe[1];
+    const int need = vsnprintf(probe, sizeof(probe), format, vb);
+    va_end(vb);
     FSMgr::FileHandle *f = FSMgr::iDir::openFileAlloc("env/ypa_log.txt", "a");
+    if ( f && !LogRoom(f, 8 + (need > 0 ? (size_t)need : 0)) )
+    {
+        delete f;
+        f = nullptr;
+    }
     if ( f )
     {
         f->printf("netlog: ");
-        f->vprintf(format, va);
+        const int n = f->vprintf(format, va);
+        s_netLogBytes += 8 + (n > 0 ? (size_t)n : 0);
+        s_logCap.Wrote(8 + (n > 0 ? (size_t)n : 0));
+        if ( s_netLogBytes >= kNetLogMax )
+            f->printf("netlog: [the network log reached %u MB in this run: nothing more is written to it]\n",
+                      (unsigned)(kNetLogMax >> 20));
         delete f;
     }
     va_end(va);

@@ -115,8 +115,11 @@ void NC_STACK_ypaufo::AI_layer3(update_msg *arg)
                 _ufoBoost = _mass * 9.80665;
                 _thraction = _force;
 
+                // A stuck UFO's recovery (FlyerUnstick) steers it with its own state: the ordinary flags and angle
+                // below are neither read nor written while it does, so each side finds its state as it left it.
+                const bool rec = UnstickUfoStep(arg->frameTime);
 
-                if ( _ufoFlags & 1 )
+                if ( !rec && (_ufoFlags & 1) )
                 {
                     _thraction = 0;
 
@@ -207,7 +210,11 @@ void NC_STACK_ypaufo::AI_layer3(update_msg *arg)
                     Recoil(&arg88);
                 }
 
-                if ( _ufoFlags & 1 )
+                if ( rec )
+                {
+                    // the recovery steers: no ordinary stop, turn, climb or sink decisions this frame
+                }
+                else if ( _ufoFlags & 1 )
                 {
                     if ( _ufoFlags & 6 )
                     {
@@ -953,6 +960,70 @@ void NC_STACK_ypaufo::setBACT_inputting(bool inpt)
     if ( !inpt )
         _rotation = mat3x3::Ident();
 
+}
+
+// How far the UFO faces away from its objective (radians, 0..pi).
+float NC_STACK_ypaufo::UnstickHeadingError(float gx, float gz) const
+{
+    vec2d tgt2d(gx - _position.x, gz - _position.z);
+    vec2d axsz = _rotation.AxisZ().XZ();
+    const float lt = tgt2d.length(), la = axsz.length();
+    if ( !isnormal(lt) || !isnormal(la) )
+        return 0.0;
+    return clp_acos(tgt2d.dot(axsz) / lt / la);
+}
+
+// A stuck UFO turns to face its objective (NC_STACK_ypabact::FlyerUnstick): the signed angle, kept in the
+// recovery's own field, never in the ordinary turn's flags and angle.
+void NC_STACK_ypaufo::UnstickTurnToGoal(float gx, float gz)
+{
+    vec2d tgt2d(gx - _position.x, gz - _position.z);
+    vec2d axsz = _rotation.AxisZ().XZ();
+    float turn = UnstickHeadingError(gx, gz);
+    if ( axsz.cross(tgt2d) < 0.0 )
+        turn = -turn;
+    _unstickTurn = turn;
+}
+
+// One frame of a stuck UFO's recovery, if one runs and still applies (checked here, where it is applied): stop
+// and climb (the climb boost is set at once: a UFO pressed against a wall never slows below the stop speed,
+// each bounce speeds a slow unit up again), or stop and turn by the recovery's own angle at the ordinary turn
+// rate. Returns false when no recovery steers this frame.
+bool NC_STACK_ypaufo::UnstickUfoStep(int frameTime)
+{
+    if ( !_unstickMode )
+        return false;
+    if ( !UnstickValid() )
+    {
+        CancelUnstick();
+        return false;
+    }
+
+    const float dt = frameTime / 1000.0;
+    _thraction = 0;
+    const bool moving = fabs(_fly_dir_length * _fly_dir.x) >= 0.1 || fabs(_fly_dir_length * _fly_dir.z) >= 0.1;
+    if ( moving )
+        _fly_dir_length *= FrameRate::Damp(0.8, frameTime); // the ordinary stop: 0.8 per 60 fps frame
+
+    if ( _unstickMode == 1 )
+    {
+        if ( !UnstickClimb() )
+            return _unstickMode != 0; // the climb ended (a turn may follow: steered from the next frame)
+        _ufoBoost = _mass * 4.0 * 9.80665;
+        return true;
+    }
+
+    // mode 2: the turn, once stopped
+    _ufoBoost = _mass * 9.80665; // hover
+    if ( !moving )
+    {
+        float step = 0.0;
+        const bool done = FlyerStuck::TurnStep(_unstickTurn, _maxrot * dt, &step);
+        _rotation = mat3x3::RotateY(step) * _rotation;
+        if ( done )
+            EndUnstick();
+    }
+    return true;
 }
 
 void NC_STACK_ypaufo::setUFO_togo(int tog)

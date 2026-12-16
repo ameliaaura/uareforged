@@ -1,3 +1,5 @@
+#include "return_links.h"
+#include "flyer_recovery.h"
 #include "key_layout.h"
 #include "keys_ask.h"
 #include "keys_answer.h"
@@ -24,9 +26,20 @@ static int s_vrCockpitOnEntry = -1; // cockpit setting, restored by Cancel
 #include "stick_page.h"
 #endif
 #include "cinema_page.h"
+#include "skirmish_page.h"
+#include "coop_page.h"
+#include "meet_code.h"
+#include "join_link.h"
+#include "coop_save_net.h"
+#include "coop_map.h"
+#include "kill_credit_hooks.h"
+#include "coop_flow.h"
 #include "winp.h"
+#include "fresh_press.h"
 #include "look_switch.h"
 #include "newcomer.h"
+#include "coop_prefs.h"
+#include "station_turn_game.h"
 #include "pad_remap.h"
 #include "reforge.h"
 #include "font.h"
@@ -34,6 +47,8 @@ static int s_vrCockpitOnEntry = -1; // cockpit setting, restored by Cancel
 
 #include "yw_net.h"
 #include "windp.h"
+#include "net_join.h"
+#include "join_target.h"
 
 #include <math.h>
 
@@ -54,6 +69,7 @@ static int s_vrCockpitOnEntry = -1; // cockpit setting, restored by Cancel
 #include "save_import.h"
 #include "system/atmos.h"
 #include "options_layout.h"
+#include "options_pages.h"
 #include "screen_sync.h"
 #include "frame_limit.h"
 #include "background_mode.h"
@@ -66,6 +82,9 @@ static int s_vrCockpitOnEntry = -1; // cockpit setting, restored by Cancel
 bool yw_ShowFps();               // Options > Show frame rate (yw_game_ui.cpp)
 void yw_SetShowFps(bool on);
 #include "aituning.h"
+#include "continue_logic.h"
+#include "campaign_ui.h"
+#include "newcomer_logic.h"
 #if defined(_WIN32)
 #include <direct.h>
 #else
@@ -220,8 +239,8 @@ void sb_0x4eb94c(NC_STACK_ypaworld *yw, TBriefengScreen *brf, TInputState *struc
         pos.x = (brf->ViewingObjectRect.right + brf->ViewingObjectRect.left) / 2.0;
         pos.y = (brf->ViewingObjectRect.bottom + brf->ViewingObjectRect.top) / 2.0;
 
-        float v16;
-        float v17;
+        float v16 = 9600.0; // the sector's distances, also for any other kind of object (not drawn)
+        float v17 = 3600.0;
         float v18;
         int rot;
 
@@ -290,6 +309,17 @@ void ypaworld_func158__DrawVehicle(NC_STACK_ypaworld *yw, TBriefengScreen *brf, 
 }
 
 
+
+// The first-start preview describes the proposed Modern layout. The settings
+// page describes the keys currently shown, including any edits in progress.
+static std::string yw_KeyActionTitle(const UserData *u, int row, bool modernHeli)
+{
+    if ( modernHeli && row == World::INPUT_BIND_FLY_SPEED )
+        return Locale::Text::Advanced(Locale::ADV_HELI_TILT);
+    if ( modernHeli && row == World::INPUT_BIND_GUN_HEIGHT )
+        return Locale::Text::Advanced(Locale::ADV_HELI_LIFT);
+    return u->InputConfigTitle[row];
+}
 
 void yw_draw_input_list(NC_STACK_ypaworld *yw, UserData *usr)
 {
@@ -363,7 +393,7 @@ void yw_draw_input_list(NC_STACK_ypaworld *yw, UserData *usr)
                     v19 = Locale::Text::Dialogs(Locale::DLG_I_UNK);
             }
 
-            a1a[0].txt = usr->InputConfigTitle[v24];
+            a1a[0].txt = yw_KeyActionTitle(usr, v24, usr->ModernHelicopterKeys());
             a1a[0].width = v34 * 0.68;
             a1a[0].fontID = v32;
             a1a[0].spaceChar = v33;
@@ -883,6 +913,7 @@ void  UserData::sb_0x46ca74()
 
     diskScreenMode = 0;
     UserName = userNameDir;
+    KeepStartDefault = false; // the player chose a profile: it may become the default again
 
     disk_button->HideScreen();
 
@@ -977,6 +1008,7 @@ void UserData::sb_0x46cdf8()
         }
 
         UserName = userNameDir;
+        KeepStartDefault = false; // the player chose a profile: it may become the default again
         disk_listvw.numEntries++;
         diskListActiveElement = disk_listvw.numEntries;
     }
@@ -1389,6 +1421,22 @@ void UserData::sb_0x46aa8c()
         yw_SetShowFps(confShowFps);   // Show frame rate: shown from the next mission frame, no restart
     if ( _settingsChangeOptions & 0x100000 )
         Newcomer::SetTipsOn(p_YW, confTips); // Beginner tips: this profile, from the next mission
+    if ( _settingsChangeOptions & 0x200000 )
+    {   // Help stuck aircraft: from the next mission, saved with the profile (src/flyer_recovery.h)
+        FlyerRecovery::SetChoice(confFlyerRecovery);
+        printf("options: stuck aircraft recovery %s\n", FlyerRecovery::Key(confFlyerRecovery));
+    }
+    if ( _settingsChangeOptions & 0x400000 )
+    {   // co-op display choices: at once, saved with the profile (src/coop_prefs.h)
+        CoopPrefs::Current() = confCoop;
+        printf("options: co-op awards %s, hide invite codes %s, player colours %s, show pings %s\n", CoopPrefs::OnOff(confCoop.awards),
+               CoopPrefs::OnOff(confCoop.hideCodes), CoopPrefs::ColoursKey(confCoop.seatColours), CoopPrefs::OnOff(confCoop.pings));
+    }
+    if ( _settingsChangeOptions & 0x800000 )
+    {   // Turn the Host Station: at once, saved with the profile (src/station_turn_game.h)
+        StationTurnGame::g_solo = confStationTurning;
+        printf("options: station turning %s\n", confStationTurning ? "on" : "off");
+    }
 
     if ( _settingsChangeOptions & 0x40000 )
     {
@@ -1627,6 +1675,59 @@ static void yw_ShowNewcomerCard(UserData *u)
     Newcomer::TitleCardShown(u->p_YW);
 }
 static bool s_newcomerChecked = false;   // the title card was considered on this title visit
+static bool s_joinLinkVisit = false;     // a join link's question was shown on this title visit (no training card)
+
+// "Join this game?": the game was started by a join link (src/join_link.h, src/title_boxes.h); JOIN opens Join a friend
+// with the link's invite filled in (src/join_offer.h: the link comes first), BACK / Esc drops the link
+// A join link across RESTART NOW (src/join_link.h): the old start leaves a note when its link was answered; the new
+// start reads it once, before the title's boxes (the launchers start the engine again with the original arguments)
+static const char *kJoinLinkNote = "env:joinlink_restart.txt";
+
+void yw_JoinLinkNoteRestart()
+{
+    const std::string note = JoinLink::RestartNote((unsigned long)time(nullptr));
+    if ( note.empty() )
+        return;
+    if ( uaReplaceFile(kJoinLinkNote, note) )
+        printf("[JOINLINK] restart: the link was answered; the new start will not ask again\n");
+    else
+        printf("[JOINLINK] restart: could not leave the note (a launcher may ask again)\n");
+}
+
+static void yw_JoinLinkReadNote()
+{
+    std::string note;
+    {
+        FSMgr::FileHandle f = uaOpenFile(kJoinLinkNote, "rb");
+        if ( !f.OK() )
+            return;
+        char buf[512];
+        const size_t n = f.read(buf, sizeof(buf));
+        note.assign(buf, n);
+    }
+    uaDeleteFile(kJoinLinkNote);   // read once
+    if ( JoinLink::DropAfterRestart(note, (unsigned long)time(nullptr)) )
+        printf("[JOINLINK] the link was answered before the restart: dropped, the title does not ask again\n");
+}
+
+static FreshPress s_joinLinkFresh;   // only a fresh press after "Join this game?" showed answers it (src/fresh_press.h)
+static uint32_t s_joinLinkFrame = 0;
+
+static void yw_ShowJoinLinkBox(UserData *u)
+{
+    yw_HideTitleForBox(u);
+    u->ShowConfirmDialog(ConfirmBox::JOIN_LINK, Locale::Text::Advanced(Locale::ADV_JL_TITLE), Locale::Text::Advanced(Locale::ADV_JL_LINE), 0);
+    yw_ConfirmButtons(u->p_YW, u->confirm_button, "> " + Locale::Text::Advanced(Locale::ADV_JL_JOIN) + " <", 1300,
+                      Locale::Text::Advanced(Locale::ADV_JL_BACK), 1301);
+    s_joinLinkVisit = true;
+    NC_STACK_winp::TakePadPresses();   // only controller presses made while the question is up answer it
+    s_joinLinkFrame = 0;
+    s_joinLinkFresh.Changed(0);
+    printf("[JOINLINK] the title asks: join this game?\n");
+#ifdef UA_TEST_HOOKS
+    Newcomer::RequestShotFor("joinlink_question");
+#endif
+}
 
 // "640 x 480" as the Options list writes it
 static std::string yw_SizeText(const Common::Point &p)
@@ -1864,22 +1965,88 @@ void UserData::ShowResFitPrompt()
 
 void UserData::sub_46DC1C()
 {
+    // closed to new players BEFORE the start is announced: nobody can be let in too late for it
+    int closed = NC_STACK_windp::LOCK_STARTED;
+    p_YW->_netDriver->LockSession(&closed);
+
+    // (a shared station: what is checked is the connections that are there NOW, for this level; otherwise the
+    // session opens again and the caller tries again: the automatic start, or the player's START)
+    if ( g_netShared.Host() )
+    {
+        std::string waiting;
+        std::set<uint64_t> checked;   // the start's set (GO / Restart): only its seats are checked
+        for ( const NetSeats::Binding &b : g_netShared.startSet )
+            checked.insert(b.conn);
+        if ( !yw_NetSharedDataConfirmed(p_YW, &waiting, g_netShared.startSet.empty() ? nullptr : &checked) )
+        {
+            int open = NC_STACK_windp::LOCK_OPEN;
+            p_YW->_netDriver->LockSession(&open);
+            fmt::printf("[SHARED] start held: the mission data of %s is not confirmed yet\n", waiting);
+            return;
+        }
+    }
+
     uamessage_load lvlMsg;
     lvlMsg.msgID = UAMSG_LOAD;
     lvlMsg.owner = 0;
     lvlMsg.level = netLevelID;
+    if ( g_netShared.Host() )
+    {
+        // a shared station: this start's id, made now and named in the start message (header count field, unused by
+        // the start message): every loaded receipt, BEGIN, END and co-op message of this start carries it, and its low
+        // byte goes on every shared message, so nothing of an earlier start of the same level is taken for this one
+        g_netShared.startId = CoopFlow::MakeStartId(g_netShared.startId, SDL_GetTicks() * 2654435761u ^ (uint32_t)netLevelID << 20);
+        lvlMsg.msgCnt = g_netShared.startId;
+        fmt::printf("[SHARED] host: start %08x (serial %u, tag %d) for level %d\n", g_netShared.startId,
+                    CoopFlow::StartSerial(g_netShared.startId), (int)CoopFlow::StartTag(g_netShared.startId), netLevelID);
+    }
+#ifdef UA_TEST_HOOKS
+    // UA_TEST_SHARED_LOADLVL=<level>: the start names another mission than the one agreed (a guest must refuse it)
+    if ( const char *ll = getenv("UA_TEST_SHARED_LOADLVL") )
+    {
+        lvlMsg.level = atoi(ll);
+        fmt::printf("[NET-TEST] the start names level %d instead of %d\n", (int)lvlMsg.level, netLevelID);
+    }
+#endif
 
-    p_YW->NetBroadcastMessage(&lvlMsg, sizeof(lvlMsg), true);
+    // a resume of the host's saved co-op game: the host starts alone, its guests get their start as friends joining the
+    // running mission (src/coop_save_net.h); no start goes to anyone now
+    if ( !CoopSaveNet::HostStartsAlone() )
+        p_YW->NetBroadcastMessage(&lvlMsg, sizeof(lvlMsg), true);
+    else
+        fmt::printf("[SHARED] host: start %08x resumes a saved game: the host starts alone, its guests follow\n", lvlMsg.msgCnt);
 
+#ifdef UA_TEST_HOOKS
+    // UA_TEST_SHARED_BADCELL on a shared host: a sector snapshot and a building's completion right behind the start,
+    // before any guest has the map (each guest must drop them, not crash)
+    if ( g_netShared.Host() && getenv("UA_TEST_SHARED_BADCELL") )
+    {
+        uamessage_sharedCells m;
+        m.msgID = UAMSG_SHAREDCELLS;
+        m.owner = 1;
+        m.level = netLevelID;
+        m.count = 1;
+        m.cells[0].index = 3;
+        m.cells[0].health[4] = 200;
+        p_YW->NetBroadcastMessage(&m, sizeof(m), true);
+        uamessage_shared b;
+        b.msgID = UAMSG_SHARED;
+        b.owner = 1;
+        b.kind = uamessage_shared::KIND_BUILT;
+        b.level = netLevelID;
+        b.value[0] = 2;
+        b.value[1] = 2;
+        p_YW->NetBroadcastMessage(&b, sizeof(b), true);
+        fmt::printf("[NET-TEST] host sent a sector snapshot and a building completion behind the start\n");
+    }
+#endif
     p_YW->_netDriver->FlushBroadcastBuffer();
 
+    CoopPage::Versus::Stop();
     envAction.action = EnvAction::ACTION_NETPLAY;
     envAction.params[0] = netLevelID;
     network_listvw.firstShownEntries = 0;
     envAction.params[1] = netLevelID;
-
-    int v12 = 1;
-    p_YW->_netDriver->LockSession(&v12);
 
     yw_NetPrintStartInfo();
 }
@@ -1897,8 +2064,25 @@ int UserData::ypaworld_func158__sub0__sub7()
 
 
 
+std::string OptionsRowText(const OptionsPages::Text &t);
+
 void UserData::ShowToolTip(int id)
 {
+    // the Options pages' newer buttons and rows (SOUND, GAME, their Back, the rows built from the row table): the
+    // row's own hint on hover too, as the keys' focus shows it
+    if ( EnvMode == ENVMODE_SETTINGS )
+    {
+        const OptionsPages::Row *row = OptionsPages::ByButton(id);
+        if ( row && ((row->flags & OptionsPages::ROW_BUILT) || ((row->kind == OptionsPages::KIND_PAGE ||
+                     row->kind == OptionsPages::KIND_BACK) && OptionsPages::InSetPage(row->target))) )
+        {
+            if ( row->hint.block == OptionsPages::TXT_TOOLTIP )
+                p_YW->SetShowingTooltip(row->hint.id);
+            else if ( row->hint.block != OptionsPages::TXT_NONE )
+                p_YW->SetShowingTooltipText(OptionsRowText(row->hint));
+            return;
+        }
+    }
     switch (id)
     {
     default:
@@ -1946,6 +2130,14 @@ void UserData::ShowToolTip(int id)
 
     case UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_MULTIPLAYER:
         p_YW->SetShowingTooltip(Locale::TIP_MENU_NETSCREEN);
+        break;
+
+    case UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_SKIRMISH:
+        p_YW->SetShowingTooltipText(Locale::Text::Advanced(Locale::ADV_SKIRMISH_TIP));
+        break;
+
+    case UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_COOP:
+        p_YW->SetShowingTooltipText(Locale::Text::Advanced(Locale::ADV_COOP_TIP));
         break;
 
     case UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_HELP:
@@ -2242,6 +2434,22 @@ void UserData::ShowToolTip(int id)
         p_YW->SetShowingTooltipText(Locale::Text::Advanced(Locale::ADV_BACKGROUND_HINT));
         break;
 #endif
+
+    case 1242:
+        // Aspect: what the choice on the button does (display_layout.h). The Reforged look only (the 1998 look's
+        // Options stay as they were); not in VR (the frame is the headset's).
+        if ( !GfxSettings::StartLookReforged() )
+            break;
+#ifdef UA_VR_ENABLED
+        if ( VR::Active() )
+            break;
+#endif
+        p_YW->SetShowingTooltipText(Locale::Text::Advanced(
+            confAspect == DisplayLayout::ASPECT_KEEP43  ? Locale::ADV_ASPECT_HINT_KEEP43
+          : confAspect == DisplayLayout::ASPECT_FILL    ? Locale::ADV_ASPECT_HINT_FILL
+          : confAspect == DisplayLayout::ASPECT_STRETCH ? Locale::ADV_ASPECT_HINT_STRETCH
+                                                        : Locale::ADV_ASPECT_HINT_AUTO43));
+        break;
 
     case 1243:
         // Interface size sizes the mission screen only (DisplayLayout::Logical: the menus keep the chosen mode),
@@ -2703,9 +2911,9 @@ void UserData::OptionsApplyPage()
         return;
     }
 #endif
-    for (size_t i = 0; i < OptionsLayout::kItemCount; i++)
+    static const std::vector<OptionsLayout::Item> items = OptionsPages::AllItems();
+    for (const OptionsLayout::Item &it : items)
     {
-        const OptionsLayout::Item &it = OptionsLayout::kItems[i];
         NC_STACK_button::button_66arg b;
         b.butID = it.id;
         b.field_4 = 0;
@@ -2734,6 +2942,658 @@ void UserData::OptionsApplyPage()
         const int w = gfxRowW - gfxRowW * 60 / 100;
         video_button->SetText(OptionsLayout::ID_TOGFX, yw_Fit(18, Locale::Text::Advanced(Locale::ADV_ADV_TITLE),
                                                               Locale::Text::Advanced(Locale::ADV_GFX_ADVANCED), w));
+    }
+}
+
+static void yw_CloseOptionLists(UserData *u);
+static void yw_OpenAdvancedPage(UserData *u);
+
+// a text of the Options rows (src/options_pages.h Text) in the loaded language
+std::string OptionsRowText(const OptionsPages::Text &t)
+{
+    switch ( t.block )
+    {
+    case OptionsPages::TXT_ADVANCED: return Locale::Text::Advanced(t.id);
+    case OptionsPages::TXT_DIALOGS:  return Locale::Text::Dialogs(t.id);
+    case OptionsPages::TXT_TOOLTIP:  return Locale::Text::Tooltip(t.id);
+    case OptionsPages::TXT_COMMON:   return Locale::Text::Common(t.id);
+    default:                         return std::string();
+    }
+}
+
+// The Options pages' rows (src/options_pages.h) in the title shell. kShellValues gives each Setting its storage: the
+// Options copy OK applies (with its change bit), what is heard or seen at once while a slider moves, and a slider's
+// press / release (the sound volume's sample). Every other part of a row (controls, events, focus, steps, pages)
+// comes from the row table. The flat desktop page builds the new controls; the VR and Quest pages keep their own,
+// but share the tick boxes' and sliders' events and values.
+namespace
+{
+struct ShellValue
+{
+    int setting;
+    int changeBit;                        // _settingsChangeOptions: what OK applies
+    int (*get)(UserData *u);              // the Options copy
+    void (*set)(UserData *u, int v);
+    void (*live)(UserData *u, int v);     // SLIDER: applied at once while it moves (nullptr: OK applies it)
+    void (*press)(UserData *u);           // SLIDER: pressed
+    void (*release)(UserData *u);         // SLIDER: let go
+};
+
+#ifdef UA_TEST_HOOKS
+int s_testRowValue = 10;   // the test builds' recipe rows: kept only for the run, never stored
+int s_testCycleValue = 1;
+#endif
+static_assert(OptionsPages::SET_COUNT <= 32, "UserData::optionsSnapshot holds every Setting");
+
+void yw_Flag(uint8_t &flags, uint8_t bit, int on)
+{
+    if ( on )
+        flags |= bit;
+    else
+        flags &= ~bit;
+}
+
+const ShellValue kShellValues[] = {
+    {OptionsPages::SET_SOUND_VOLUME, 0x80,
+     [](UserData *u) { return (int)u->confSoundVolume; }, [](UserData *u, int v) { u->confSoundVolume = v; },
+     [](UserData *, int v) { SFXEngine::SFXe.setMasterVolume(v); },
+     [](UserData *u) { SFXEngine::SFXe.startSound(&u->samples1_info, 0); },
+     [](UserData *u) { SFXEngine::SFXe.sub_424000(&u->samples1_info, 0); }},
+    {OptionsPages::SET_MUSIC_VOLUME, 0x100,
+     [](UserData *u) { return (int)u->confMusicVolume; }, [](UserData *u, int v) { u->confMusicVolume = v; },
+     [](UserData *, int v) { SFXEngine::SFXe.SetMusicVolume(v); }, nullptr, nullptr},
+    {OptionsPages::SET_EXPLOSIONS, 0x40,
+     [](UserData *u) { return (int)u->confFxNumber; }, [](UserData *u, int v) { u->confFxNumber = v; },
+     nullptr, nullptr, nullptr},
+    {OptionsPages::SET_MUSIC, 0x200,
+     [](UserData *u) { return (u->confSoundFlags & World::SF_CDSOUND) ? 1 : 0; },
+     [](UserData *u, int v) { yw_Flag(u->confSoundFlags, World::SF_CDSOUND, v); }, nullptr, nullptr, nullptr},
+    {OptionsPages::SET_SWAP_LR, 2,
+     [](UserData *u) { return (u->confSoundFlags & World::SF_INVERTLR) ? 1 : 0; },
+     [](UserData *u, int v) { yw_Flag(u->confSoundFlags, World::SF_INVERTLR, v); }, nullptr, nullptr, nullptr},
+    {OptionsPages::SET_ENEMY_INDICATORS, 0x20,
+     [](UserData *u) { return u->confEnemyIndicator ? 1 : 0; }, [](UserData *u, int v) { u->confEnemyIndicator = v != 0; },
+     nullptr, nullptr, nullptr},
+    {OptionsPages::SET_WALL_SIGNATURES, 0x8000,
+     [](UserData *u) { return u->confWallSigEnabled ? 1 : 0; }, [](UserData *u, int v) { u->confWallSigEnabled = v != 0; },
+     nullptr, nullptr, nullptr},
+    {OptionsPages::SET_SHOW_FPS, 0x80000,
+     [](UserData *u) { return u->confShowFps ? 1 : 0; }, [](UserData *u, int v) { u->confShowFps = v != 0; },
+     nullptr, nullptr, nullptr},
+    {OptionsPages::SET_BEGINNER_TIPS, 0x100000,
+     [](UserData *u) { return u->confTips ? 1 : 0; }, [](UserData *u, int v) { u->confTips = v != 0; },
+     nullptr, nullptr, nullptr},
+    {OptionsPages::SET_FLYER_RECOVERY, 0x200000,
+     [](UserData *u) { return u->confFlyerRecovery ? 1 : 0; }, [](UserData *u, int v) { u->confFlyerRecovery = v != 0; },
+     nullptr, nullptr, nullptr},
+    // co-op display choices: kept in the Options copy, applied on OK (a change bit of their own)
+    {OptionsPages::SET_COOP_AWARDS, 0x400000,
+     [](UserData *u) { return u->confCoop.awards ? 1 : 0; }, [](UserData *u, int v) { u->confCoop.awards = v != 0; },
+     nullptr, nullptr, nullptr},
+    {OptionsPages::SET_HIDE_CODES, 0x400000,
+     [](UserData *u) { return u->confCoop.hideCodes ? 1 : 0; }, [](UserData *u, int v) { u->confCoop.hideCodes = v != 0; },
+     nullptr, nullptr, nullptr},
+    {OptionsPages::SET_SEAT_COLOURS, 0x400000,
+     [](UserData *u) { return u->confCoop.seatColours; }, [](UserData *u, int v) { u->confCoop.seatColours = v; },
+     nullptr, nullptr, nullptr},
+    {OptionsPages::SET_SHOW_PINGS, 0x400000,
+     [](UserData *u) { return u->confCoop.pings ? 1 : 0; }, [](UserData *u, int v) { u->confCoop.pings = v != 0; },
+     nullptr, nullptr, nullptr},
+    {OptionsPages::SET_STATION_TURNING, 0x800000,
+     [](UserData *u) { return u->confStationTurning ? 1 : 0; }, [](UserData *u, int v) { u->confStationTurning = v != 0; },
+     nullptr, nullptr, nullptr},
+    {OptionsPages::SET_WINDOWED, 0x400,
+     [](UserData *u) { return (u->confGFXFlags & World::GFX_FLAG_WINDOWED) ? 1 : 0; },
+     [](UserData *u, int v) { yw_Flag(u->confGFXFlags, World::GFX_FLAG_WINDOWED, v); }, nullptr, nullptr, nullptr},
+#ifdef UA_TEST_HOOKS
+    {OptionsPages::SET_TEST, 0,
+     [](UserData *) { return s_testRowValue; },
+     [](UserData *, int v) { if ( v != s_testRowValue ) printf("options: test row value %d\n", v); s_testRowValue = v; },
+     [](UserData *, int v) { static int heard = -1; if ( v != heard ) printf("options: test row heard %d\n", v); heard = v; },
+     [](UserData *) { printf("options: test row pressed\n"); }, [](UserData *) { printf("options: test row let go\n"); }},
+    {OptionsPages::SET_TEST_CYCLE, 0,
+     [](UserData *) { return s_testCycleValue; },
+     [](UserData *, int v) { if ( v != s_testCycleValue ) printf("options: test cycle value %d\n", v); s_testCycleValue = v; },
+     nullptr, nullptr, nullptr},
+#endif
+};
+
+const ShellValue *yw_ShellValue(int setting)
+{
+    for (const ShellValue &v : kShellValues)
+        if ( v.setting == setting && setting != OptionsPages::SET_NONE )
+            return &v;
+    return nullptr;
+}
+
+class ShellRows : public OptionsPages::Host
+{
+public:
+    explicit ShellRows(UserData *u) : _u(u) {}
+    bool Usable(const OptionsPages::Row &r) override { return _u->OptionsRowUsable(r.key); }
+    int Get(const OptionsPages::Row &r) override { return _u->OptionsRowGet(r.key); }
+    void Set(const OptionsPages::Row &r, int v) override { _u->OptionsRowSet(r.key, v); }
+    void Click(const OptionsPages::Row &r) override
+    {
+        // the button's own action: its click, handled this frame by the page's click handler as the mouse's
+        _u->optionsInjectCode = r.onCode;
+        printf("options: keys: click %d (row %d)\n", r.onCode, r.key);
+    }
+    void OpenPage(const OptionsPages::Row &r, int page) override
+    {
+        printf("options: keys: open page %d (row %d)\n", page, r.key);
+        if ( OptionsPages::InSetPage(page) )
+        {
+            _u->OptionsPageTo(page);
+            _u->GfxMenuRefresh();
+        }
+        else if ( page == OptionsLayout::PAGE_ADVANCED )
+            yw_OpenAdvancedPage(_u);
+    }
+private:
+    UserData *_u;
+};
+}
+
+bool UserData::OptionsRowUsable(int key)
+{
+    const OptionsPages::Row *r = OptionsPages::Find(key);
+    if ( !r || !video_button || r->page != optionsPage )
+        return false;
+    const int i = video_button->GetIndexByID(r->control);
+    if ( i < 0 )
+        return false;   // not built in this build (Beginner tips on the VR page, the test row without its switch)
+    const int f = video_button->field_d8[i].flags;
+    return (f & NC_STACK_button::FLAG_DRAW) && !(f & NC_STACK_button::FLAG_DISABLED);
+}
+
+int UserData::OptionsRowGet(int key)
+{
+    const OptionsPages::Row *r = OptionsPages::Find(key);
+    if ( !r || !video_button )
+        return 0;
+    if ( r->kind == OptionsPages::KIND_SLIDER )
+    {
+        NC_STACK_button::Slider *sl = video_button->GetSliderData(r->control);
+        return sl ? sl->value : 0;
+    }
+    if ( r->kind == OptionsPages::KIND_CYCLE )
+    {
+        const ShellValue *sv = yw_ShellValue(r->setting);
+        return sv ? sv->get(this) : 0;
+    }
+    // a tick box: what it shows, the flag its drawing and the mouse's toggle use (FLAG_PRESSED; FLAG_DOWN is cleared
+    // across the page by every mouse press)
+    const int i = video_button->GetIndexByID(r->control);
+    return i >= 0 && (video_button->field_d8[i].flags & NC_STACK_button::FLAG_PRESSED) ? 1 : 0;
+}
+
+// Tick boxes and sliders of the Options pages, from a key / the controller and from a tick box's own click: the
+// control shows the value, the Options copy takes it (kShellValues), and the change counts for OK as it always did.
+void UserData::OptionsRowSet(int key, int v)
+{
+    const OptionsPages::Row *r = OptionsPages::Find(key);
+    if ( !r || !video_button )
+        return;
+    const ShellValue *sv = yw_ShellValue(r->setting);
+    if ( r->kind == OptionsPages::KIND_SLIDER )
+    {
+        NC_STACK_button::Slider *sl = video_button->GetSliderData(r->control);
+        if ( !sl )
+            return;
+        sl->value = std::max((int)sl->min, std::min((int)sl->max, v));
+        video_button->Refresh(r->control);
+        // as the slider's own press marks it; heard / seen at once (also on Cancel, when the frame's read stops)
+        if ( sv )
+        {
+            if ( r->flags & OptionsPages::ROW_BUILT )
+                sv->set(this, sl->value);
+            if ( sv->live )
+                sv->live(this, sl->value);
+            if ( !optionsCancelling )
+                _settingsChangeOptions |= sv->changeBit;
+        }
+        if ( r->value )
+            video_button->SetText(r->value, fmt::sprintf("%d", sl->value));
+        return;
+    }
+    if ( r->kind == OptionsPages::KIND_CYCLE )
+    {
+        // a cycle of the table: the Options copy, the change for OK, the button's "caption: value"
+        if ( !sv || r->count <= 0 )
+            return;
+        sv->set(this, ((v % r->count) + r->count) % r->count);
+        if ( !optionsCancelling )
+            _settingsChangeOptions |= sv->changeBit;
+        OptionsCycleCaption(*r);
+        return;
+    }
+    if ( r->kind != OptionsPages::KIND_TOGGLE )
+        return;
+    NC_STACK_button::button_66arg st;
+    st.butID = r->control;
+    st.field_4 = v ? 1 : 2;   // 1 = ticked, 2 = clear
+    video_button->SetState(&st);
+    if ( sv )
+    {
+        sv->set(this, v ? 1 : 0);
+        if ( !optionsCancelling )
+            _settingsChangeOptions |= sv->changeBit;
+    }
+}
+
+// a cycle row's button: "caption: value name" from the row's names, fitted to the button
+void UserData::OptionsCycleCaption(const OptionsPages::Row &r)
+{
+    const ShellValue *sv = yw_ShellValue(r.setting);
+    if ( !sv || !video_button || video_button->GetIndexByID(r.control) < 0 )
+        return;
+    const std::string name = OptionsRowText(OptionsPages::CycleName(r, sv->get(this)));
+    video_button->SetText(r.control, OptionsRowText(r.caption) + ": " + name);
+}
+
+// a control's own event, looked up in the row table: tick boxes, sliders and the page buttons of this button set.
+// False: not a row's event (the host's own buttons keep their click handlers).
+bool UserData::OptionsRowEvent(int code)
+{
+    OptionsPages::Event ev = OptionsPages::EV_NONE;
+    const OptionsPages::Row *r = OptionsPages::ByCode(code, &ev);
+    if ( !r )
+        return false;
+#ifdef UA_VR_ENABLED
+    if ( VR::Active() && ev == OptionsPages::EV_PAGE )
+        return false;   // the VR page has no page buttons; its codes are its own
+#endif
+    const ShellValue *sv = yw_ShellValue(r->setting);
+    ShellRows host(this);
+    if ( OptionsPages::Dispatch(*r, ev, host) )   // tick boxes, cycles, page buttons: the table's own rule
+        return true;
+    switch ( ev )
+    {
+    case OptionsPages::EV_PRESS:
+        if ( sv )
+        {
+            _settingsChangeOptions |= sv->changeBit;
+            if ( sv->press )
+                sv->press(this);
+        }
+        break;
+    case OptionsPages::EV_RELEASE:
+        if ( sv && sv->release )
+            sv->release(this);
+        break;
+    default:
+        break;   // EV_MOVE: the frame's slider read takes the value
+    }
+    return true;
+}
+
+// every frame: each slider row's value from its control, its number shown, the Options copy and the live preview
+// (the volumes are heard at once, as the 1998 page did)
+void UserData::OptionsSlidersFrame()
+{
+    if ( !video_button )
+        return;
+    for (size_t i = 0; i < OptionsPages::kRowCount; i++)
+    {
+        const OptionsPages::Row &r = OptionsPages::kRows[i];
+        if ( r.kind != OptionsPages::KIND_SLIDER )
+            continue;
+        // a built row's control holds the Options copy only while Options is open (OptionsBuiltRowsLoad fills it
+        // when it opens); the 1998 sliders are read every frame, as they always were
+        if ( (r.flags & OptionsPages::ROW_BUILT) && EnvMode != ENVMODE_SETTINGS )
+            continue;
+        NC_STACK_button::Slider *sl = video_button->GetSliderData(r.control);
+        if ( !sl )
+            continue;
+        if ( r.value )
+            video_button->SetText(r.value, fmt::sprintf("%d", sl->value));
+        if ( const ShellValue *sv = yw_ShellValue(r.setting) )
+        {
+            sv->set(this, sl->value);
+            if ( sv->live )
+                sv->live(this, sl->value);
+        }
+    }
+}
+
+// the built rows' controls show the Options copy (when Options opens; the 1998 rows are set by their own code)
+void UserData::OptionsBuiltRowsLoad()
+{
+    if ( !video_button )
+        return;
+    for (size_t i = 0; i < OptionsPages::kRowCount; i++)
+    {
+        const OptionsPages::Row &r = OptionsPages::kRows[i];
+        const ShellValue *sv = yw_ShellValue(r.setting);
+        if ( !(r.flags & OptionsPages::ROW_BUILT) || !sv || video_button->GetIndexByID(r.control) < 0 )
+            continue;
+        if ( r.kind == OptionsPages::KIND_SLIDER )
+        {
+            if ( NC_STACK_button::Slider *sl = video_button->GetSliderData(r.control) )
+            {
+                sl->value = std::max((int)sl->min, std::min((int)sl->max, sv->get(this)));
+                video_button->Refresh(r.control);
+            }
+        }
+        else if ( r.kind == OptionsPages::KIND_TOGGLE )
+        {
+            NC_STACK_button::button_66arg st;
+            st.butID = r.control;
+            st.field_4 = sv->get(this) ? 1 : 2;
+            video_button->SetState(&st);
+        }
+        else if ( r.kind == OptionsPages::KIND_CYCLE )
+            OptionsCycleCaption(r);
+    }
+    // the live rows' values for Cancel (OptionsPages::Snapshot / CancelLive)
+    ShellRows host(this);
+    for (int &v : optionsSnapshot)
+        v = 0;
+    OptionsPages::Snapshot(host, optionsSnapshot);
+}
+
+// Cancel / Esc: the live rows heard or seen at once go back to the values Options opened with (the table's rule;
+// the 1998 volumes are also reset by their own code, to the same values)
+void UserData::OptionsRowsCancel()
+{
+    if ( !video_button || EnvMode != ENVMODE_SETTINGS )
+        return;
+    ShellRows host(this);
+    optionsCancelling = true;
+    const int n = OptionsPages::CancelLive(host, optionsSnapshot);
+    optionsCancelling = false;
+    if ( n )
+        printf("options: cancel: %d live row(s) put back\n", n);
+}
+
+// open a page of the Options button set: its drop-down lists closed (they belong to the page they open from); a
+// focus chosen with the keys goes back to the button that opened the page left (SOUND, GAME), else to the new page's
+// first row
+void UserData::OptionsPageTo(int page)
+{
+    yw_CloseOptionLists(this);
+    const int from = optionsPage;
+    optionsPage = page;
+    OptionsApplyPage();
+    {
+        ShellRows host(this);
+        optionsFocus = OptionsPages::FocusAfterPage(from, page, optionsFocus, host);
+    }
+    static const char *const names[OptionsLayout::PAGE_COUNT] = {"options", "display", "none", "sound", "game", "advanced"};
+    printf("options: page %s\n", page >= 0 && page < OptionsLayout::PAGE_COUNT ? names[page] : "?");
+}
+
+// The controller on the Options pages, TV mode off: the pages with row navigation (Options, Sound, Game; the Options
+// page's Resolution list included) read the D-pad, A and B themselves while they are the view and nothing else is
+// open on them: no list but Resolution's, no box (confirmation, restart offer), no Report a bug, no text field. Those
+// three buttons' bindings do not fire there; every other button keeps its binding (Menu, Help, ...). Everywhere else
+// (ADVANCED, Display, a box, Report a bug, the title, a mission, TV mode with its pointer, a window in the background)
+// the controller is exactly as in 0.8.7.
+static const uint32_t kOptionsPadButtons = (1u << PadRemap::BTN_DPUP) | (1u << PadRemap::BTN_DPDOWN) |
+                                           (1u << PadRemap::BTN_DPLEFT) | (1u << PadRemap::BTN_DPRIGHT) |
+                                           (1u << PadRemap::BTN_A) | (1u << PadRemap::BTN_B);
+
+bool UserData::OptionsPadWanted(bool menuScreen)
+{
+#ifdef __ANDROID__
+    (void)menuScreen;
+    return false;
+#else
+#ifdef UA_VR_ENABLED
+    if ( VR::Active() )
+        return false;
+#endif
+    return menuScreen && EnvMode == ENVMODE_SETTINGS && !GFX::Engine.TvMode() && !System::InBackground() &&
+           (optionsPage == OptionsLayout::PAGE_MAIN || optionsPage == OptionsLayout::PAGE_SOUND ||
+            optionsPage == OptionsLayout::PAGE_GAME) &&
+           !confGfxAdvanced && !confirmMode && !ReportBox::IsOpen() && !d3d_listvw.IsOpen() &&
+           !ImportPage::IsOpen();
+#endif
+}
+
+// Every frame BEFORE the input is polled (main loop): take or give back the three buttons for this frame. Given back
+// at once when the window goes to the background, when Options closes by any way, or a box / page without rows
+// opens; a button still held then does its binding only after a release. Taken, earlier presses are dropped.
+void UserData::OptionsPadFrame(bool menuScreen)
+{
+#ifndef __ANDROID__
+    const bool want = OptionsPadWanted(menuScreen);
+    if ( want != optionsPadOwned )
+    {
+        NC_STACK_winp::SetPadOwned(want ? kOptionsPadButtons : 0);
+        optionsPadOwned = want;
+        printf("options: controller D-pad / A / B %s\n", want ? "read by the Options page" : "back to their bindings");
+    }
+#else
+    (void)menuScreen;
+#endif
+}
+
+// Before the page reads its input, every shell frame:
+//   - the fresh-press rule: Enter that is already down when a page, list or box appears (or Options closes into the
+//     title and its restart offer) does nothing until it is let go; a new press acts. In Options a held Enter's
+//     repeats never act. The controller's A acts only on a new press already (pages read its down edges; TV mode's
+//     pointer clicks on a new press).
+//   - a mouse or pointer press on the page lets the keys' choice go before any key acts this frame;
+//   - the controller's presses, while Options owns the D-pad / A / B: to the Resolution list when it is open (up /
+//     down move it, A chooses, B closes it), else to the rows (OptionsKeys).
+void UserData::OptionsPreInput(TInputState *inpt)
+{
+#ifdef __ANDROID__
+    (void)inpt;
+#else
+    bool vr = false;
+#ifdef UA_VR_ENABLED
+    vr = VR::Active();
+#endif
+    // what the player sees now; Enter held across a change of it is not a new press
+    const uint32_t view = (uint32_t)EnvMode | ((uint32_t)optionsPage << 4) | (confGfxAdvanced ? 0x100u : 0u) |
+                          ((uint32_t)confirmMode << 9) | (video_listvw.IsOpen() ? 0x10000u : 0u) |
+                          (d3d_listvw.IsOpen() ? 0x20000u : 0u) | (ReportBox::IsOpen() ? 0x40000u : 0u);
+    const bool enterHit = inpt->KbdLastHit == Input::KC_RETURN || inpt->KbdLastHit == Input::KC_NUMENTER;
+    const bool enterDown = inpt->KbdLastDown == Input::KC_RETURN || inpt->KbdLastDown == Input::KC_NUMENTER;
+    const bool repeat = enterHit && NC_STACK_winp::LastHitWasRepeat();
+    if ( view != optionsView && (enterDown || repeat) && !optionsEnterLatch )
+    {
+        optionsEnterLatch = true;
+        printf("options: Enter held into a new view: it acts again only after a release\n");
+    }
+    optionsView = view;
+    if ( optionsEnterLatch )
+    {
+        if ( enterHit && !repeat )
+            optionsEnterLatch = false;   // let go and pressed again: a new press
+        else if ( !enterDown && !enterHit )
+            optionsEnterLatch = false;   // let go
+        else if ( enterHit )
+            inpt->KbdLastHit = Input::KC_NONE;
+    }
+    const bool inOptions = EnvMode == ENVMODE_SETTINGS && !vr;
+    if ( inOptions && inpt->KbdLastHit == Input::KC_RETURN && NC_STACK_winp::LastHitWasRepeat() )
+        inpt->KbdLastHit = Input::KC_NONE;   // held Enter's repeats never act in Options
+    // the mouse first: a press or release on the page lets the keys' choice go before a key acts
+    if ( inOptions && (inpt->ClickInf.flag & (TClickBoxInf::FLAG_LM_DOWN | TClickBoxInf::FLAG_LM_UP)) &&
+         optionsFocus >= 0 )
+    {
+        printf("options: mouse press: the keys' choice (row %d) is let go\n", optionsFocus);
+        optionsFocus = -1;
+    }
+    optionsPad = 0;
+    // a box or a page without rows opened during the last frame: the buttons go back now (OptionsPadFrame also
+    // checks before the next poll); this frame's presses were polled while owned and are dropped
+    if ( optionsPadOwned && !OptionsPadWanted(true) )
+    {
+        NC_STACK_winp::TakePadPresses();
+        OptionsPadFrame(false);
+        return;
+    }
+    if ( !optionsPadOwned )
+        return;   // the controller as in 0.8.7: its presses are not read here
+    const uint32_t p = NC_STACK_winp::TakePadPresses();
+    if ( !p )
+        return;
+    const uint32_t up = (1u << PadRemap::BTN_DPUP) | (1u << NC_STACK_winp::PAD_STICK_UP);
+    const uint32_t down = (1u << PadRemap::BTN_DPDOWN) | (1u << NC_STACK_winp::PAD_STICK_DOWN);
+    if ( video_listvw.IsOpen() )
+    {
+        if ( p & up )
+            inpt->KbdLastHit = Input::KC_UP;
+        else if ( p & down )
+            inpt->KbdLastHit = Input::KC_DOWN;
+        else if ( p & (1u << PadRemap::BTN_A) )
+        {
+            inpt->KbdLastHit = Input::KC_RETURN;
+            printf("options: controller A: the list's choice\n");
+        }
+        else if ( p & (1u << PadRemap::BTN_B) )
+        {
+            yw_CloseOptionLists(this);
+            printf("options: controller B: list closed\n");
+        }
+        return;
+    }
+    optionsPad = p & (kOptionsPadButtons | (1u << NC_STACK_winp::PAD_STICK_UP) | (1u << NC_STACK_winp::PAD_STICK_DOWN));
+#endif
+}
+
+// The keys and the controller on the Options, Sound and Game pages (OptionsPages::Handle): Up / Down (D-pad, left
+// stick) choose a row, Left / Right step its value, Enter (A) changes, clicks or opens it. Enter with no row chosen
+// stays OK, as it always was; the controller's A with no row chosen chooses the first row instead (it never applies
+// by itself). B = Esc. Not while a list, a box or the ADVANCED page has the keys (OptionsPreInput routes the
+// controller there).
+bool UserData::OptionsKeys(TInputState *inpt)
+{
+#ifdef UA_VR_ENABLED
+    if ( VR::Active() )
+        return false;
+#endif
+#ifdef __ANDROID__
+    (void)inpt;
+    return false;
+#else
+    const uint32_t pad = optionsPad;
+    optionsPad = 0;
+    if ( confGfxAdvanced || confirmMode || video_listvw.IsOpen() || d3d_listvw.IsOpen() || ReportBox::IsOpen() )
+        return false;
+    OptionsPages::Key k = OptionsPages::KEY_NONE;
+    bool fromPad = false;
+    switch ( inpt->KbdLastHit )
+    {
+    case Input::KC_UP:     k = OptionsPages::KEY_UP; break;
+    case Input::KC_DOWN:   k = OptionsPages::KEY_DOWN; break;
+    case Input::KC_LEFT:   k = OptionsPages::KEY_LEFT; break;
+    case Input::KC_RIGHT:  k = OptionsPages::KEY_RIGHT; break;
+    case Input::KC_RETURN: k = OptionsPages::KEY_ENTER; break;
+    default: break;
+    }
+    if ( k == OptionsPages::KEY_NONE && pad )
+    {
+        fromPad = true;
+        if ( pad & ((1u << PadRemap::BTN_DPUP) | (1u << NC_STACK_winp::PAD_STICK_UP)) )
+            k = OptionsPages::KEY_UP;
+        else if ( pad & ((1u << PadRemap::BTN_DPDOWN) | (1u << NC_STACK_winp::PAD_STICK_DOWN)) )
+            k = OptionsPages::KEY_DOWN;
+        else if ( pad & (1u << PadRemap::BTN_DPLEFT) )
+            k = OptionsPages::KEY_LEFT;
+        else if ( pad & (1u << PadRemap::BTN_DPRIGHT) )
+            k = OptionsPages::KEY_RIGHT;
+        else if ( pad & (1u << PadRemap::BTN_A) )
+            k = optionsFocus >= 0 ? OptionsPages::KEY_ENTER : OptionsPages::KEY_DOWN;
+        else if ( pad & (1u << PadRemap::BTN_B) )
+        {
+            inpt->KbdLastHit = Input::KC_ESCAPE;   // B = Esc: back from a page, else close Options as Esc does
+            printf("options: controller B (Esc)\n");
+            return false;
+        }
+    }
+    if ( k == OptionsPages::KEY_NONE )
+        return false;
+    ShellRows host(this);
+    const int before = optionsFocus;
+    const OptionsPages::Result res = OptionsPages::Handle(optionsPage, optionsFocus, k, host);
+    if ( res == OptionsPages::RES_NONE )
+        return false;
+    if ( optionsFocus != before )
+        printf("options: %s: row %d\n", fromPad ? "controller" : "keys", optionsFocus);
+    else
+        printf("options: %s: row %d %s\n", fromPad ? "controller" : "keys", optionsFocus,
+               res == OptionsPages::RES_CHANGED ? "changed" : "(nothing to change)");
+    return true;   // a key used on a chosen row never falls through (Enter is not OK while a row is chosen)
+#endif
+}
+
+// the focused row's caption in the selected-row colour with "> " in front (the CONTROLLER BUTTONS page's colour);
+// the mark comes off the row the focus left. A caption a page refresh rewrote is marked again from its new text.
+// While the mouse points at nothing the hint line shows the row's hint (the keys' hint when it has none).
+void UserData::OptionsFocusMark()
+{
+    if ( !video_button )
+        return;
+    int want = 0;
+    const OptionsPages::Row *r = nullptr;
+    if ( EnvMode == ENVMODE_SETTINGS && !confGfxAdvanced && optionsFocus >= 0 )
+    {
+        r = OptionsPages::Find(optionsFocus);
+        if ( r && OptionsRowUsable(r->key) )
+            want = r->label;
+        else
+            r = nullptr;
+    }
+    if ( optionsMarkId && optionsMarkId != want )
+    {
+        const int i = video_button->GetIndexByID(optionsMarkId);
+        if ( i >= 0 )
+        {
+            NC_STACK_button::button_str2 &b = video_button->field_d8[i];
+            if ( b.caption == optionsMarkText )
+                video_button->SetText(optionsMarkId, optionsMarkBase);
+            b.txt_r = optionsMarkR;
+            b.txt_g = optionsMarkG;
+            b.txt_b = optionsMarkB;
+        }
+        optionsMarkId = 0;
+    }
+    if ( !want )
+        return;
+    const int i = video_button->GetIndexByID(want);
+    if ( i < 0 )
+        return;
+    NC_STACK_button::button_str2 &b = video_button->field_d8[i];
+    if ( optionsMarkId != want )
+    {
+        optionsMarkR = b.txt_r;
+        optionsMarkG = b.txt_g;
+        optionsMarkB = b.txt_b;
+        optionsMarkId = want;
+        optionsMarkText.clear();
+    }
+    if ( b.caption != optionsMarkText )
+    {
+        optionsMarkBase = b.caption;
+        optionsMarkText = "> " + b.caption;
+        video_button->SetText(want, optionsMarkText);
+    }
+    const SDL_Color &sel = p_YW->_iniColors[62];
+    b.txt_r = sel.r;
+    b.txt_g = sel.g;
+    b.txt_b = sel.b;
+    if ( p_YW->_toolTipId == 0 )
+    {
+        switch ( r->hint.block )
+        {
+        case OptionsPages::TXT_TOOLTIP:
+            p_YW->SetShowingTooltip(r->hint.id);
+            break;
+        case OptionsPages::TXT_ADVANCED:
+        case OptionsPages::TXT_DIALOGS:
+        case OptionsPages::TXT_COMMON:
+            p_YW->SetShowingTooltipText(OptionsRowText(r->hint));
+            break;
+        default:
+            p_YW->SetShowingTooltipText(Locale::Text::Advanced(Locale::ADV_OPTPAGE_KEYS_HINT));
+            break;
+        }
     }
 }
 
@@ -2781,6 +3641,16 @@ static void yw_GfxAdvShow(UserData *u, bool open)
         if ( u->EnvMode == ENVMODE_SETTINGS )
             u->video_button->ShowScreen();
     }
+}
+
+// ADVANCED: its own page over the Options pages (the resolution list belongs to the Options page)
+static void yw_OpenAdvancedPage(UserData *u)
+{
+#ifndef __ANDROID__
+    yw_CloseOptionLists(u);
+#endif
+    yw_GfxAdvShow(u, true);
+    u->GfxMenuRefresh();
 }
 
 // one step of a feature row: off <-> the quality's own level for on/off rows, else the next level
@@ -2910,11 +3780,7 @@ void UserData::GfxMenuCode(int code)
     }
     else if ( code == 1143 )
     {
-#ifndef __ANDROID__
-        yw_CloseOptionLists(this);   // the resolution list belongs to the Options page
-#endif
-        yw_GfxAdvShow(this, true);   // only a view change: nothing to apply
-        GfxMenuRefresh();
+        yw_OpenAdvancedPage(this);   // only a view change: nothing to apply
         return;
     }
     else if ( code == 1145 || code == 1454 )
@@ -2924,6 +3790,8 @@ void UserData::GfxMenuCode(int code)
         GfxMenuRefresh();
         return;
     }
+    else if ( OptionsRowEvent(code) )
+        return;   // a page button of the row table (SOUND, GAME, their Back): only a view change, OK applies the rest
     else if ( code == OptionsLayout::ID_ADV_TODISPLAY || code == OptionsLayout::CODE_TOGFX || code == OptionsLayout::CODE_BACK )
     {
         // only a view change, nothing to apply: ADVANCED -> Display and compatibility, its "Advanced graphics" back
@@ -3205,6 +4073,9 @@ void UserData::ShowOptionsMenu()
 
     confGfxAdvanced = false;
     optionsPage = OptionsLayout::PAGE_MAIN;
+    optionsFocus = -1;          // no row chosen: the mouse page as always until a key chooses one
+    OptionsFocusMark();         // a mark left from the last visit comes off
+    optionsInjectCode = 0;
     if ( gfxadv_button )
         gfxadv_button->HideScreen();
 #ifndef __ANDROID__
@@ -3215,6 +4086,9 @@ void UserData::ShowOptionsMenu()
         fb.field_4 = confShowFps ? 1 : 2;   // 1 = ticked, 2 = clear
         video_button->SetState(&fb);
         confTips = Newcomer::TipsOn(p_YW);   // Beginner tips (this profile)
+        confFlyerRecovery = FlyerRecovery::Choice(); // Help stuck aircraft (built row: OptionsBuiltRowsLoad)
+        confCoop = CoopPrefs::Current();             // the co-op display choices (built rows)
+        confStationTurning = StationTurnGame::g_solo; // Turn the Host Station (built row)
         fb.butID = OptionsLayout::ID_TIPS;
         fb.field_4 = confTips ? 1 : 2;
         video_button->SetState(&fb);
@@ -3233,6 +4107,7 @@ void UserData::ShowOptionsMenu()
     }
     confCommander = AITune::Choice();
     confCommanderChanged = false;
+    OptionsBuiltRowsLoad();   // the rows that build their own controls show the Options copy
     CommanderRefresh();
 
     video_button->ShowScreen();
@@ -3438,9 +4313,14 @@ void UserData::ShowLanguageMenu()
     local_listvw.selectedEntry = i;
 }
 
-void sub_4EDCD8(NC_STACK_ypaworld *yw)
+// false: not left yet (a shared guest's debriefing still waiting for the host's totals closes by itself once they
+// show, kill_credit_hooks.h); nothing else of the leave happens meanwhile
+bool sub_4EDCD8(NC_STACK_ypaworld *yw)
 {
+    if ( yw->_levelInfo.State == TLevelInfo::STATE_DEBRIEFING && CoopDebrief::HoldClose(yw) )
+        return false;
     yw->_briefScreen.Stage = TBriefengScreen::STAGE_CANCEL;
+    return true;
 }
 
 void UserData::ShowMenuMsgBox(int code, const std::string &txt1, const std::string &txt2, bool okOnly)
@@ -3548,12 +4428,14 @@ void ypaworld_func158__sub0__sub9(NC_STACK_ypaworld *yw)
 
 void ShowInputSettings2(NC_STACK_ypaworld *yw)
 {
-    yw->_briefScreen.TimerStatus = TBriefengScreen::TIMER_RESTART;
+    if ( CoopMap::BriefStep(yw, true) )   // (a co-op briefing: the host's page steps are the guests' too)
+        yw->_briefScreen.TimerStatus = TBriefengScreen::TIMER_RESTART;
 }
 
 void ShowInputSettings1(NC_STACK_ypaworld *yw)
 {
-    yw->_briefScreen.TimerStatus = TBriefengScreen::TIMER_FAST;
+    if ( CoopMap::BriefStep(yw, false) )
+        yw->_briefScreen.TimerStatus = TBriefengScreen::TIMER_FAST;
 }
 
 
@@ -3632,6 +4514,19 @@ void UserData::RefreshInputControls()
 // so no other setting (joystick, inverts, VR, video ...) can change. OK keeps the keys, Cancel
 // puts the old ones back.
 // ---------------------------------------------------------------------------------------------
+
+// Use the Modern keyboard shortcut only with its stock flight and lift pairs.
+// Existing WASD profiles work without rewriting a save. A player who has chosen
+// different keys for one of these axes keeps the explicit aircraft bindings.
+bool UserData::ModernHelicopterKeys() const
+{
+    const auto &nose = InputConfig[World::INPUT_BIND_FLY_HEIGHT];
+    const auto &speed = InputConfig[World::INPUT_BIND_FLY_SPEED];
+    const auto &lift = InputConfig[World::INPUT_BIND_GUN_HEIGHT];
+    return nose.NKeyCode == Input::KC_UP && nose.PKeyCode == Input::KC_DOWN
+        && speed.NKeyCode == Input::KC_S && speed.PKeyCode == Input::KC_W
+        && lift.NKeyCode == Input::KC_F && lift.PKeyCode == Input::KC_R;
+}
 
 // the page's keys, named as input.def names them (the engine's own key names)
 static std::vector<KeyLayout::Binding> yw_PageBinds(const UserData *u)
@@ -4021,7 +4916,7 @@ static void yw_ShowKeysAsk(UserData *u)
     auto name = [](const std::string &key) { return yw_KeyShownName(key); };
     auto title = [u, longTexts](int type, int slot) {
         const int idx = yw_ConfIndex(type, slot);
-        const std::string t = idx > 0 ? u->InputConfigTitle[idx] : std::string("?");
+        const std::string t = idx > 0 ? yw_KeyActionTitle(u, idx, true) : std::string("?");
         return longTexts ? t + " (Tastenbelegung)" : t;
     };
     // measured in the font the caption rows are drawn with (tileset 16; the Reforged look's own text width when it
@@ -4199,6 +5094,7 @@ void UserData::sub_46C5F0()
 //Options Cancel
 void UserData::sub_46A3C0()
 {
+    OptionsRowsCancel();   // the live rows back to their values from when Options opened (before the page closes)
     yw_GfxAdvShow(this, false);
     GfxMenuLoad();
 
@@ -4381,6 +5277,7 @@ printf("%s, %d\n",__FILE__, __LINE__);
 printf("%s, %d\n",__FILE__, __LINE__);
         UserName = it->name;
         userNameDir = it->name;
+        KeepStartDefault = false; // the player chose a profile: it may become the default again
 
 
         diskScreenMode = 0;
@@ -4435,6 +5332,11 @@ void UserData::sub_46C748()
 
             std::string a1 = fmt::sprintf("save:%s", it->name);
 
+            if ( !Meet::Bookmarks::Erase(it->name) )
+            {
+                SaveSafety::NoteFailure(a1, SDL_GetTicks());
+                return;
+            }
             sub_46D0F8(a1);
 
             if ( !uaDeleteDir(a1) )
@@ -4554,26 +5456,83 @@ int ypaworld_func158__sub0__sub6(char a1)
 
 
 
-void UserData::ConnectToServer(std::string connStr){
-    fmt::printf("Connectiong to: %s\n", connStr);
-    if ( p_YW->_netDriver->Connect(connStr) )
+// Why the last join failed, in two lines for the address screen (src/net_join.h). False when nothing was refused.
+static bool yw_NetRefusalLines(NC_STACK_windp *dp, std::string *l1, std::string *l2)
+{
+    using namespace Locale;
+    const std::string detail = dp->LastRefusalDetail();
+    switch ( dp->LastRefusal() )
     {
-        if (p_YW->_netDriver->HasLobby())
+    case NetJoin::REFUSE_STARTED: *l1 = Text::Advanced(ADV_NET_REFUSED_STARTED); *l2 = " "; return true;
+    case NetJoin::REFUSE_FULL: *l1 = Text::Advanced(ADV_NET_REFUSED_FULL); *l2 = " "; return true;
+    case NetJoin::REFUSE_VERSION:
+    {
+        const std::string older = Text::Advanced(ADV_NET_OLDER_VERSION);
+        *l1 = Text::Advanced(ADV_NET_REFUSED_VERSION);
+        *l2 = NetJoin::FillTwo(Text::Advanced(ADV_NET_VERSION_PAIR), NetJoin::ShownVersion(detail, dp->JoinIdent(), older),
+                               NetJoin::ShownVersion(dp->JoinIdent(), detail, older));
+        return true;
+    }
+    case NetJoin::REFUSE_DATA:
+        if ( detail == "mission" )   // a shared station's mission is missing here (src/net_shared.h)
         {
-            netSelMode = NETSCREEN_SESSION_SELECT;
-            netSel = -1;
-            network_listvw.firstShownEntries = 0;
+            *l1 = Text::Advanced(ADV_SHARED_LEVEL_MISSING);
+            *l2 = Text::Advanced(ADV_SHARED_LEVEL_HINT);
+            return true;
+        }
+        *l1 = Text::Advanced(ADV_NET_REFUSED_DATA); *l2 = Text::Advanced(ADV_NET_DATA_HINT); return true;
+    case NetJoin::REFUSE_NAME: *l1 = Text::Advanced(ADV_NET_REFUSED_NAME); *l2 = " "; return true;
+    case NetJoin::REFUSE_SECRET: *l1 = Text::Advanced(ADV_NET_REFUSED_SECRET); *l2 = Text::Advanced(ADV_NET_SECRET_HINT); return true;
+    case NetJoin::REFUSE_DENIED: *l1 = Text::Advanced(ADV_NET_REFUSED_DENIED); *l2 = Text::Advanced(ADV_NET_DENIED_HINT); return true;
+    case NetJoin::REFUSE_NO_ANSWER: *l1 = Text::Advanced(ADV_NET_NO_ANSWER); *l2 = Text::Advanced(ADV_NET_NO_ANSWER_HINT); return true;
+    case NetJoin::REFUSE_SEND_FAILED:
+        *l1 = NetJoin::FillTwo(Text::Advanced(ADV_NET_SEND_FAILED), detail.empty() ? "?" : detail, "");
+        *l2 = Text::Advanced(ADV_NET_SEND_FAILED_HINT);
+        return true;
+    default:
+        return false;
+    }
+}
 
-            p_YW->GuiWinOpen( &network_listvw );
-        }
+// the same two lines for other pages (the CO-OP CAMPAIGN page, src/coop_page.h)
+bool yw_NetRefusalText(NC_STACK_windp *dp, std::string *l1, std::string *l2)
+{
+    return yw_NetRefusalLines(dp, l1, l2);
+}
+
+void UserData::ConnectToServer(std::string connStr){
+    if ( Meet::GroupedCode(connStr) )
+    {
+        p_YW->_netDriver->SetRefusal(NetJoin::REFUSE_SECRET, {});
+        return;
+    }
+    fmt::printf("Connecting to: %s\n", JoinTarget::LogText(connStr));   // (a text that reads as an invite code is not printed)
+    if ( p_YW->_netDriver->Connect(connStr) )
+        ConnectedToServer();
+    else
+    {
+        std::string l1, l2;
+        if ( yw_NetRefusalLines(p_YW->_netDriver, &l1, &l2) )
+            fmt::printf("Can't connect: %s | %s\n", l1, l2);
         else
-        {
-            JoinLobbyLessGame();
-        }
+            printf("Can't connect: Time OUT\n");
+    }
+}
+
+
+void UserData::ConnectedToServer()
+{
+    if (p_YW->_netDriver->HasLobby())
+    {
+        netSelMode = NETSCREEN_SESSION_SELECT;
+        netSel = -1;
+        network_listvw.firstShownEntries = 0;
+
+        p_YW->GuiWinOpen( &network_listvw );
     }
     else
     {
-        printf("Can't connect: Time OUT\n");
+        JoinLobbyLessGame();
     }
 }
 
@@ -4600,16 +5559,140 @@ void UserData::MpAutoDrive()
     static std::string joinIp;
     static std::string callsign;
     static int hostLevel = 0;
+    static int sharedLevel = 0;     // UA_MP_SHARED (test builds): host a shared station on this campaign level
+
+#ifdef UA_TEST_HOOKS
+    // UA_TEST_SHARED_LOAD_DELAY (yw_net.cpp): the accepted start loads now
+    {
+        extern int g_netTestLoadDelay, g_netTestLoadLevel;
+        if ( g_netTestLoadDelay > 0 && --g_netTestLoadDelay == 0 && envAction.action == EnvAction::ACTION_NONE )
+        {
+            fmt::printf("[NET-TEST] the start loads now\n");
+            envAction.action = EnvAction::ACTION_NETPLAY;
+            envAction.params[0] = g_netTestLoadLevel;
+            envAction.params[1] = g_netTestLoadLevel;
+        }
+    }
+    // UA_TEST_MP_LEAVE_LOBBY=<frames> on a guest: it leaves the lobby that many menu frames after joining, and quits
+    {
+        static int leaveIn = -2;
+        if ( leaveIn == -2 )
+        {
+            const char *lv = getenv("UA_TEST_MP_LEAVE_LOBBY");
+            leaveIn = lv ? std::max(1, atoi(lv)) : -1;
+        }
+        if ( leaveIn > 0 && !hostMode && netSelMode == NETSCREEN_INSESSION && !p_YW->_isNetGameStarted && --leaveIn == 0 )
+        {
+            fmt::printf("[NET-TEST] leaving the lobby\n");
+            yw_netcleanup();
+            envAction.action = EnvAction::ACTION_QUIT;
+            return;
+        }
+    }
+    // UA_TEST_NET_CRC_DELAY (windp.cpp): the held-back data checksum
+    {
+        extern int g_netTestCrcDelay;
+        if ( g_netTestCrcDelay > 0 && --g_netTestCrcDelay == 0 && netLevelID > 0 && netSelMode == NETSCREEN_INSESSION )
+        {
+            fmt::printf("[NET-TEST] data checksum sent now\n");
+            p_YW->SendCRC(netLevelID);
+        }
+    }
+    // UA_MP_THEN_VERSUS=<map>: after the first network mission, the same two games meet again for a versus game on
+    // <map> in the same process (the host hosts it, the guest joins), then quit as usual
+    static bool thenDone = false;
+    const char *thenVersus = getenv("UA_MP_THEN_VERSUS");
+    if ( thenVersus && !thenDone && state == MP_DONE && p_YW->_gameWasNetGame && !p_YW->_isNetGame &&
+         envAction.action == EnvAction::ACTION_NONE )
+    {
+        thenDone = true;
+        yw_NetTestNewMission();
+        sharedLevel = 0;
+        autoStart = hostMode;
+        graceArmed = false;
+        attempts = 0;
+        if ( hostMode )
+        {
+            hostLevel = atoi(thenVersus);
+            frames = 300;
+            state = MP_SETTLE;
+        }
+        else
+        {
+            frames = 900;
+            state = MP_TRY_JOIN;
+        }
+        fmt::printf("[MP-AUTO] next: a versus game on map %s in this process\n", thenVersus);
+        return;
+    }
+    // UA_MP_QUIT_AFTER: the test mission was left; quit through the normal Exit once back in the menus
+    {
+        static int quitFrames = -1;
+        if ( yw_NetTestQuitWanted() && (!thenVersus || thenDone) && envAction.action == EnvAction::ACTION_NONE &&
+             !p_YW->_isNetGameStarted )
+        {
+            if ( quitFrames < 0 )
+                quitFrames = 120;
+            else if ( quitFrames > 0 && --quitFrames == 0 )
+            {
+                fmt::printf("[MP-AUTO] test mission over: quit\n");
+                envAction.action = EnvAction::ACTION_QUIT;
+            }
+        }
+    }
+#endif
+
+#ifdef UA_TEST_HOOKS
+    // UA_MP_RETRY=1: a refused joiner tries once more (a fresh connection must work after a refusal)
+    {
+        static int retried = 0;
+        const char *rt = getenv("UA_MP_RETRY");
+        if ( state == MP_DONE && !hostMode && rt && atoi(rt) && retried == 0 &&
+             p_YW->_netDriver->LastRefusal() != NetJoin::REFUSE_NONE &&
+             p_YW->_netDriver->LastRefusal() != NetJoin::REFUSE_NO_ANSWER && netSelMode == NETSCREEN_ENTER_IP )
+        {
+            retried = 1;
+            attempts = 1;
+            frames = 300;
+            state = MP_TRY_JOIN;
+            fmt::printf("[MP-AUTO] retrying once after the refusal\n");
+            return;
+        }
+    }
+#endif
 
     if (state == MP_DONE)
         return;
 
     if (state == MP_INIT)
     {
+#ifdef UA_TEST_HOOKS
+        // UA_MP_START_AFTER=<frames>: the auto host or join waits that many menu frames first (another script runs
+        // before it, e.g. a co-op join attempt on the co-op page)
+        {
+            static int waited = 0;
+            const char *sa = getenv("UA_MP_START_AFTER");
+            if ( sa && waited < atoi(sa) )
+            {
+                waited++;
+                return;
+            }
+        }
+#endif
         const char *h = getenv("UA_MP_HOST");
         const char *j = getenv("UA_MP_JOIN");
         const char *n = getenv("UA_MP_NAME");
         const char *a = getenv("UA_MP_AUTOSTART");
+#ifdef UA_TEST_HOOKS
+        // Test aid UA_MP_SHARED=<campaign level id>: host a SHARED STATION session on that single-player mission
+        // (src/net_shared.h; the guest joins with UA_MP_JOIN as usual). No lobby page for it yet.
+        if ( const char *sh = getenv("UA_MP_SHARED") )
+        {
+            sharedLevel = atoi(sh);
+            if ( sharedLevel > 0 && sharedLevel < 256 && !(h && *h) )
+                h = sh;
+        }
+#endif
 
         if (h && *h)
         {
@@ -4649,6 +5732,34 @@ void UserData::MpAutoDrive()
             return;
         }
 
+        if ( sharedLevel > 0 && sharedLevel < 256 )
+        {
+            const TMapRegionInfo &mi = p_YW->_globalMapRegions.MapRegions[sharedLevel];
+            if ( mi.MapDirectory.empty() || mi.Status == TMapRegionInfo::STATUS_NETWORK )
+            {
+                fmt::printf("[MP-AUTO] level %d is not a single-player mission here: no shared station\n", sharedLevel);
+                state = MP_DONE;
+                return;
+            }
+            GameShellUiOpenNetwork();
+            p_YW->_netDriver->SetMode(true);
+            netPlayerName = callsign;
+            p_YW->_netDriver->SetWantedName(netPlayerName);
+            update_time_norm = 200;
+            flush_time_norm = 200;
+            isHost = true;
+            yw_NetSharedSetSession(p_YW, true, sharedLevel);
+            netLevelID = sharedLevel;
+            netLevelName = p_YW->GetLevelName(sharedLevel);
+            netSel = 0;
+            netSelMode = NETSCREEN_CHOOSE_MAP;
+            AfterMapChoose();
+            fmt::printf("[MP-AUTO] hosting a SHARED STATION on '%s' (campaign level %d) as %s\n", netLevelName.c_str(), netLevelID,
+                        netPlayerName.c_str());
+            state = autoStart ? MP_LOBBY_HOST : MP_DONE;
+            return;
+        }
+
         ypaworld_func156__sub1(this);   // fill mapDescriptions (network maps)
         if (mapDescriptions.empty())
         {
@@ -4676,7 +5787,16 @@ void UserData::MpAutoDrive()
 
         GameShellUiOpenNetwork();
 
-        p_YW->_netDriver->SetMode(true);
+#ifdef UA_TEST_HOOKS
+        if ( getenv("UA_TEST_VERSUS_CODE") )
+        {
+            netSel = 0;
+            yw_NetOKProvider();
+            if ( !CoopPage::Versus::Active() ) { state = MP_DONE; return; }
+        }
+        else
+#endif
+            p_YW->_netDriver->SetMode(true);
         netPlayerName = callsign;
         p_YW->_netDriver->SetWantedName(netPlayerName);
         update_time_norm = 200;
@@ -4709,7 +5829,7 @@ void UserData::MpAutoDrive()
     {
         attempts++;
         fmt::printf("[MP-AUTO] connecting to %s as %s (attempt %d)\n",
-                    joinIp.c_str(), callsign.c_str(), attempts);
+                    Meet::GroupedCode(joinIp) ? std::string("[code]") : JoinTarget::LogText(joinIp), callsign.c_str(), attempts);   // (a text that reads as a code is not printed)
 
         if (attempts == 1)
         {
@@ -4723,13 +5843,32 @@ void UserData::MpAutoDrive()
             p_YW->_netDriver->Reset(NULL);
         }
 
-        p_YW->_netDriver->SetMode(false);
+#ifdef UA_TEST_HOOKS
+        if ( getenv("UA_TEST_VERSUS_CODE") )
+        {
+            netSel = 1;
+            yw_NetOKProvider();
+            if ( !CoopPage::Versus::Active() ) { state = MP_DONE; return; }
+        }
+        else
+#endif
+            p_YW->_netDriver->SetMode(false);
         netPlayerName = callsign;
         p_YW->_netDriver->SetWantedName(netPlayerName);
         update_time_norm = 200;
         flush_time_norm = 200;
         netSelMode = NETSCREEN_ENTER_IP;
 
+#ifdef UA_TEST_HOOKS
+        if ( const char *code = getenv("UA_TEST_VERSUS_CODE") )
+        {
+            netName = code;
+            netNameCurPos = netName.size();
+            CoopPage::Versus::Join(p_YW, netName);
+            state = MP_DONE;
+            return;
+        }
+#endif
         ConnectToServer(joinIp);        // on success -> JoinLobbyLessGame()
 
         if (netSelMode == NETSCREEN_INSESSION)
@@ -4739,10 +5878,19 @@ void UserData::MpAutoDrive()
                         netLevelID, netLevelName.c_str());
             state = MP_DONE;
         }
+        else if ( p_YW->_netDriver->LastRefusal() != NetJoin::REFUSE_NONE &&
+                  p_YW->_netDriver->LastRefusal() != NetJoin::REFUSE_NO_ANSWER )
+        {
+            // the host answered "no": waiting does not help (the address screen shows why)
+            std::string l1, l2;
+            yw_NetRefusalLines(p_YW->_netDriver, &l1, &l2);
+            fmt::printf("[MP-AUTO] refused (reason %d): %s | %s\n", (int)p_YW->_netDriver->LastRefusal(), l1, l2);
+            state = MP_DONE;
+        }
         else if (attempts >= 60)
         {
             fmt::printf("[MP-AUTO] no host at %s after %d attempts, giving up (menu stays usable)\n",
-                        joinIp.c_str(), attempts);
+                        JoinTarget::LogText(joinIp), attempts);
             state = MP_DONE;
         }
         else
@@ -4765,7 +5913,10 @@ void UserData::MpAutoDrive()
             }
             fmt::printf("[MP-AUTO] auto-starting network game (level %d)\n", netLevelID);
             sub_46DC1C();               // broadcast UAMSG_LOAD + ACTION_NETPLAY
-            state = MP_DONE;
+            if ( envAction.action == EnvAction::ACTION_NETPLAY )
+                state = MP_DONE;
+            else
+                frames = 120;           // held (a player's data not confirmed yet): try again in ~2 s
         }
         else
         {
@@ -4833,6 +5984,21 @@ static void yw_ConfirmDo(UserData *u, int mode, ConfirmBox::Action act)
     case ConfirmBox::ACT_KEYSASK_MODERN:
         yw_KeysAskAnswer(u, act == ConfirmBox::ACT_KEYSASK_MODERN);
         break;
+    case ConfirmBox::ACT_JOINLINK_JOIN:
+        // a new press on JOIN: Join a friend opens with the link's invite and waits for Enter (never joins by itself)
+        printf("[JOINLINK] JOIN: the Co-op page opens on Join a friend\n");
+        if ( u->EnvMode == ENVMODE_TITLE && JoinLink::Pending() )
+        {
+            // the press that answered is used up here: it never reaches the page (one press, one action)
+            u->Input->KbdLastHit = u->Input->KbdLastDown = Input::KC_NONE;
+            u->Input->ClickInf.flag = 0;
+            CoopPage::Open(u->p_YW);
+        }
+        break;
+    case ConfirmBox::ACT_JOINLINK_BACK:
+        JoinLink::Take();   // used up: the title stays, nothing joins
+        printf("[JOINLINK] BACK: the link is dropped\n");
+        break;
     case ConfirmBox::ACT_TUNING_TURN_OFF:
         // Enemy commanders with a tuning file: OK = rename it and use the switch; CANCEL / Esc = keep the file
         u->CommanderTurnOffFile();
@@ -4894,23 +6060,50 @@ void UserData::GameShellUiHandleInput()
 {
     int v3 = 0;
 
+    // first, before any screen or box reads a key: the fresh-press rule for Enter, the mouse before the keys, and the
+    // controller's D-pad / A / B on the Options pages that read them (src/options_pages.h)
+    OptionsPreInput(Input);
+
     // the restart offer after OK in Options, and the first-start look choice once the title menu is up
     Newcomer::ShellFrame(p_YW); // START HERE: Training Mission 1's briefing once the campaign map is up
     if ( s_titleHiddenForBox && confirmMode != 7 && confirmMode != 8 && confirmMode != 9 && confirmMode != ConfirmBox::NEWCOMER &&
-         confirmMode != ConfirmBox::KEYS_ASK )
+         confirmMode != ConfirmBox::KEYS_ASK && confirmMode != ConfirmBox::JOIN_LINK )
     {
         s_titleHiddenForBox = false;
         if ( EnvMode == ENVMODE_TITLE && titel_button )
             titel_button->ShowScreen();
     }
+#ifdef UA_TEST_HOOKS
     {
-        static int titleFrames = 0;
+        // test aid: UA_TEST_RESTART_AT=<frames> asks for RESTART NOW after that many title frames with no box or page
+        // up (as the restart offer's RESTART NOW does); once: the variable is cleared for the new start
+        static int raFrames = 0;
+        raFrames = EnvMode == ENVMODE_TITLE && !confirmMode && !CoopPage::IsOpen() ? raFrames + 1 : 0;
+        if ( const char *ra = getenv("UA_TEST_RESTART_AT") )
+            if ( atoi(ra) > 0 && raFrames >= atoi(ra) && !confirmMode && !AppRestart::Requested() )
+            {
+                printf("[SEQ] test aid: RESTART NOW at title frame %d\n", raFrames);
+#ifdef _WIN32
+                _putenv("UA_TEST_RESTART_AT=");
+#else
+                unsetenv("UA_TEST_RESTART_AT");
+#endif
+                AppRestart::Request("test aid");
+            }
+    }
+#endif
+    {
+        static int titleFrames = 0, bareFrames = 0;
         titleFrames = EnvMode == ENVMODE_TITLE ? titleFrames + 1 : 0;
+        // a page over the title keeps title mode: the title's boxes wait until the bare title shows again
+        const bool titlePage = CoopPage::IsOpen() || SkirmishPage::IsOpen() || CinemaPage::IsOpen();
+        bareFrames = EnvMode == ENVMODE_TITLE && !titlePage ? bareFrames + 1 : 0;
         // the title's own boxes, one at a time and in order (src/title_boxes.h)
         TitleBoxes::State tb;
         tb.boxOpen = confirmMode != 0;
         tb.onTitle = EnvMode == ENVMODE_TITLE;
-        tb.titleFrames = titleFrames;
+        tb.pageOpen = titlePage;
+        tb.titleFrames = bareFrames;
         tb.restartDue = _restartPromptDue;
         tb.lookDue = GfxSettings::LookChoiceDue();
         tb.benchPending = GfxSettings::BenchPending();
@@ -4923,6 +6116,14 @@ void UserData::GameShellUiHandleInput()
         if ( s_keysAskCandidate < 0 && titleFrames >= 30 && EnvMode == ENVMODE_TITLE && !confirmMode )
             s_keysAskCandidate = yw_KeysAskDue(this, true) ? 1 : 0; // once per title visit (logged): wait for it only if it can come
         tb.keysCandidate = s_keysAskCandidate != 0;
+        static bool noteRead = false;
+        if ( !noteRead && EnvMode == ENVMODE_TITLE )
+        {
+            noteRead = true;
+            yw_JoinLinkReadNote();
+        }
+        tb.joinLinkPending = JoinLink::Pending();
+        tb.joinLinkVisit = s_joinLinkVisit;
         switch ( TitleBoxes::Next(tb) )
         {
         case TitleBoxes::BOX_RESTART:
@@ -4941,6 +6142,9 @@ void UserData::GameShellUiHandleInput()
             else
                 yw_KeysAskDue(this, true);      // no longer due: says why
             break;
+        case TitleBoxes::BOX_JOINLINK:
+            yw_ShowJoinLinkBox(this);
+            break;
         case TitleBoxes::BOX_RESFIT:
             ShowResFitPrompt();
             break;
@@ -4956,6 +6160,7 @@ void UserData::GameShellUiHandleInput()
         if ( titleFrames == 0 )
         {
             s_newcomerChecked = false;
+            s_joinLinkVisit = false;
             s_keysAskChecked = false;
             s_keysAskCandidate = -1;
         }
@@ -5014,17 +6219,19 @@ void UserData::GameShellUiHandleInput()
                 keysAskFrames = 0;
             }
         }
-#endif
-        // dev aid: UA_LOOK_ANSWER=1998|reforged[:<frames>] / UA_RESTART_ANSWER=now|later[:<frames>] answer the
-        // look choice / the restart offer after that many frames (60) on screen. Inert unless set.
+        // dev aid: UA_LOOK_ANSWER=1998|reforged[:<frames>] / UA_RESTART_ANSWER=now|later[:<frames>] answer the look choice /
+        // the restart offer after that many frames (60) on screen. Inert unless set. (UA_JOINLINK_ANSWER=join|back: test
+        // builds only, a join link is never answered without the player)
+        const bool joinLinkAid = confirmMode == ConfirmBox::JOIN_LINK;
         static int askedFrames = 0;
         // UA_COMMANDER_ANSWER=use|keep[:<frames>] answers the tuning file box the same way; UA_INFO_ANSWER=ok[:<frames>]
         // presses OK on an information box (Edit tuning file, browser could not be opened).
         const bool info = confirmMode == ConfirmBox::TUNING_INFO || confirmMode == ConfirmBox::URL_FAILED;
-        askedFrames = (confirmMode == 7 || confirmMode == 8 || confirmMode == 9 || confirmMode == 10 || confirmMode == ConfirmBox::NEWCOMER || info) ? askedFrames + 1 : 0;
+        askedFrames = (confirmMode == 7 || confirmMode == 8 || confirmMode == 9 || confirmMode == 10 || confirmMode == ConfirmBox::NEWCOMER || joinLinkAid || info) ? askedFrames + 1 : 0;
         const char *ans = getenv(info ? "UA_INFO_ANSWER" : confirmMode == 8 ? "UA_LOOK_ANSWER" : (confirmMode == 9 ? "UA_RES_ANSWER"
                                  : (confirmMode == 10 ? "UA_COMMANDER_ANSWER"
-                                 : (confirmMode == ConfirmBox::NEWCOMER ? "UA_NEWCOMER_ANSWER" : "UA_RESTART_ANSWER"))));
+                                 : (confirmMode == ConfirmBox::NEWCOMER ? "UA_NEWCOMER_ANSWER"
+                                 : (joinLinkAid ? "UA_JOINLINK_ANSWER" : "UA_RESTART_ANSWER")))));
         // UA_KEYS_ANSWER=<answer>,<answer>...[:<frames>] answers the keys page's questions in turn, each after that
         // many frames (60) on screen: ok / keep / 1998 = the left button, cancel / replace / wasd = the right one, esc
         {
@@ -5070,7 +6277,8 @@ void UserData::GameShellUiHandleInput()
             {
                 const bool ok = info ? true : confirmMode == 8 ? strncmp(ans, "1998", 4) != 0
                               : ((confirmMode == 9 || confirmMode == 10) ? strncmp(ans, "use", 3) == 0
-                              : (confirmMode == ConfirmBox::NEWCOMER ? strncmp(ans, "start", 5) == 0 : strncmp(ans, "now", 3) == 0));
+                              : (confirmMode == ConfirmBox::NEWCOMER ? strncmp(ans, "start", 5) == 0
+                              : (confirmMode == ConfirmBox::JOIN_LINK ? strncmp(ans, "join", 4) == 0 : strncmp(ans, "now", 3) == 0)));
                 const int mode = confirmMode;
                 printf("[SEQ] dev aid: confirm mode %d answered %s\n", mode, ok ? "ok" : "cancel");
                 sub_46D960();
@@ -5078,6 +6286,7 @@ void UserData::GameShellUiHandleInput()
                 askedFrames = 0;
             }
         }
+#endif
     }
 
     // the keyboard layout changed (system settings): the key names follow (desktop)
@@ -5111,10 +6320,28 @@ void UserData::GameShellUiHandleInput()
     // the CINEMA page (title screen) likewise (src/cinema_page.h)
     if ( CinemaPage::IsOpen() && !ReportBox::IsOpen() )
     {
-        if ( EnvMode == ENVMODE_TITLE )
+        if ( EnvMode == ENVMODE_TITLE && !confirmMode )   // (an open box owns the input: the page waits)
             CinemaPage::Handle(p_YW, Input);
         else
             CinemaPage::Close(p_YW);
+    }
+
+    // and the SKIRMISH page (src/skirmish_page.h)
+    if ( SkirmishPage::IsOpen() && !ReportBox::IsOpen() )
+    {
+        if ( EnvMode == ENVMODE_TITLE && !confirmMode )   // (an open box owns the input: the page waits)
+            SkirmishPage::Handle(p_YW, Input);
+        else
+            SkirmishPage::Close(p_YW);
+    }
+
+    // and the CO-OP CAMPAIGN page (src/coop_page.h)
+    if ( CoopPage::IsOpen() && !ReportBox::IsOpen() )
+    {
+        if ( EnvMode == ENVMODE_TITLE && !confirmMode )   // (an open box owns the input: the page waits)
+            CoopPage::Handle(p_YW, Input);
+        else
+            CoopPage::Close(p_YW);
     }
 
     if ( Input->ClickInf.flag & TClickBoxInf::FLAG_BTN_DOWN )
@@ -5122,6 +6349,7 @@ void UserData::GameShellUiHandleInput()
 
     if ( netSelMode != NETSCREEN_MODE_SELECT )
         yw_HandleNetMsg(p_YW);
+    CoopPage::Frame(p_YW);   // a co-op campaign session after the network messages (src/coop_page.h)
 
     if ( netSelMode == NETSCREEN_SESSION_SELECT )
     {
@@ -5147,6 +6375,8 @@ void UserData::GameShellUiHandleInput()
     NC_STACK_button::button_66arg v410;
 
     v410.field_4 = 0;
+    v410.butID = ReportBox::kFeedbackButton;
+    sub_bar_button->Disable(&v410);
     v410.butID = 1015;
     sub_bar_button->Disable(&v410);
     v410.butID = 1011;
@@ -5178,6 +6408,12 @@ void UserData::GameShellUiHandleInput()
     titel_button->Disable(&v410);
     v410.butID = UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_MULTIPLAYER;
     titel_button->Disable(&v410);
+    v410.butID = UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_SKIRMISH;
+    titel_button->Disable(&v410);
+    v410.butID = UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_COOP;
+    titel_button->Disable(&v410);
+    v410.butID = UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_CONTINUE;
+    titel_button->Disable(&v410);
 
     NC_STACK_button::button_arg76 v393;
     v393.ypos = -1;
@@ -5196,13 +6432,16 @@ void UserData::GameShellUiHandleInput()
     sub_bar_button->setXYWidth(&v393);
 
     sub_bar_button->SetText(1019,  Locale::Text::GlobMap(Locale::GLOBMAP_GOBACK));
+    if ( CoopMap::Shown() )   // the shared co-op map's back button goes to the co-op lobby
+        sub_bar_button->SetText(1019, Locale::Text::Advanced(Locale::ADV_MAP_BACK));
 
     if ( p_YW->_levelInfo.State != TLevelInfo::STATE_MENU )
     {
         if ( p_YW->_levelInfo.State != TLevelInfo::STATE_DEBRIEFING && !GameIsOver )
         {
             v410.butID = 1014;
-            sub_bar_button->Enable(&v410);
+            if ( !CoopPage::GuestBriefing() )   // a co-op guest's briefing: the host starts the mission (BACK stays)
+                sub_bar_button->Enable(&v410);
 
             v393.butID = 1014;
             v393.xpos = p_YW->_screenSize.x - dword_5A50B6_h;
@@ -5225,6 +6464,9 @@ void UserData::GameShellUiHandleInput()
             sub_bar_button->setXYWidth(&v393);
 
             sub_bar_button->SetText(1019, Locale::Text::Advanced(Locale::ADV_CONTINUE));
+            v410.butID = ReportBox::kFeedbackButton;
+            if ( ReportBox::CanShow(p_YW) ) sub_bar_button->Enable(&v410);
+            sub_bar_button->SetText(ReportBox::kFeedbackButton, ReportBox::MenuLabel(p_YW));
         }
 
         v410.butID = 1019;
@@ -5273,6 +6515,15 @@ void UserData::GameShellUiHandleInput()
 
         v410.butID = UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_MULTIPLAYER;
         titel_button->Enable(&v410);
+
+        v410.butID = UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_SKIRMISH;
+        titel_button->Enable(&v410);
+
+        v410.butID = UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_COOP;
+        titel_button->Enable(&v410);
+
+        v410.butID = UIWidgets::MAIN_MENU_WIDGET_IDS::BTN_CONTINUE;
+        titel_button->Enable(&v410);
     }
     else if ( EnvMode == ENVMODE_SINGLEPLAY || EnvMode == ENVMODE_TUTORIAL )
     {
@@ -5284,7 +6535,8 @@ void UserData::GameShellUiHandleInput()
                 sgmSaveExist = 2; // No, and We check it, so do not check it twice
         }
 
-        if ( sgmSaveExist == 1 )
+        // (the shared co-op map: no saved missions, no save page; GO BACK is the lobby)
+        if ( sgmSaveExist == 1 && !CoopMap::Shown() )
         {
             v410.butID = 1015;
             sub_bar_button->Enable(&v410);
@@ -5294,7 +6546,8 @@ void UserData::GameShellUiHandleInput()
         sub_bar_button->Enable(&v410);
 
         v410.butID = 1020;
-        sub_bar_button->Enable(&v410);
+        if ( !CoopMap::Shown() )
+            sub_bar_button->Enable(&v410);
     }
 
     if ( confirmMode )
@@ -5356,6 +6609,30 @@ void UserData::GameShellUiHandleInput()
         }
     }
 
+    if ( confirmMode == ConfirmBox::JOIN_LINK )
+    {
+        // "Join this game?" with a controller alone (TV mode off: no pointer): a fresh A = JOIN, B = BACK. With TV
+        // mode's pointer in use A is its click (one target) and B its Esc. The Esc key is always BACK, even when the
+        // menu key was moved to another key (the hotkey below then never comes).
+        const uint32_t pad = NC_STACK_winp::TakePadPresses();
+        const bool ptr = NC_STACK_winp::PadPointerOn();
+        ++s_joinLinkFrame;
+        const bool padJoin = !ptr && (pad & (1u << PadRemap::BTN_A)) && s_joinLinkFresh.Takes(s_joinLinkFrame, false);
+        if ( (Input->KbdLastHit == Input::KC_RETURN || Input->KbdLastHit == Input::KC_NUMENTER)
+             && !s_joinLinkFresh.Takes(s_joinLinkFrame, NC_STACK_winp::LastHitWasRepeat()) )
+            Input->KbdLastHit = Input->KbdLastDown = Input::KC_NONE;   // a held Enter (or one from before it showed) is not JOIN
+        const bool padBack = !ptr && (pad & (1u << PadRemap::BTN_B));
+        const bool escKey = Input->KbdLastHit == Input::KC_ESCAPE && Input->HotKeyID != 24;
+        if ( padJoin || padBack || escKey )
+        {
+            printf("[JOINLINK] %s\n", padJoin ? "the controller's A: JOIN" : (padBack ? "the controller's B: BACK" : "the Esc key: BACK"));
+            const int mode = confirmMode;
+            sub_46D960();
+            yw_ConfirmLookRestart(this, mode, padJoin);
+            Input->KbdLastHit = Input->KbdLastDown = Input::KC_NONE;
+            Input->HotKeyID = -1;
+        }
+    }
     if ( confirmMode )
     {
         if ( Input->HotKeyID == 24 )
@@ -5417,17 +6694,88 @@ void UserData::GameShellUiHandleInput()
     // F1 = Help on the title and Options screens (the 1998 Help action is unbound by default; in a mission
     // F1 stays Next Commander). First keydown only, never while a box asks something.
     const bool f1 = NC_STACK_winp::TakeHelpKeyPress() && !v3;
-    if ( EnvMode == ENVMODE_TITLE && (Input->HotKeyID == 43 || (f1 && !CinemaPage::IsOpen())) )
+    if ( EnvMode == ENVMODE_TITLE && (Input->HotKeyID == 43 || (f1 && !CinemaPage::IsOpen() && !SkirmishPage::IsOpen() && !CoopPage::IsOpen())) )
         p_YW->_helpURL = Locale::Text::Help(Locale::HELP_MAIN);
 
+    // CONTINUE (src/continue_logic.h): looked at again on every arrival at the title, after a profile change and when
+    // the title was built again; the map's choice from it ends when the map is left
+    bool continueFire = false, continueArmed = false;
+    NC_STACK_button::ResCode titleEnter;   // Enter on the title's highlighted button (not Continue)
+    {
+        static int lastMode = -1;
+        static std::string lastUser;
+        if ( EnvMode != ENVMODE_SINGLEPLAY )
+            p_YW->_continueMapChoice = 0;
+        if ( EnvMode == ENVMODE_TITLE && (continueDirty || lastMode != ENVMODE_TITLE || lastUser != UserName) )
+        {
+            continueDirty = false;
+            lastUser = UserName;
+            ContinueRefresh();
+        }
+        lastMode = EnvMode;
+
+        // a fresh press only: Enter (main or keypad) that is not a key repeat, or a click, on the uncovered title, with
+        // no key or button held since something covered it (a box, a page, a prompt) or since before the title was up
+        static ContinueLogic::Arm arm;
+        const bool interactive = EnvMode == ENVMODE_TITLE && titleContinueShown && titel_button->visible && !v3 && !confirmMode &&
+                                 p_YW->_levelInfo.State == TLevelInfo::STATE_MENU && !CinemaPage::IsOpen() && !SkirmishPage::IsOpen() && !CoopPage::IsOpen() && !ImportPage::IsOpen() &&
+                                 !PadPage::IsOpen() && !ReportBox::IsOpen();
+        const bool enterDown = Input->KbdLastDown == Input::KC_RETURN || Input->KbdLastDown == Input::KC_NUMENTER;
+        const bool enterHit = (Input->KbdLastHit == Input::KC_RETURN || Input->KbdLastHit == Input::KC_NUMENTER) &&
+                              !NC_STACK_winp::LastHitWasRepeat();
+        const bool held = enterDown || (Input->ClickInf.flag & (TClickBoxInf::FLAG_LM_DOWN | TClickBoxInf::FLAG_LM_HOLD));
+        continueArmed = arm.armed && interactive;
+        continueFire = ContinueLogic::Fires(arm, interactive, enterHit);
+        ContinueLogic::ArmFrame(arm, interactive, held);
+        // the title's one highlighted button (the Reforged drawing, src/campaign_ui.h TitleFocus): Enter acts on it, with
+        // Continue's fresh-press rule; on Continue it is Continue as above
+        static ContinueLogic::Arm enterArm;
+        const bool titleFree = EnvMode == ENVMODE_TITLE && titel_button->visible && !v3 && !confirmMode &&
+                               p_YW->_levelInfo.State == TLevelInfo::STATE_MENU && !CinemaPage::IsOpen() && !SkirmishPage::IsOpen() &&
+                               !CoopPage::IsOpen() && !ImportPage::IsOpen() && !PadPage::IsOpen() && !ReportBox::IsOpen();
+        const bool enterFires = ContinueLogic::Fires(enterArm, titleFree, enterHit);
+        ContinueLogic::ArmFrame(enterArm, titleFree, held);
+        CampaignUI::TitleFocusFrame(p_YW, titel_button, Input, titleFree);
+        if ( titleFree && CampaignUI::TitleFocusShown() )
+        {
+            const int f = CampaignUI::TitleFocus(p_YW, titel_button);
+            if ( f >= 0 && titel_button->field_d8[f].button_id != UIWidgets::BTN_CONTINUE )
+            {
+                continueFire = false;
+                if ( enterFires )
+                {
+                    titleEnter = NC_STACK_button::ResCode(titel_button->field_d8[f].up_id, titel_button->field_d8[f].button_id);
+                    Input->KbdLastHit = Input::KC_NONE;
+                    printf("title: Enter on the highlighted button %d (id %d)\n", f, titel_button->field_d8[f].button_id);
+                }
+            }
+        }
+        // a join link (src/join_link.h): asked on the title as soon as it is free (TitleBoxes BOX_JOINLINK), not only
+        // when Continue is shown
+    }
+    if ( continueFire )
+    {
+        Input->KbdLastHit = Input::KC_NONE;
+        ContinuePressed();
+    }
+
     r = titel_button->ProcessWidgetsEvents(Input);
+    if ( titleEnter && !r.code )
+        r = titleEnter;
 
     if ( r )
     {
         if ( r.btn )
             ShowToolTip(r.btn);
 
-        if ( r.code == UIWidgets::MAIN_MENU_EVENT_IDS::BTN_SAVE_LOAD_UP )
+        if ( r.code == UIWidgets::MAIN_MENU_EVENT_IDS::BTN_CONTINUE_UP )
+        {
+            if ( continueArmed )   // the release of a click that began on the uncovered title
+                ContinuePressed();
+            else
+                printf("[SEQ] continue: a click that did not start on the uncovered title: ignored\n");
+        }
+        else if ( r.code == UIWidgets::MAIN_MENU_EVENT_IDS::BTN_SAVE_LOAD_UP )
         {
             ShowSaveLoadMenu();
             diskEnterFromMapSelect = false;
@@ -5473,25 +6821,38 @@ void UserData::GameShellUiHandleInput()
         {
             CinemaPage::Open(p_YW);
         }
+        else if ( r.code == UIWidgets::MAIN_MENU_EVENT_IDS::BTN_SKIRMISH_UP )
+        {
+            SkirmishPage::Open(p_YW);
+        }
+        else if ( r.code == UIWidgets::MAIN_MENU_EVENT_IDS::BTN_COOP_UP )
+        {
+            CoopPage::Open(p_YW);
+        }
     }
 
-    if ( (EnvMode == ENVMODE_SINGLEPLAY || EnvMode == ENVMODE_TUTORIAL) && Input->HotKeyID == 24 )
+    // (a co-op guest's deferred leave of the debriefing comes due as an Esc, kill_credit_hooks.h TakeCloseDue)
+    if ( (EnvMode == ENVMODE_SINGLEPLAY || EnvMode == ENVMODE_TUTORIAL) && (Input->HotKeyID == 24 || CoopDebrief::TakeCloseDue()) )
     {
         if ( p_YW->_levelInfo.State != TLevelInfo::STATE_MENU )
         {
-            sub_4EDCD8(p_YW);
-            if ( p_YW->_preferences & World::PREF_CDMUSICDISABLE )
+            if ( sub_4EDCD8(p_YW) )
             {
-                SFXEngine::SFXe.StopMusicTrack();
-                if ( shelltrack )
+                if ( p_YW->_preferences & World::PREF_CDMUSICDISABLE )
                 {
-                    SFXEngine::SFXe.SetMusicTrack(shelltrack, shelltrack__adv.min_delay, shelltrack__adv.max_delay);
-                    SFXEngine::SFXe.PlayMusicTrack();
+                    SFXEngine::SFXe.StopMusicTrack();
+                    if ( shelltrack )
+                    {
+                        SFXEngine::SFXe.SetMusicTrack(shelltrack, shelltrack__adv.min_delay, shelltrack__adv.max_delay);
+                        SFXEngine::SFXe.PlayMusicTrack();
+                    }
                 }
+                if ( returnToTitle )
+                    yw_returnToTitle();
             }
-            if ( returnToTitle )
-                yw_returnToTitle();
         }
+        else if ( CoopMap::Shown() )
+            CoopMap::Back(p_YW);   // Esc on the shared co-op map: the lobby page
         else
         {
             sub_bar_button->HideScreen();
@@ -5510,22 +6871,30 @@ void UserData::GameShellUiHandleInput()
             ShowToolTip(r.btn);
         switch ( r.code )
         {
+        case ReportBox::kFeedbackButton:
+            if ( p_YW->_levelInfo.State == TLevelInfo::STATE_DEBRIEFING )
+                ReportBox::Open(p_YW, "results");
+            return;
         case 1013:
             if ( p_YW->_levelInfo.State != TLevelInfo::STATE_MENU )
             {
-                sub_4EDCD8(p_YW);
-                if ( p_YW->_preferences & World::PREF_CDMUSICDISABLE )
+                if ( sub_4EDCD8(p_YW) )
                 {
-                    SFXEngine::SFXe.StopMusicTrack();
-                    if ( shelltrack )
+                    if ( p_YW->_preferences & World::PREF_CDMUSICDISABLE )
                     {
-                        SFXEngine::SFXe.SetMusicTrack(shelltrack, shelltrack__adv.min_delay, shelltrack__adv.max_delay);
-                        SFXEngine::SFXe.PlayMusicTrack();
+                        SFXEngine::SFXe.StopMusicTrack();
+                        if ( shelltrack )
+                        {
+                            SFXEngine::SFXe.SetMusicTrack(shelltrack, shelltrack__adv.min_delay, shelltrack__adv.max_delay);
+                            SFXEngine::SFXe.PlayMusicTrack();
+                        }
                     }
+                    if ( returnToTitle )
+                        yw_returnToTitle();
                 }
-                if ( returnToTitle )
-                    yw_returnToTitle();
             }
+            else if ( CoopMap::Shown() )
+                CoopMap::Back(p_YW);   // GO BACK on the shared co-op map: the lobby page
             else
             {
                 sub_bar_button->HideScreen();
@@ -5538,6 +6907,8 @@ void UserData::GameShellUiHandleInput()
 
         case 1019:
         {
+            if ( CoopPage::GuestBriefing() )
+                break;   // a co-op guest's briefing: the host starts the mission (src/coop_page.h)
             sgmSaveExist = 0;
             p_YW->_isNetGame = false;
 
@@ -5548,6 +6919,8 @@ void UserData::GameShellUiHandleInput()
         break;
 
         case 1021:
+            if ( CoopPage::InBriefing() || CoopMap::Shown() )
+                break;   // no saved games in a co-op briefing or on the shared map
             if ( ypaworld_func158__sub0__sub7() )
             {
                 ShowConfirmDialog(1, Locale::Text::Advanced(Locale::ADV_WANTTOLOAD)
@@ -5569,6 +6942,8 @@ void UserData::GameShellUiHandleInput()
             break;
 
         case 1026:
+            if ( CoopPage::InBriefing() || CoopMap::Shown() )
+                break;
             ShowSaveLoadMenu();
             diskEnterFromMapSelect = true;
             break;
@@ -5868,6 +7243,13 @@ void UserData::GameShellUiHandleInput()
 
     if ( EnvMode == ENVMODE_SETTINGS )
     {
+        // rows chosen and changed with the keys / the controller (src/options_pages.h); a key used there does
+        // nothing else (Enter with no row chosen is still OK below)
+        if ( OptionsKeys(Input) )
+        {
+            Input->KbdLastHit = Input::KC_NONE;
+            Input->KbdLastDown = Input::KC_NONE;
+        }
         if ( Input->KbdLastHit == Input::KC_RETURN )
         {
                         printf("Line = %d\n", __LINE__);
@@ -5912,6 +7294,10 @@ void UserData::GameShellUiHandleInput()
             GfxMenuCode(1454);   // Esc on the ADVANCED page: back to the Options page
         else if ( Input->KbdLastHit == Input::KC_ESCAPE && optionsPage == OptionsLayout::PAGE_DISPLAY )
             GfxMenuCode(OptionsLayout::CODE_BACK);   // Esc on Display and compatibility: back to the Options page
+        else if ( Input->KbdLastHit == Input::KC_ESCAPE && optionsPage == OptionsLayout::PAGE_SOUND )
+            GfxMenuCode(OptionsLayout::CODE_SOUNDBACK);   // Esc on Sound: back to the Options page
+        else if ( Input->KbdLastHit == Input::KC_ESCAPE && optionsPage == OptionsLayout::PAGE_GAME )
+            GfxMenuCode(OptionsLayout::CODE_GAMEBACK);    // Esc on Game: back to the Options page
         else if ( Input->KbdLastHit == Input::KC_ESCAPE )
         {
             sub_46A3C0();
@@ -5934,12 +7320,22 @@ void UserData::GameShellUiHandleInput()
     }
 
     r = video_button->ProcessWidgetsEvents(Input);
+    if ( optionsInjectCode )
+    {
+        // a button row clicked with the keys / controller (OptionsKeys): its click code, handled as the mouse's
+        if ( !r.code )
+            r = NC_STACK_button::ResCode(optionsInjectCode);
+        optionsInjectCode = 0;
+    }
 
     if ( r )
     {
         if ( r.btn )
             ShowToolTip(r.btn);
 
+        if ( OptionsRowEvent(r.code) )
+            ;   // a row's own event: tick boxes, sliders, page buttons (src/options_pages.h)
+        else
 #ifdef UA_VR_ENABLED
         if ( r.code == 1100 && VR::Active() )
         {
@@ -5986,20 +7382,6 @@ void UserData::GameShellUiHandleInput()
             confGFXFlags &= ~World::GFX_FLAG_SKYRENDER;
             _settingsChangeOptions |= 8;
         }
-        else if ( r.code == 1108 )
-        {
-            _settingsChangeOptions |= 0x40;
-        }
-        else if ( r.code == 1111 )
-        {
-            _settingsChangeOptions |= 2;
-            confSoundFlags &= ~World::SF_INVERTLR;
-        }
-        else if ( r.code == 1112 )
-        {
-            confSoundFlags |= World::SF_INVERTLR;
-            _settingsChangeOptions |= 2;
-        }
         else if ( r.code == 1113 )
         {
             confGFXFlags |= World::GFX_FLAG_16BITTEXTURE;
@@ -6009,19 +7391,6 @@ void UserData::GameShellUiHandleInput()
         {
             confGFXFlags &= ~World::GFX_FLAG_16BITTEXTURE;
             _settingsChangeOptions |= 4;
-        }
-        else if ( r.code == 1115 )
-        {
-            SFXEngine::SFXe.startSound(&samples1_info, 0);
-            _settingsChangeOptions |= 0x80;
-        }
-        else if ( r.code == 1117 )
-        {
-            SFXEngine::SFXe.sub_424000(&samples1_info, 0);
-        }
-        else if ( r.code == 1118 )
-        {
-            _settingsChangeOptions |= 0x100;
         }
         else if ( r.code == 1124 )
         {
@@ -6038,36 +7407,6 @@ void UserData::GameShellUiHandleInput()
         else if ( r.code == 1125 ) // Options CANCEL
         {
             sub_46A3C0();
-        }
-        else if ( r.code == 1126 )
-        {
-            confEnemyIndicator = true;
-            _settingsChangeOptions |= 0x20;
-        }
-        else if ( r.code == 1127 )
-        {
-            confEnemyIndicator = false;
-            _settingsChangeOptions |= 0x20;
-        }
-        else if ( r.code == 1128 )
-        {
-            _settingsChangeOptions |= 0x200;
-            confSoundFlags |= World::SF_CDSOUND;
-        }
-        else if ( r.code == 1129 )
-        {
-            confSoundFlags &= ~World::SF_CDSOUND;
-            _settingsChangeOptions |= 0x200;
-        }
-        else if ( r.code == 1130 )
-        {
-            _settingsChangeOptions |= 0x400;
-            confGFXFlags |= World::GFX_FLAG_WINDOWED;
-        }
-        else if ( r.code == 1131 )
-        {
-            confGFXFlags &= ~World::GFX_FLAG_WINDOWED;
-            _settingsChangeOptions |= 0x400;
         }
         else if ( r.code == 1132 )
         {
@@ -6109,16 +7448,6 @@ void UserData::GameShellUiHandleInput()
         {
             confMovieFillEnabled = false;
             _settingsChangeOptions |= 0x4000;
-        }
-        else if ( r.code == 1140 )
-        {
-            confWallSigEnabled = true;
-            _settingsChangeOptions |= 0x8000;
-        }
-        else if ( r.code == 1141 )
-        {
-            confWallSigEnabled = false;
-            _settingsChangeOptions |= 0x8000;
         }
 #ifdef UA_VR_ENABLED
         else if ( VR::Active() && r.code == 1142 ) // 1142-1146 = the Graphics rows when VR is off
@@ -6211,16 +7540,6 @@ void UserData::GameShellUiHandleInput()
             GfxMenuCode(r.code);
         else if ( r.code == OptionsLayout::CODE_TOGFX || r.code == OptionsLayout::CODE_BACK ) // Display page (flat only)
             GfxMenuCode(r.code);
-        else if ( r.code == OptionsLayout::CODE_SHOWFPS_ON || r.code == OptionsLayout::CODE_SHOWFPS_OFF ) // Show frame rate
-        {
-            confShowFps = r.code == OptionsLayout::CODE_SHOWFPS_ON;
-            _settingsChangeOptions |= 0x80000;
-        }
-        else if ( r.code == OptionsLayout::CODE_TIPS_ON || r.code == OptionsLayout::CODE_TIPS_OFF ) // Beginner tips
-        {
-            confTips = r.code == OptionsLayout::CODE_TIPS_ON;
-            _settingsChangeOptions |= 0x100000;
-        }
         else if ( r.code == OptionsLayout::CODE_TIPSRESET ) // Reset tips: at once (all cards again, the title card back)
         {
             Newcomer::ResetTips(p_YW);
@@ -6350,24 +7669,12 @@ void UserData::GameShellUiHandleInput()
     }
 #endif
 
-    NC_STACK_button::Slider *v67 = video_button->GetSliderData(1159);
-    
-    video_button->SetText(1158, fmt::sprintf("%d", v67->value));
-    confFxNumber = v67->value;
+    // the sliders' values (explosions, sound and music volume, and any slider row): number, Options copy, preview
+    OptionsSlidersFrame();
 
-    v67 = video_button->GetSliderData(1152);
-
-    video_button->SetText(1153, fmt::sprintf("%d", v67->value));
-    confSoundVolume = v67->value;
-
-    SFXEngine::SFXe.setMasterVolume(confSoundVolume);
-
-    v67 = video_button->GetSliderData(1154);
-
-    video_button->SetText(1155, fmt::sprintf("%d", v67->value));
-    confMusicVolume = v67->value;
-
-    SFXEngine::SFXe.SetMusicVolume(confMusicVolume);
+    // the keys' focus mark on the Options pages (and off them when the page closed)
+    if ( optionsMarkId || optionsFocus >= 0 )
+        OptionsFocusMark();
 
     if ( EnvMode == ENVMODE_SELPLAYER && !ImportPage::IsOpen() ) //Load/Save (the import page takes the keys while open)
     {
@@ -6386,7 +7693,8 @@ void UserData::GameShellUiHandleInput()
                 else if ( Input->KbdLastHit == Input::KC_RETURN )
                 {
 //                                printf("Line = %d\n", __LINE__);
-                    if (CheckValidUsername(userNameDir))
+                    // (the folder-name rule applies only when a profile is made: below; an existing one is loaded,
+                    // overwritten or deleted by its list entry)
                     {
                         switch ( diskScreenMode )
                         {
@@ -6396,7 +7704,7 @@ void UserData::GameShellUiHandleInput()
                                 ShowConfirmDialog(3, Locale::Text::Advanced(Locale::ADV_WANTOVERWRITE)
                                             , Locale::Text::Advanced(Locale::ADV_EXISTSAVEDGAME), 0);
                             }
-                            else if (userNameDir.size() > 0)
+                            else if (userNameDir.size() > 0 && CheckValidUsername(userNameDir))
                             {
                                 sb_0x46ca74();
                             }
@@ -6412,7 +7720,7 @@ void UserData::GameShellUiHandleInput()
                                 ShowConfirmDialog(6, Locale::Text::Advanced(Locale::ADV_WANTOVERWRITE)
                                             , Locale::Text::Advanced(Locale::ADV_EXISTSAVEDGAME), 0);
                             }
-                            else if (userNameDir.size() > 0)
+                            else if (userNameDir.size() > 0 && CheckValidUsername(userNameDir))
                             {
                                 sb_0x46cdf8();
                             }
@@ -6568,7 +7876,8 @@ void UserData::GameShellUiHandleInput()
         }
         else if ( r.code == 1164)
         {
-            if (CheckValidUsername(userNameDir))
+            // (the folder-name rule applies only when a profile is made: below; an existing one is loaded,
+            // overwritten or deleted by its list entry)
             {
                 switch ( diskScreenMode )
                 {
@@ -6578,7 +7887,7 @@ void UserData::GameShellUiHandleInput()
                         ShowConfirmDialog(3, Locale::Text::Advanced(Locale::ADV_WANTOVERWRITE)
                                     , Locale::Text::Advanced(Locale::ADV_EXISTSAVEDGAME), 0);
                     }
-                    else
+                    else if (CheckValidUsername(userNameDir))
                     {
                         sb_0x46ca74();
                     }
@@ -6592,7 +7901,7 @@ void UserData::GameShellUiHandleInput()
                         ShowConfirmDialog(6, Locale::Text::Advanced(Locale::ADV_WANTOVERWRITE)
                                     , Locale::Text::Advanced(Locale::ADV_EXISTSAVEDGAME), 0);
                     }
-                    else
+                    else if (CheckValidUsername(userNameDir))
                     {
                         sb_0x46cdf8();
                     }
@@ -6945,6 +8254,11 @@ void UserData::GameShellUiHandleInput()
     uamessage_fraction fracMsg;
 
     r = network_button->ProcessWidgetsEvents(Input);
+    if ( r.code == ReportBox::kFeedbackButton )
+    {
+        ReportBox::Open(p_YW, "multiplayer");
+        return;
+    }
 
     if ( r )
     {
@@ -7035,6 +8349,11 @@ void UserData::GameShellUiHandleInput()
 
         case NETSCREEN_ENTER_IP:
             if ( r.code == 1200 ){
+                if ( CoopPage::Versus::Active() )
+                {
+                    CoopPage::Versus::Join(p_YW, netName);
+                    break;
+                }
                 if ( !netName.empty() )
                 {
                     std::string ip = netName;
@@ -7297,9 +8616,13 @@ void UserData::GameShellUiHandleInput()
     {
         if ( Input->KbdLastHit != Input::KC_NONE || Input->chr || Input->HotKeyID >= 0 )
         {
-            if ( nInputMode )
+            const bool shortcut = Input::Engine.GetKeyState(Input::KC_CTRL) || (SDL_GetModState() & KMOD_GUI);
+            const bool paste = shortcut && Input->KbdLastHit == Input::KC_V && netSelMode == NETSCREEN_ENTER_IP;
+            const bool copy = shortcut && Input->KbdLastHit == Input::KC_C && netSelMode == NETSCREEN_INSESSION &&
+                              CoopPage::Versus::Active();
+            if ( copy ) CoopPage::Versus::Copy();
+            if ( nInputMode && !copy && !paste && !CoopPage::Versus::Busy() )
             {
-                
                 uint32_t v233;
 
                 if ( netSelMode == NETSCREEN_ENTER_NAME )
@@ -7399,6 +8722,11 @@ void UserData::GameShellUiHandleInput()
                 
                 case NETSCREEN_ENTER_IP:
                     {
+                        if ( CoopPage::Versus::Active() )
+                        {
+                            CoopPage::Versus::Join(p_YW, netName);
+                            break;
+                        }
                         if ( !netName.empty() )
                         {
                             std::string ip = netName;
@@ -7469,18 +8797,17 @@ void UserData::GameShellUiHandleInput()
                 }
             }
             
-            if ( netSelMode == NETSCREEN_ENTER_IP && Input->KbdLastHit == Input::KC_V && Input::Engine.GetKeyState(Input::KC_CTRL) )
+            if ( paste && !CoopPage::Versus::Busy() )
             {
-                char * clpbrd = SDL_GetClipboardText();
-                if (clpbrd)
+                if ( char *text = SDL_GetClipboardText() )
                 {
-                    IPaddress tmp;
-                    if (SDLNet_ResolveHost(&tmp, clpbrd, 0) == 0)
+                    const std::string value = CoopPage::Versus::Active() ? Meet::Display(Meet::Code(text)) : std::string(text);
+                    if ( !value.empty() && value.size() <= 38 && value.find_first_of("\r\n\t") == std::string::npos )
                     {
-                        netName = clpbrd;
+                        netName = value;
                         netNameCurPos = netName.size();
                     }
-                    SDL_free(clpbrd);
+                    SDL_free(text);
                 }
             }
 
@@ -7496,7 +8823,9 @@ void UserData::GameShellUiHandleInput()
     {
         if ( netSelMode == NETSCREEN_INSESSION && envAction.action != EnvAction::ACTION_NETPLAY )
         {
-            if ( p_YW->_netDriver->GetPlayerCount()   <   p_YW->_globalMapRegions.MapRegions[ netLevelID ].RoboCount )
+            // the places: the map's stations; a shared station's session has its four seats (src/net_seats.h)
+            const int places = g_netShared.Host() ? NetSeats::kSeats : p_YW->_globalMapRegions.MapRegions[ netLevelID ].RoboCount;
+            if ( (int)p_YW->_netDriver->GetPlayerCount() < places )
             {
                 if ( blocked )
                 {
@@ -7508,7 +8837,7 @@ void UserData::GameShellUiHandleInput()
             }
             else if ( !blocked )
             {
-                int v357 = 1;
+                int v357 = NC_STACK_windp::LOCK_FULL;   // every place taken: a late joiner is told "full"
                 p_YW->_netDriver->LockSession(&v357);
 
                 blocked = true;
@@ -7538,6 +8867,15 @@ void UserData::GameShellUiHandleInput()
     network_button->Disable(&v410);
 
     network_button->SetText(1201, Locale::Text::Common(Locale::CMN_OK));
+    v410.butID = ReportBox::kFeedbackButton;
+    if ( ReportBox::CanShow(p_YW) )
+    {
+        network_button->Enable(&v410);
+        network_button->SetText(ReportBox::kFeedbackButton, CoopPage::JoinFeedback(p_YW).empty()
+            ? ReportBox::MenuLabel(p_YW) : Locale::Text::Advanced(Locale::ADV_FB_PROBLEM));
+    }
+    else
+        network_button->Disable(&v410);
 
     v410.butID = 1220;
     network_button->Disable(&v410);
@@ -7642,7 +8980,8 @@ void UserData::GameShellUiHandleInput()
 
         network_button->setXYWidth(&v393);
 
-        std::string tmp = netName;
+        std::string tmp = netSelMode == NETSCREEN_ENTER_IP && CoopPage::Versus::Active() ?
+                          CoopPage::Versus::Shown(netName) : netName;
         if (tmp.size() >= (size_t)netNameCurPos)
             tmp.insert(netNameCurPos, 1, '_');
         
@@ -7672,11 +9011,12 @@ void UserData::GameShellUiHandleInput()
 
         network_button->Disable(&v410);
 
-        network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_TITLE, Locale::Text::Netdlg(Locale::NETDLG_SELPROV));
+        network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_TITLE, CoopPage::Versus::Available() ? Locale::Text::Advanced(Locale::ADV_VS_TITLE) : Locale::Text::Netdlg(Locale::NETDLG_SELPROV));
 
-        network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_DESCR_LINE1, Locale::Text::Netdlg(Locale::NETDLG_TXT2));
+        network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_DESCR_LINE1, CoopPage::Versus::Available() ? Locale::Text::Advanced(Locale::ADV_VS_STATIONS) : Locale::Text::Netdlg(Locale::NETDLG_TXT2));
 
-        network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_DESCR_LINE2, Locale::Text::Netdlg(Locale::NETDLG_TXT3));
+        network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_DESCR_LINE2,
+            Locale::Text::Advanced(CoopPage::Versus::Available() && netSel < 2 ? Locale::ADV_VS_HELPER : Locale::ADV_VS_IP_HINT));
         break;
 
     case NETSCREEN_SESSION_SELECT:
@@ -7721,10 +9061,34 @@ void UserData::GameShellUiHandleInput()
         break;
 
     case NETSCREEN_ENTER_IP:
-        network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_TITLE, "Server address");
-        network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_DESCR_LINE1, "Please enter server IP");
-        network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_DESCR_LINE2, " ");
+    {
+        if ( CoopPage::Versus::Active() )
+        {
+            network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_TITLE, CoopPage::Versus::Title());
+            network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_DESCR_LINE1, CoopPage::Versus::Hint());
+            network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_DESCR_LINE2, CoopPage::Versus::Detail());
+            break;
+        }
+        network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_TITLE, Locale::Text::Advanced(Locale::ADV_VS_DIRECT));
+        // after a refused or unanswered join: why, in place of the two description lines
+        std::string l1, l2;
+        if ( p_YW->_netDriver->LastRefusal() == NetJoin::REFUSE_SECRET && CoopPage::Versus::Available() )
+        {
+            network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_DESCR_LINE1, Locale::Text::Advanced(Locale::ADV_NET_REFUSED_SECRET));
+            network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_DESCR_LINE2, Locale::Text::Advanced(Locale::ADV_VS_JOIN));
+        }
+        else if ( yw_NetRefusalLines(p_YW->_netDriver, &l1, &l2) )
+        {
+            network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_DESCR_LINE1, l1);
+            network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_DESCR_LINE2, l2);
+        }
+        else
+        {
+            network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_DESCR_LINE1, Locale::Text::Advanced(Locale::ADV_FIELD_ADDRESS));
+            network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_DESCR_LINE2, Locale::Text::Advanced(Locale::ADV_VS_IP_HINT));
+        }
         break;
+    }
 
     case NETSCREEN_CHOOSE_MAP:
         if ( remoteMode )
@@ -7855,7 +9219,16 @@ void UserData::GameShellUiHandleInput()
             if ( !p_YW->_globalMapRegions.MapRegions[netLevelID].IsFraction(World::OWNER_TAER) )
                 FractionErrorMask |= World::OWNER_TAER_BIT;
 
+            // which lobby slot holds each faction; -1 = nobody yet (0 is the host's slot, so not 0). A faction
+            // the map does not allow is never assigned: its conflict then marks only the player who chose it.
             int FractionPlID[World::CVFractionsCount];
+            for (int &slot : FractionPlID)
+                slot = -1;
+            auto markHolder = [&](int faction) {
+                const int slot = FractionPlID[faction];
+                if ( slot >= 0 && slot < (int)lobbyPlayers.size() )
+                    lobbyPlayers[slot].IsTrouble = true;
+            };
 
             for ( TDPPlayerData &p : p_YW->_netDriver->GetPlayersData() )
             {
@@ -7874,16 +9247,16 @@ void UserData::GameShellUiHandleInput()
                     switch ( fraction )
                     {
                     case World::OWNER_RESIST_BIT:
-                        lobbyPlayers[ FractionPlID[World::OWNER_RESIST] ].IsTrouble = true;
+                        markHolder(World::OWNER_RESIST);
                         break;
                     case World::OWNER_GHOR_BIT:
-                        lobbyPlayers[ FractionPlID[World::OWNER_GHOR] ].IsTrouble = true;
+                        markHolder(World::OWNER_GHOR);
                         break;
                     case World::OWNER_MYKO_BIT:
-                        lobbyPlayers[ FractionPlID[World::OWNER_MYKO] ].IsTrouble = true;
+                        markHolder(World::OWNER_MYKO);
                         break;
                     case World::OWNER_TAER_BIT:
-                        lobbyPlayers[ FractionPlID[World::OWNER_TAER] ].IsTrouble = true;
+                        markHolder(World::OWNER_TAER);
                         break;
                     default:
                         break;
@@ -7931,11 +9304,11 @@ void UserData::GameShellUiHandleInput()
 
         if ( isHost )
         {
-            network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_TITLE, Locale::Text::Netdlg(Locale::NETDLG_STARTOR));
+            network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_TITLE, CoopPage::Versus::Active() ? CoopPage::Versus::Title() : Locale::Text::Netdlg(Locale::NETDLG_STARTOR));
 
-            network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_DESCR_LINE1, Locale::Text::Netdlg(Locale::NETDLG_TXT14));
+            network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_DESCR_LINE1, CoopPage::Versus::Active() ? CoopPage::Versus::Hint() : Locale::Text::Netdlg(Locale::NETDLG_TXT14));
 
-            network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_DESCR_LINE2, Locale::Text::Netdlg(Locale::NETDLG_TXT15));
+            network_button->SetText(UIWidgets::NETWORK_MENU_WIDGET_IDS::TXT_MENU_DESCR_LINE2, CoopPage::Versus::Active() ? Locale::Text::Advanced(Locale::ADV_VS_STATIONS) : Locale::Text::Netdlg(Locale::NETDLG_TXT15));
 
             network_button->SetText(1201, Locale::Text::Netdlg(Locale::NETDLG_START));
 
@@ -8112,10 +9485,17 @@ bool UserData::SaveBuildProtoState()
 
 bool UserData::SaveSettings()
 {
+    // nothing of the profile (nor the start-up profile name) while a co-op session's state is not sound (coop_page.h)
+    if ( !CoopPage::ProfileWriteAllowed("user.txt") )
+    {
+        SaveSafety::NoteFailure("user.txt", SDL_GetTicks());
+        return false;
+    }
     bool ok = p_YW->SaveSettings(this, fmt::sprintf("%s/user.txt", UserName), World::SDF_ALL);
 
-    // the profile the game starts with next time: a failure here is shown too
-    if ( !uaReplaceFile("env:user.def", UserName) )
+    // the profile the game starts with next time: a failure here is shown too (not after start-up fell back from a
+    // default profile it could not read: that one stays the default, start_profile.h)
+    if ( !KeepStartDefault && !uaReplaceFile("env:user.def", UserName) )
     {
         SaveSafety::NoteFailure("env:user.def", SDL_GetTicks());
         ok = false;
@@ -8149,7 +9529,7 @@ int UserData::InputIndexFromConfig(uint32_t type, uint32_t index)
         World::INPUT_BIND_DRIVE_SPEED,World::INPUT_BIND_GUN_HEIGHT,
     };
 
-    static const std::array<int, 48> HOTKEY
+    static const std::array<int, 53> HOTKEY
     {
         World::INPUT_BIND_ORDER,      World::INPUT_BIND_ATTACK,
         World::INPUT_BIND_NEW,        World::INPUT_BIND_ADD,
@@ -8182,7 +9562,14 @@ int UserData::InputIndexFromConfig(uint32_t type, uint32_t index)
         World::INPUT_BIND_AGGR_3,     World::INPUT_BIND_AGGR_4,
         World::INPUT_BIND_AGGR_5,     World::INPUT_BIND_HELP,
         World::INPUT_BIND_LAST_SEAT,  World::INPUT_BIND_SET_COMM,
-        World::INPUT_BIND_ANALYZER,   World::INPUT_BIND_REPORT
+        World::INPUT_BIND_ANALYZER,   World::INPUT_BIND_REPORT,
+
+        // 48: the allied station's keys (src/ally_keys.h)
+        World::INPUT_BIND_ALLY_HELP,  World::INPUT_BIND_ALLY_ATTACK,
+        World::INPUT_BIND_ALLY_HOLD,  World::INPUT_BIND_ALLY_TALK,
+
+        // 52: the co-op ping (src/coop_ping.h)
+        World::INPUT_BIND_COOP_PING
     };
 
     if ( type == World::INPUT_BIND_TYPE_BUTTON && index < BUTTON.size())
@@ -8218,6 +9605,79 @@ bool UserData::IsLoadableSave(const std::string &path)
         return false;
     }
     return true;
+}
+
+// ---- CONTINUE on the title (src/continue_logic.h) ----
+static ContinueLogic::Choice yw_ContinueDecide(UserData *u)
+{
+    static const int kTraining[] = {NewcomerLogic::kTraining1, NewcomerLogic::kTraining2, NewcomerLogic::kTraining3};
+    std::vector<int> st;
+    for (const TMapRegionInfo &m : u->p_YW->_globalMapRegions.MapRegions)
+        st.push_back(m.Status);
+    ContinueLogic::Facts f;
+#ifdef __ANDROID__
+    f.allowed = false;   // the Quest's title keeps its own layout
+#else
+    f.allowed = !GFX::Engine.VRMode() && !u->p_YW->_isNetGame;
+#ifdef UA_VR_ENABLED
+    f.allowed = f.allowed && !VR::Active();
+#endif
+#endif
+    f.status = st.data();
+    f.count = (int)st.size();
+    f.training = kTraining;
+    f.trainingCount = 3;
+    const std::vector<unsigned char> &onMap = u->p_YW->CampaignMapLevels();
+    if ( onMap.size() >= st.size() )
+        f.onMap = onMap.data();
+    return ContinueLogic::Decide(f);
+}
+
+void UserData::ContinueRefresh()
+{
+    const ContinueLogic::Choice c = yw_ContinueDecide(this);
+    std::string caption;
+    if ( c.shown )
+    {
+        caption = Locale::Text::Advanced(Locale::ADV_CONTINUE_MAP);
+        if ( c.mission > 0 )
+        {
+            const std::string f = Locale::Text::Advanced(Locale::ADV_CONTINUE_MAP_MISSION);
+            const size_t at = f.find("%s");
+            caption = at == std::string::npos ? f : f.substr(0, at) + p_YW->GetLevelName(c.mission) + f.substr(at + 2);
+        }
+    }
+    printf("[SEQ] continue: profile %s: %s, mission %d\n", UserName.c_str(), c.shown ? "shown" : "not shown", c.mission);
+    fflush(stdout);
+    // nothing to show and nothing shown (button and picture): the title is left exactly as it was built (also every
+    // VR / Quest title)
+    if ( caption.empty() && !titleContinueShown && !HDTex::TitleContinueRows() )
+        return;
+    p_YW->TitleSetContinue(caption);
+    if ( !caption.empty() )
+    {
+        printf("[SEQ] continue: caption \"%s\"\n", caption.c_str());
+        fflush(stdout);
+    }
+}
+
+// CONTINUE pressed: the campaign map, exactly as the single-player entry opens it, with the chosen open mission held as
+// the map's selection (continue_logic.h MapSelection). Nothing is loaded, read or written.
+void UserData::ContinuePressed()
+{
+    const ContinueLogic::Choice c = yw_ContinueDecide(this);
+    if ( !c.shown )
+    {
+        ContinueRefresh();   // the campaign changed under it (cannot happen on the title today): the title as it is now
+        return;
+    }
+    sub_bar_button->ShowScreen();
+    titel_button->HideScreen();
+    EnvMode = ENVMODE_SINGLEPLAY;
+    p_YW->_continueMapChoice = c.mission;
+    p_YW->_continueChoicePointer = Common::Point(Input->ClickInf.move.ScreenPos.x, Input->ClickInf.move.ScreenPos.y);
+    printf("[SEQ] continue: campaign map, mission %d chosen\n", c.mission);
+    fflush(stdout);
 }
 
 bool UserData::IsHasRestartForLevel(const std::string &username, int id)

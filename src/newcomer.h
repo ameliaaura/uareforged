@@ -17,6 +17,10 @@
 //                key / click. Keys are the player's own bindings (and the controller's buttons when one is
 //                connected and bound). Options > Beginner tips turns them off (nothing then runs in a mission);
 //                Reset tips shows them all again.
+//   Co-op card   the first shared co-op mission of a profile with tips on (desktop only; VR has no tip cards): one box
+//                a few seconds in, on how playing together works, with the player's own keys. It never pauses the
+//                game; it goes after kCoopShowMs or with its own close key (a letter no binding uses, the only input
+//                it takes), once per profile; Reset tips brings it back.
 // The cards read the game; they never change it (no game state is written, no input is taken from the game).
 //
 // Dev / test aids (inert unless set): UA_TIPS=record treats a scripted run as a player's (the title card and the
@@ -63,6 +67,23 @@ void NoteNoEnergy(NC_STACK_ypaworld *yw);           // the create mode says "not
 void HandleInput(NC_STACK_ypaworld *yw, TInputState *inpt); // a fresh key / click dismisses the card (input kept)
 void Frame(NC_STACK_ypaworld *yw, bool blocked);     // HUD draw: decide and draw (blocked = a menu / question is up)
 bool Active();                                       // cards run in this mission
+
+// ---- the end of Training 1 / 2 (Reforged look only; the 1998 look keeps the lesson's own end: a quiet wait, then
+// "Exit tutorial mission?")
+bool Assisted();                                     // the Reforged look on a desktop (not VR, not the Quest)
+// res/lesson1.lua / lesson2.lua: the lesson's goal is met (no enemy Host Station left): at once the menu's question
+// page "Training n complete." with what comes next, TRAINING n+1 / CAMPAIGN MAP / STAY AND PRACTISE (once per mission)
+void LessonGoalMet(NC_STACK_ypaworld *yw);
+bool LessonEndAsked();                               // that question was put in this mission: no "Exit tutorial mission?"
+// a save of this lesson says the question was put before it was made (a comment line in the save: yw.cpp SaveGame):
+// the mission it loads does not ask again (MissionStarted); only for that start
+void LessonAskedInSave(NC_STACK_ypaworld *yw);
+// the level whose briefing opens once the campaign map is back (TRAINING n+1 above; START HERE uses it for Training 1)
+void QueueBriefing(int level);
+// the campaign map's training cue (src/campaign_ui.h MapCueFrame): this desktop profile has not finished Training
+// Mission 1 yet and has no saved progress (a returning player is not told)
+bool Training1Cue(NC_STACK_ypaworld *yw);
+int Training1Level();                                // the level that cue opens (Training Mission 1)
 
 // test aid UA_TIPS_SHOT=1 (UA_SHOT_DIR): a screenshot a few frames after the title card / a card first shows / the
 // briefing opens ("tips_<what>"); the frame loop asks once per finished frame (empty = none)

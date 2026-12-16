@@ -52,6 +52,16 @@ void Reset()
     g_state = State();
 }
 
+State Current()
+{
+    return g_state;
+}
+
+void Set(const State &st)
+{
+    g_state = st;
+}
+
 uint32_t DisplaySeconds(uint64_t ticks, uint32_t legacyDivisor, Mode mode)
 {
     const uint64_t div = (mode == MODE_FIXED_RATE) ? kTicksPerSecond : (legacyDivisor ? legacyDivisor : kMeasuredPerSecond);

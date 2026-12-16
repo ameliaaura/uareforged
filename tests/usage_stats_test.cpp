@@ -26,6 +26,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 using namespace UsageStats;
 
@@ -470,7 +473,7 @@ static void TestRuntime(const std::string &dir)
     CHECK(WaitSent(before + 1));
     CHECK(SentAt(before).find(s.install) != std::string::npos && SentAt(before).find(oldId) == std::string::npos);
     const std::string sf = dir + "/usage-stats-session.txt";
-
+    Error("audio_device_failed"); CHECK(WaitSent(before + 2)); // an error of this interval (off / on starts a new one)
     // ---- v3: a whole mission. level_start at the first playable frame with the loading time; perf + level_end
     size_t base = SentCount();
     NotePreset("high");                                              // as at launch: not a change
@@ -553,8 +556,8 @@ static void TestRuntime(const std::string &dir)
     CHECK(WaitSent(base + 1));
     std::string br = SentAt(base);
     CHECK(Field(br, "event") == "\"bug_report\"" && Field(br, "ref") == "\"" + ref + "\"" && Field(br, "level") == "10");
-    CHECK(Field(br, "errors") == "[\"pack_download_failed\",\"audio_device_failed\"]");
-    CHECK(Field(br, "crash_signal") == "\"SIGSEGV\"" && Field(br, "crash_frames") == "[\"UA_source+0x10\"]");
+    CHECK(Field(br, "errors") == "[\"audio_device_failed\"]");     // only this interval's: none from before the off / on
+    CHECK(Field(br, "crash_signal").empty() && Field(br, "crash_frames").empty()); // the start's crash: an earlier interval
     CHECK(!Field(br, "fps_avg").empty() && Field(br, "input") == "\"keyboard_mouse\"");
     { std::lock_guard<std::mutex> g(g_m); CHECK(!g_opened.empty() && g_opened.back() == BugReportUrl(ref)); }
 
@@ -605,10 +608,10 @@ static void TestRuntime(const std::string &dir)
         const std::string b2 = SentAt(i);
         if ( Field(b2, "event") != "\"session_end\"" ) continue;
         sessSent = true;
-        CHECK(Field(b2, "ended") == "\"quit\"" && Field(b2, "preset_changes") == "3" && Field(b2, "look_switches") == "2" &&
-              Field(b2, "minutes") == "0" && Field(b2, "levels") == "5" && Field(b2, "preset") == "\"high\"");
-        if ( Field(b2, "levels") != "5" || Field(b2, "preset_changes") != "3" ) printf("session_end: %s\n", b2.c_str());
-        CHECK(Field(b2, "input") == "\"keyboard_mouse\"");
+        CHECK(Field(b2, "ended") == "\"quit\"" && Field(b2, "preset_changes") == "0" && Field(b2, "look_switches") == "0" &&
+              Field(b2, "minutes") == "0" && Field(b2, "levels") == "1" && Field(b2, "preset") == "\"high\""); // since the last on
+        if ( Field(b2, "levels") != "1" || Field(b2, "preset_changes") != "0" ) printf("session_end: %s\n", b2.c_str());
+        CHECK(Field(b2, "input").empty());                       // the input before the last off / on is not kept
     }
     CHECK(sessSent);
 }
@@ -715,6 +718,63 @@ static void TestNextStart(const std::string &dir)
 #endif
 }
 
+#ifndef _WIN32
+// The crash child is this test program started afresh (fork + exec, "--crash-child"), not a bare fork: under
+// AddressSanitizer / UndefinedBehaviorSanitizer the sanitizer's own SIGSEGV / SIGBUS / SIGABRT handlers would take the
+// deliberate crash before the game's handler saw it (and the forked child then hung in the sanitizer's report). The
+// fresh process starts with those sanitizer handlers switched off (environment below, read at start-up), so the
+// game's handler is the one that runs, in every build; the rest of this test keeps the sanitizers' full checks.
+// In a normal build the options are ignored and the child is the same crash as before, only in a new process.
+static std::string g_self;
+static std::string SelfPath(const char *argv0)
+{
+    char buf[4096];
+#ifdef __APPLE__
+    uint32_t n = sizeof(buf);
+    if ( _NSGetExecutablePath(buf, &n) == 0 ) return buf;
+#elif defined(__linux__)
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if ( n > 0 ) { buf[n] = 0; return buf; }
+#endif
+    return argv0 ? argv0 : "";
+}
+static void AddOptions(const char *var, const char *add)
+{
+    const char *old = getenv(var);
+    std::string v = old && *old ? std::string(old) + ":" + add : std::string(add);
+    setenv(var, v.c_str(), 1);
+}
+static int RunCrashChild(const char *how, const std::string &cf, bool enabled)
+{
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0)
+    {
+        AddOptions("ASAN_OPTIONS", "handle_segv=0:handle_sigbus=0:handle_abort=0:allow_user_segv_handler=1");
+        AddOptions("UBSAN_OPTIONS", "handle_segv=0:handle_sigbus=0:handle_abort=0");
+        execl(g_self.c_str(), g_self.c_str(), "--crash-child", how, cf.c_str(), enabled ? "on" : "off", (char *)nullptr);
+        _exit(127);                                                  // could not start: a plain exit, so the CHECKs fail
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    return status;
+}
+// the child's side: the game's handler, then the crash
+static int CrashChildMain(const char *how, const char *cf, const char *enabled)
+{
+    InstallCrashHandler(cf, "0.8.1", "test");
+    if ( strcmp(enabled, "on") == 0 )
+    {
+        CrashHandlerContext("medium", 9);
+        CrashHandlerEnabled(true);
+    }
+    else
+        CrashHandlerEnabled(false);
+    TestCrashNow(how);
+    return 0;                                                        // not reached: a clean exit fails the CHECKs
+}
+#endif
+
 static void TestCrashChild(const std::string &dir)
 {
 #ifndef _WIN32
@@ -722,18 +782,7 @@ static void TestCrashChild(const std::string &dir)
     for (const char *how : {"segv", "abort"})
     {
         remove(cf.c_str());
-        fflush(stdout);
-        pid_t pid = fork();
-        if (pid == 0)
-        {
-            InstallCrashHandler(cf, "0.8.1", "test");
-            CrashHandlerContext("medium", 9);
-            CrashHandlerEnabled(true);
-            TestCrashNow(how);
-            _exit(0);
-        }
-        int status = 0;
-        waitpid(pid, &status, 0);
+        int status = RunCrashChild(how, cf, true);
         CHECK(WIFSIGNALED(status));                                  // the crash still reaches the system
         std::string line = ReadAll(cf);
         Record r;
@@ -752,25 +801,35 @@ static void TestCrashChild(const std::string &dir)
     }
     // switched off: no file at all
     remove(cf.c_str());
-    fflush(stdout);
-    pid_t pid = fork();
-    if (pid == 0)
-    {
-        InstallCrashHandler(cf, "0.8.1", "test");
-        CrashHandlerEnabled(false);
-        TestCrashNow("segv");
-        _exit(0);
-    }
-    int status = 0;
-    waitpid(pid, &status, 0);
+    int status = RunCrashChild("segv", cf, false);
     CHECK(WIFSIGNALED(status) && !Exists(cf));
 #else
     (void)dir;
 #endif
 }
 
-int main()
+// the report box's "See the board": the board itself in the browser (the same opener as the bug form), nothing sent
+// (after the crash test: arch-recheck.txt names that check by its line)
+static void TestBoardLink()
 {
+    SetUrlOpener(FakeOpen);
+    size_t before;
+    { std::lock_guard<std::mutex> g(g_m); before = g_opened.size(); }
+    const auto base = SentCount();
+    CHECK(OpenBoard());
+    { std::lock_guard<std::mutex> g(g_m); CHECK(g_opened.size() == before + 1 && g_opened.back() == "https://uareforged.pages.dev/feedback/"); }
+    CHECK(SentCount() == base && std::string(BoardUrl()) == "https://uareforged.pages.dev/feedback/");
+}
+
+int main(int argc, char **argv)
+{
+#ifndef _WIN32
+    if ( argc == 5 && strcmp(argv[1], "--crash-child") == 0 )
+        return CrashChildMain(argv[2], argv[3], argv[4]);
+    g_self = SelfPath(argc > 0 ? argv[0] : nullptr);
+#else
+    (void)argc; (void)argv;
+#endif
     char tmpl[] = "/tmp/uastats-XXXXXX";
 #ifndef _WIN32
     std::string dir = mkdtemp(tmpl);
@@ -787,6 +846,7 @@ int main()
     TestNextStart(dir);
     TestVrMission(dir);
     TestRuntime(dir);
+    TestBoardLink();
     printf("%d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

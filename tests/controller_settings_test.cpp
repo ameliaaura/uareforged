@@ -12,6 +12,29 @@ static int failures = 0;
 
 #define CHECK(cond) do { if ( !(cond) ) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
 
+static void TestHelicopterKeys()
+{
+    // Stock keyboard axes before the mouse and stick are mixed in.
+    auto check = [](float arrows, float ws, float rf, float wantPitch, float wantLift) {
+        InputAim::HelicopterKeys(arrows, ws, rf);
+        CHECK(arrows == wantPitch);
+        CHECK(ws == wantLift);
+    };
+    check(0, 0, 0, 0, 0);
+    check(0, 1, 0, -1, 0);        // W pitches down without changing lift
+    check(0, -1, 0, 1, 0);        // S pitches up
+    check(0, 0, 1, 0, 1);         // R raises lift without pitching
+    check(0, 0, -1, 0, -1);       // F lowers lift
+    check(0, .25f, -.5f, -.25f, -.5f);
+    check(0, -1, 1, 1, 1);
+    check(-1, 0, 0, -1, 0);       // Up arrow
+    check(1, 0, 0, 1, 0);         // Down arrow
+    check(-1, 1, 0, -1, 0);       // same direction, capped
+    check(1, -1, 0, 1, 0);
+    check(1, 1, 0, 0, 0);         // opposite directions cancel
+    check(-1, -1, 0, 0, 0);
+}
+
 static void TestAimSigns()
 {
     // engine conventions: stick pushed up = negative slider 13; hat / right stick up = +1;
@@ -155,6 +178,7 @@ static void TestAtomicWrite()
 
 int main()
 {
+    TestHelicopterKeys();
     TestAimSigns();
     TestPatch();
     TestAtomicWrite();
